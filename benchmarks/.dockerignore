@@ -1,0 +1,11 @@
+**
+!docker/
+!docker/client/
+!docker/client/requirements.txt
+!run.py
+!drivers/
+!drivers/**/*.py
+!datasets/
+!datasets/**/*.py
+!workloads/
+!workloads/**/*.py

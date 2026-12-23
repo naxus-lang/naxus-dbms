@@ -1,8 +1,16 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.0 の Native 入出力試験、M29.1.1 の保存形式の比較試験、GPU の予備試験を実行できます。DBMS 本体は未実装です。
+Naxus 製 DBMS の開発用リポジトリです。M29.0 の Native 入出力試験、M29.1.1 の保存形式の比較試験、GPU の予備試験、既存 DBMS の共通試験を実行できます。DBMS 本体は未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
+
+## DBMS 性能比較基盤
+
+リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
+
+[Docker での再実行手順](benchmarks/README.md)に従い、PostgreSQL、MySQL、Oracle AI Database Free で同じ記事 10 万件を検証できます。2026-12-23 に各製品で 2 回、2 接続の更新競合、ロールバック、古い版による更新の拒否を確認し、正常停止と再起動の後に全行・全列が期待値と一致しました。
+
+[集計比較](benchmarks/README.md#5-製品の集計比較)では ClickHouse と DuckDB を加え、5 製品で同じ記事の範囲集計、公開状態別の集計、点数別の GROUP BY を実行できます。
 
 ## 入出力試験
 
@@ -82,4 +90,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.1.2 では保存形式を確認した上で Naxus によるメモリ上の変換を実装します。M29.1 の目標は正常終了後に別プロセスから同じキーと値が読めることです。強制終了時の復旧と耐久性は M29.3 で検証します。
+M29.1.2 のメモリ上の変換に先立ち、既存 DBMS の実測から Naxus で検証する課題を絞ります。保存形式は未選定です。M29.1 の目標は正常終了後に別プロセスから同じキーと値が読めることです。強制終了時の復旧と耐久性は M29.3 で検証します。

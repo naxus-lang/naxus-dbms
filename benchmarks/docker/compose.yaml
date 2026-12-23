@@ -1,0 +1,69 @@
+name: naxus-m29-lab
+
+x-db: &db
+  platform: linux/arm64
+  cpus: 2
+  mem_limit: 3g
+  stop_grace_period: 2m
+
+services:
+  pg:
+    <<: *db
+    image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    environment:
+      POSTGRES_DB: lab
+      POSTGRES_PASSWORD: ${LAB_PG:?}
+    volumes:
+      - pgdata:/var/lib/postgresql
+  mysql:
+    <<: *db
+    image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+    environment:
+      MYSQL_DATABASE: lab
+      MYSQL_USER: lab
+      MYSQL_PASSWORD: ${LAB_MY:?}
+      MYSQL_ROOT_PASSWORD: ${LAB_ROOT:?}
+    volumes:
+      - mydata:/var/lib/mysql
+  oracle:
+    <<: *db
+    image: container-registry.oracle.com/database/free:latest-lite@sha256:0d714311690f0481b49819ff6f35f756441ca165ad3d757c90a8e351fbf567da
+    environment:
+      ORACLE_PWD: ${LAB_ORA:?}
+    volumes:
+      - oradata:/opt/oracle/oradata
+  clickhouse:
+    <<: *db
+    image: clickhouse/clickhouse-server:26.8@sha256:561b5a6c558dd63670dfcba1bdc4d5994400676fe042231004d1f113f7715272
+    environment:
+      CLICKHOUSE_DB: lab
+      CLICKHOUSE_USER: lab
+      CLICKHOUSE_PASSWORD: ${LAB_CH:?}
+    volumes:
+      - chdata:/var/lib/clickhouse
+  client:
+    <<: *db
+    profiles: [test]
+    build:
+      context: ..
+      dockerfile: docker/client/Dockerfile
+    volumes:
+      - duckdata:/data
+    environment:
+      LAB_CH: ${LAB_CH:?}
+      LAB_PG: ${LAB_PG:?}
+      LAB_MY: ${LAB_MY:?}
+      LAB_APP: ${LAB_APP:?}
+      LAB_ORA: ${LAB_ORA:?}
+    read_only: true
+    cap_drop: [ALL]
+
+networks:
+  default:
+    internal: true
+volumes:
+  pgdata:
+  mydata:
+  oradata:
+  chdata:
+  duckdata:

@@ -1,0 +1,118 @@
+# DBMS 性能比較基盤
+
+同じ記事に対する読み書き、更新の競合、再起動後の内容を PostgreSQL、MySQL、Oracle AI Database Free で確認します。検索では、公開状態に一致する件数を変え、索引を使う計画と全表を読む計画の選択を調べます。
+
+分析用の集計では ClickHouse と DuckDB を加えて 5 製品で比較します。トランザクションと更新競合の試験は従来の 3 製品が対象です。
+
+## 一括実行
+
+Docker Desktop（Linux ARM64、Compose v2）と Python 3 を使います。検証環境は Apple Silicon、Docker の仮想マシンに CPU 10 個と約 7.65 GiB を割り当てた構成です。各 DB コンテナの上限は CPU 2 個と 3 GiB です。[Compose 設定](docker/compose.yaml)でイメージのダイジェストを、[クライアント](docker/client/requirements.txt)でドライバーの版を固定しています。
+
+リポジトリ直下で実行します。
+
+```sh
+sh benchmarks/lab.sh test
+sh benchmarks/lab.sh all
+```
+
+`test` はホストの Python 3.9 以降で動作し、Docker は使いません。`all` は次の順に実行し、終了時にこのプロジェクトのコンテナを停止します。
+
+| コマンド | 内容 |
+|---|---|
+| `build` | クライアントをビルドします。測定コードとドライバーはこのイメージに入ります。 |
+| `run` | 3 製品で新しい記事表を作り、競合と更新を検証し、検索と更新を測定します。 |
+| `stop` → `verify` | コンテナを停止し、再起動後に 3 製品の全行・全列を照合します。 |
+| `analytics` | 5 製品で同じデータを照合し、集計の応答時間を測ります。 |
+| `internal` | 集計の通常実行と DB 内部の計測を交互に行います。 |
+| `stop` | 専用の DB コンテナを停止し、表と認証情報を残します。 |
+
+各コマンドは個別にも実行できます。測定コマンドは必要なサーバーを起動します。`verify` 単独では再起動を強制しません。停止を挟むには先に `stop` を実行します。`up` で更新用の 3 製品を起動し、`ps` で起動状態を確認できます。
+
+[lab.sh](lab.sh) は専用プロジェクト `naxus-m29-lab` の内部ネットワークと専用ボリュームを使います。ホストにポートを公開しません。`out/lab.env` はローカルの認証情報です。共有や Git への追加を避け、ボリュームの利用中は保管してください。Oracle の軽量版では初回の `run` で FREEPDB1 に専用表領域と利用者 NXLAB を作ります。試験表は自動削除しません。繰り返し `run` を実行すると使用量が増えます。Oracle の試験用表領域は最大 1 GiB です。
+
+## 結果と差分の読み方
+
+成功時に `out/<表名>-<試験>-<日時>-<プロセス番号>.json` と同名の Markdown を保存します。`out/last` は直近の正常な `run` の表名です。失敗時の `.tmp` は集計対象外です。比較とレポートの再生成には Docker は不要です。ファイル名はコマンドが表示した実際の名前に置き換えます。
+
+```sh
+cd benchmarks
+sh lab.sh report out/current.json
+sh lab.sh compare out/baseline.json out/current.json >out/change.md
+```
+
+[レポート生成](reports/render.py)は生データから中央値を再計算します。比較では試験種別、入力仕様、予熱・反復数、製品の順序、記録された版と設定、ドライバー、集計 SQL、内部計測法の違いを検査します。正の差は処理時間の増加です。実行中の他の負荷、キャッシュ状態、ハードウェアの同一性は自動判定できません。小さな差だけで性能改善や劣化を確定しません。
+
+`probes/engines` から移行した環境では既存の表と認証情報を再利用できます。過去の JSON はそのまま保管し、`report` と `compare` では測定条件を記録した新形式（schema 1）の JSON を使います。
+
+## 構成
+
+| 場所 | 責務 |
+|---|---|
+| [docker](docker/compose.yaml) | ネットワーク、永続ボリューム、上限、クライアント |
+| [drivers](drivers/__init__.py) | 製品別の接続、初期化、計画取得、内部計測 |
+| [datasets](datasets/articles.py) | 記事の論理データと期待値 |
+| [workloads](workloads/common.py) | 共通の SQL、測定順、応答検証、[更新と再読込](workloads/transactions.py)、[集計](workloads/analytics.py) |
+| [reports](reports/render.py) | JSON の検証と Markdown 出力、同条件の差分 |
+| [tests](tests/test_benchmarks.py) | DB を使わない検算と異常系試験 |
+
+[実行入口](run.py)が製品と試験を組み合わせます。測定用の依存はこのディレクトリ内に置きます。[Naxus の接続方針](drivers/naxus/README.md)は将来の実装用です。現時点で Naxus の数値は出力しません。
+
+## 5 製品の集計比較
+
+既に `run` が成功している場合は、次の手順で同じ表を再利用できます。クライアントに試験コードを含めるため、コードを変更したら再ビルドします。
+
+```sh
+cd benchmarks
+sh lab.sh build
+sh lab.sh analytics
+sh lab.sh stop
+```
+
+[analytics.py](workloads/analytics.py) は `out/last` の表を使います。既存の 3 製品と ClickHouse のサーバーは `analytics` が起動します。DuckDB はクライアント内で動作し、専用ボリュームの `/data/articles.duckdb` に保存します。ClickHouse は ID 順の MergeTree、DuckDB は ID 順に投入した永続表を使います。両方とも最大 2 スレッドを指定し、DuckDB のメモリ設定は 2 GB、ClickHouse のクエリ結果キャッシュは無効です。
+
+初回に追加の 2 製品で同じ規則から更新後の表を作ります。再実行時は保存済みの表を再利用します。5 製品すべてで本文と版を含む 10 万行の全列を Python の期待値と照合してから計測します。
+
+| 項目 | 条件 | 戻り値 |
+|---|---|---|
+| range | ID 1,001〜2,000 | 件数、点数合計 |
+| rare | 公開 100 件 | 件数、点数合計 |
+| common | 非公開 99,900 件 | 件数、点数合計 |
+| group | 全行を点数別に 97 組に分類 | 点数、件数、公開件数、ID 合計を点数順に取得 |
+
+接続済みのクライアントで SQL 発行から結果取得までを測ります。2 回予熱し、5 製品の順番を巡回して各条件を 10 回測定します。すべての応答を照合し、設定・SQL・推定計画・生データ・中央値を `out/art_*-analytics-*.json` に保存します。4 サーバーは通信を含み、組み込みの DuckDB は同一プロセスで呼び出します。全行照合後の小規模な CPU 試験で、コールドスタートや GPU の性能は測りません。
+
+## クライアントの往復を含まない時間
+
+`run` が成功した表を使い、リポジトリ直下から次の順で実行します。
+
+```sh
+cd benchmarks
+sh lab.sh build
+sh lab.sh internal
+sh lab.sh stop
+```
+
+[各ドライバーの内部計測](drivers/)と通常実行で同じ 4 種類の SQL を別々に実行します。2 回の予熱後に 10 回測定し、各回で先に測る方式を交替します。DB の順序も巡回します。通常実行は全結果を照合します。内部計測では MySQL、Oracle、ClickHouse の全結果、PostgreSQL の最上位の行数、DuckDB のプロファイルに記録された SQL を確認します。
+
+| 製品 | 採用した内部時間 | 測定範囲 |
+|---|---|---|
+| PostgreSQL | [EXPLAIN ANALYZE](https://www.postgresql.org/docs/current/using-explain.htm) の Execution Time | TIMING OFF で演算ごとの時計読み取りを省きます。計画作成と行の送信は含みません。実行統計の収集は残ります。 |
+| MySQL | [サーバーカーソル](https://dev.mysql.com/doc/refman/8.4/en/cursor-restrictions.html)の OPEN 前後の [SYSDATE(6)](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html) | 内部一時表への結果の格納までを測ります。その後の FETCH と転送は含みません。試験用 DB 内に 4 個の一時的なプロシージャを作り、試験終了時に削除します。 |
+| Oracle | PL/SQL 内の [SYSTIMESTAMP](https://docs.oracle.com/en/database/oracle/oracle-database/26/sqlrf/SYSTIMESTAMP.html) の差 | OPEN から [BULK COLLECT](https://docs.oracle.com/en/database/oracle/oracle-database/26/lnpls/bulk-sql-and-bulk-binding.html) と CLOSE までを測り、計測後に結果を返します。 |
+| ClickHouse | [X-ClickHouse-Summary](https://clickhouse.com/blog/building-single-page-applications-with-clickhouse-and-http) の elapsed_ns | wait_end_of_query=1 で結果をバッファーに格納し、応答前に計測値を確定します。サーバー側の計画作成や結果の整形を含み得ます。 |
+| DuckDB | [EXPLAIN ANALYZE](https://duckdb.org/dev/profiling) の JSON にある query.total_time | 組み込みで通信はありません。計画作成とプロファイリングを含む内部経過時間です。各演算の CPU 時間は合算しません。 |
+
+`out/art_*-internal-*.json` の `samples_ns` と `median_ms` は通常の応答時間、`internal_ns` と `internal_median_ms` は内部時間です。生データの単位は ns に換算しています。元のタイマー分解能は製品により異なります。
+
+内部時間は CPU 専有時間とは異なり、I/O やスケジューリングの待ち時間も含み得ます。計測の負荷や実行方法が異なるため、通常実行より長くなる場合があります。両者の差を通信時間とみなすことはできません。
+
+## 3 製品の更新試験と測定条件
+
+記事は 10 万件です。主キーは 1〜100,000、公開状態は 1,000 の倍数だけ 1、点数は ID を 97 で割った余り、本文は ASCII 512 バイトです。主キーと公開状態に索引を設けます。統計の取得には PostgreSQL の ANALYZE、MySQL の ANALYZE TABLE、Oracle の DBMS_STATS（公開状態は 2 バケット指定）を使います。
+
+1. READ COMMITTED の 2 接続で、未確定の変更が他方から見えないことと、同じ行の FOR UPDATE NOWAIT が競合することを検証します。期待するエラーは順に 55P03、3572、ORA-00054 です。更新の取消、確定後の可視性、古い版を条件とする更新が 0 件になること、削除の取消も検証します。
+2. 接続済みのクライアントから、主キー 1 件の取得、連続 1,000 件の集計、公開状態別の件数と点数合計、1 行の版更新と COMMIT を実行します。毎回結果を検算します。試験前の版更新 1 回と予熱 2 回、測定 9 回で ID 42 の最終版は 12 になります。
+3. DB の実行順を巡回し、各条件の 9 回の生データと中央値を記録します。キャッシュは破棄しません。計測範囲はクライアントの SQL 発行から結果取得または COMMIT の応答までです。接続、初期投入、統計取得、計画の表示、検算は計測外です。主キーと範囲のリテラルは反復ごとに変えます。
+4. 各製品の EXPLAIN は推定計画です。MySQL では同じ表と集計で既定、IGNORE INDEX、FORCE INDEX を巡回し、別途 EXPLAIN ANALYZE の実測行数と経路も保存します。
+
+通信、ドライバー、SQL の解析と計画再利用の差が時間に含まれます。各製品の統計、メモリ管理、ログ設定も異なります。単一クライアントでの予備測定です。高負荷の処理能力、電源断時の耐久性、製品の総合的な優劣は評価していません。
