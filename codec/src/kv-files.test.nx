@@ -1,0 +1,35 @@
+import { Test, Expect } from '@naxus/test';
+import { KvFiles } from './kv-files.nx';
+import { Octet } from './octet.nx';
+
+class KvFilesTest {
+  constructor(private store: KvFiles) {}
+
+  @Test("save with no pairs prepares a zero-row COPY frame")
+  empty() {
+    let args = new List<string> {};
+    args.add("save");
+    args.add("unused");
+    let out = new List<Octet> {};
+    Expect.equal(this.store.prepare(args, 2, out), true);
+    Expect.equal(out.length(), 21);
+    Expect.equal(int(out[19].value), 255);
+    Expect.equal(int(out[20].value), 255);
+    Expect.equal(this.store.prepare(args, 2, out), false);
+    Expect.equal(out.length(), 21);
+  }
+
+  @Test("reject unpaired paths and 257 pairs before opening any input")
+  count() {
+    let args = new List<string> {};
+    args.add("save");
+    args.add("unused");
+    args.add("no-file");
+    let out = new List<Octet> {};
+    Expect.equal(this.store.prepare(args, -1, out), false);
+    Expect.equal(this.store.prepare(args, 2, out), false);
+    for (let i = 1; i < 514; i = i + 1) { args.add("no-file"); }
+    Expect.equal(this.store.prepare(args, 2, out), false);
+    Expect.equal(out.length(), 0);
+  }
+}

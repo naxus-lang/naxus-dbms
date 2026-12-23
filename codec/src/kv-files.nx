@@ -1,0 +1,68 @@
+import { Files } from '@naxus/io/files';
+import { KvCopy } from './kv-copy.nx';
+import { Octet } from './octet.nx';
+import { KvSpan } from './kv-span.nx';
+
+class KvFiles {
+  constructor(private files: Files, private codec: KvCopy) {}
+
+  // A short read is not EOF. Bound the entire input, including the
+  // last chunk, before adding any of that chunk to the scratch buffer.
+  append(path: string, scratch: List<Octet>, limit: int): boolean {
+    let reader = this.files.openRead(path);
+    let done = false;
+    for (; done == false; ) {
+      match (reader.read()) {
+        .Data(chunk) => {
+          if (chunk.size > limit - scratch.length()) {
+            reader.close();
+            return false;
+          }
+          for (let i = 0; i < chunk.size; i = i + 1) {
+            scratch.add(new Octet { value: chunk.data[i] });
+          }
+        }
+        .Eof => { done = true; }
+      }
+    }
+    reader.close();
+    return true;
+  }
+
+  // Keep the old bytes and spans on read, close or validation failure.
+  restore(path: string, generation: int, data: List<Octet>, rows: List<KvSpan>): boolean {
+    let incoming = new List<Octet> {};
+    if (this.append(path, incoming, 1048576) == false) { return false; }
+    if (this.codec.decode(1, generation, incoming, rows) == false) { return false; }
+    for (; data.length() > 0; ) { data.pop(); }
+    for (let i = 0; i < incoming.length(); i = i + 1) { data.add(incoming[i]); }
+    return true;
+  }
+
+  // Read pairs of key/value files. The destination is opened only after
+  // all source files are closed and the encoder accepts the entire set.
+  prepare(args: List<string>, first: int, encoded: List<Octet>): boolean {
+    if (first < 0) { return false; }
+    if (encoded.length() != 0) { return false; }
+    let count = args.length() - first;
+    if (count < 0) { return false; }
+    if (count % 2 != 0) { return false; }
+    if (count > 512) { return false; }
+    let data = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    let limit = 1048576 - 21 - (count / 2) * 10;
+    for (let i = first; i < args.length(); i = i + 2) {
+      let k = data.length();
+      let keyEnd = k + 256;
+      if (keyEnd > limit) { keyEnd = limit; }
+      if (this.append(args[i], data, keyEnd) == false) { return false; }
+      let v = data.length();
+      if (v == k) { return false; }
+      let valueEnd = v + 65536;
+      if (valueEnd > limit) { valueEnd = limit; }
+      if (this.append(args[i + 1], data, valueEnd) == false) { return false; }
+      rows.add(new KvSpan { generation: 1, key: k, keySize: v - k, value: v, valueSize: data.length() - v });
+    }
+    return this.codec.encode(1, 1, data, rows, encoded);
+  }
+}

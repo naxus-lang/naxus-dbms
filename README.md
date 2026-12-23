@@ -1,6 +1,6 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.1.2 でバイナリのキーと値をメモリ上で変換する処理を実装しました。Native 入出力、保存形式、GPU、既存 DBMS も比較できます。データを永続化して検索を受け付ける DBMS は開発前です。
+Naxus 製 DBMS の開発用リポジトリです。M29.1.3 でバイナリのキーと値を新しいファイルに保存し、別プロセスから全件または指定したキーの値を読み戻せるようになりました。更新・削除、障害復旧、サーバーは未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
@@ -38,7 +38,55 @@ PostgreSQL とも照合する場合は、試験専用の Compose プロジェク
 )
 ```
 
-[試験用の実行ファイル](codec/src/main.nx)は一時ディレクトリで入力と検算用の出力を受け渡します。ファイル操作とプロセス起動は[変換時間の測定](codec/measure.py)から除外します。M29.1.3 の保存・再読込は別の工程です。
+[試験用の実行ファイル](codec/src/main.nx)は一時ディレクトリで入力と検算用の出力を受け渡します。ファイル操作とプロセス起動は[変換時間の測定](codec/measure.py)から除外します。
+
+## M29.1.3 ファイルの新規作成と再読込
+
+[ファイルの読み込みと保存準備](codec/src/kv-files.nx)と[コマンド](codec/src/main.nx)は前節の変換処理を使います。1 ファイルは最大 256 件、合計 1 MiB です。macOS arm64 でリポジトリ直下から実行します。
+
+```sh
+python3 -B codec/check_files.py .work/sdk
+python3 -B codec/measure_files.py
+python3 -B codec/measure_files.py --report
+```
+
+[ファイル試験](codec/check_files.py)は通常の SDK で別プロセスでの復元、名前付きパイプでの分割読み込み、既存ファイルの保護、同じパスへの同時保存を確認します。次に一時ディレクトリに SDK と試験対象をコピーし、[試験用の I/O](codec/tests/io_test.h)で読み込み・書き込み・close の失敗を再現します。元の SDK は変更しません。PostgreSQL とも照合する場合は前節の Compose 手順の最後の Python コマンドを `python3 -B ../codec/check_files.py ../.work/sdk --postgres` に替えてください。
+
+[保存と再読込の測定](codec/measure_files.py)は上の試験で作った Release 実行ファイルを使います。毎回別のプロセスを起動し、実行時間とピーク RSS を別々に測定します。`codec/out/files-timing.csv` と `codec/out/files-rss.csv` は再測定時に上書きされます。[検証結果と測定範囲](../naxus-docs/development/dbms/kv-files.md)を参照してください。
+
+### 2 件を保存する例
+
+試験後、次の例をリポジトリ直下から実行できます。作成した一時ディレクトリのパスを最初に表示します。
+
+```sh
+(
+    set -eu
+    exe="$PWD/codec/out/release/kv-copy"
+    work=$(mktemp -d)
+    printf '%s\n' "$work"
+    cd "$work"
+    printf '\001' > key1
+    printf '\002' > key2
+    printf '\000\377' > value1
+    : > value2
+    "$exe" save articles.bin key1 value1 key2 value2
+    "$exe" inspect articles.bin
+    "$exe" load articles.bin fields.bin
+    "$exe" get articles.bin key1 result
+    cmp value1 result
+    "$exe" get articles.bin key2 empty
+    cmp value2 empty
+)
+```
+
+| コマンド | 動作 |
+|---|---|
+| `save 保存先 [キーファイル 値ファイル]...` | 全入力を検査して新規保存します。引数の組を省くと 0 件を保存します。 |
+| `inspect 保存元` | ファイル全体を読み込んで検査し、各キーと値のバイト数を順に 1 行ずつ出力します。 |
+| `load 保存元 出力先` | 全件のキーと値を順に連結して新規ファイルに書き出します。区切りは `inspect` と同じ標準出力の長さから復元できます。 |
+| `get 保存元 キーファイル 出力先` | 指定したキーの値だけを新規ファイルに書き出します。空値なら 0 バイトのファイルができます。不在なら出力ファイルを作りません。 |
+
+終了値は成功 0、引数エラー 1、不正な入力 2、内部検算の失敗 3、キー不在 4、入出力エラー 7 です。入出力エラーでは操作名とパスを標準出力に記録します。既存ファイルには上書きしません。途中失敗時には新規ファイルの一部または全部が残る場合があります。呼び出し側は終了値を確認し、失敗時には別の新規パスに再試行してください。正常終了後の再読込を対象とし、電源断時の永続性は保証していません。
 
 ## DBMS 性能比較基盤
 
@@ -175,4 +223,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.1.3 ではファイルの新規作成、分割読み込み、正常終了後の別プロセスからの照合を検証します。保存形式と索引の候補は[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。強制終了時の復旧と耐久性は M29.3 で検証します。
+M29.1.4 では追加・上書き・削除の結果を別の新規ファイルに保存し、再起動後の全件と旧ファイルの内容を検証します。保存形式と索引の候補は[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。強制終了時の復旧と耐久性は M29.3 で検証します。

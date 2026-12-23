@@ -3,52 +3,12 @@ import { Process } from '@naxus/process/process';
 import { KvCopy } from './kv-copy.nx';
 import { Octet } from './octet.nx';
 import { KvSpan } from './kv-span.nx';
+import { UseInterceptor } from '@naxus/di/use-interceptor';
+import { FileErrors } from './file-errors.nx';
+import { KvFiles } from './kv-files.nx';
 
-// Test adapter only. File operations are outside the in-memory codec.
 class App {
-  constructor(private files: Files, private process: Process, private codec: KvCopy) {}
-
-  load(path: string, bytes: List<Octet>): boolean {
-    let reader = this.files.openRead(path);
-    let done = false;
-    for (; done == false; ) {
-      match (reader.read()) {
-        .Data(chunk) => {
-          if (chunk.size > 1048577 - bytes.length()) {
-            reader.close();
-            return false;
-          }
-          for (let i = 0; i < chunk.size; i = i + 1) {
-            bytes.add(new Octet { value: chunk.data[i] });
-          }
-        }
-        .Eof => { done = true; }
-      }
-    }
-    reader.close();
-    return true;
-  }
-
-  // Read a hand-supplied key and value file for every entry. This path
-  // never calls the decoder, even when generating the very first fixture.
-  encodeFiles(args: List<string>, encoded: List<Octet>): int {
-    if (args.length() % 2 != 1) { return 1; }
-    if (args.length() > 515) { return 2; }
-    let data = new List<Octet> {};
-    let rows = new List<KvSpan> {};
-    for (let i = 1; i < args.length(); i = i + 2) {
-      let k = data.length();
-      if (this.load(args[i], data) == false) { return 2; }
-      let v = data.length();
-      if (this.load(args[i + 1], data) == false) { return 2; }
-      rows.add(new KvSpan { generation: 1, key: k, keySize: v - k, value: v, valueSize: data.length() - v });
-    }
-    if (this.codec.encode(1, 1, data, rows, encoded) == false) {
-      if (encoded.length() != 0) { return 3; }
-      return 2;
-    }
-    return 0;
-  }
+  constructor(private files: Files, private process: Process, private codec: KvCopy, private store: KvFiles, private errors: FileErrors) {}
 
   // Export the actual fields, including their boundaries, independently
   // of re-encoding. Check every byte returned by the owned-value path.
@@ -56,8 +16,6 @@ class App {
     for (let i = 0; i < rows.length(); i = i + 1) {
       let k = rows[i].key;
       let v = rows[i].value;
-      console.log(rows[i].keySize);
-      console.log(rows[i].valueSize);
       for (let j = 0; j < rows[i].keySize; j = j + 1) { raw.add(data[k + j]); }
       let owned = new List<Octet> {};
       if (this.codec.copyValue(1, data, rows, i, owned) == false) { return false; }
@@ -91,31 +49,101 @@ class App {
     return total;
   }
 
+  @UseInterceptor(FileErrors)
   run() {
     let args = this.process.args();
     if (args.length() == 0) { return 1.0; }
     let buf = new Array<u8, 4096> {};
     let out = new List<Octet> {};
     let raw = new List<Octet> {};
-    if (args[0] == "encode") {
-      let rc = this.encodeFiles(args, out);
-      if (rc == 2) { return 2.0; }
-      if (rc != 0) { return 3.0; }
-    } else {
-      if (args.length() != 1) { return 1.0; }
-      let data = new List<Octet> {};
-      if (this.load("input.bin", data) == false) { return 2.0; }
-      let rows = new List<KvSpan> {};
-      rows.add(new KvSpan { generation: 7, key: 0, keySize: 1, value: 1, valueSize: 0 });
-      if (this.codec.decode(1, 1, data, rows) == false) {
-        if (rows.length() != 1) { return 3.0; }
-        if (rows[0].generation != 7) { return 3.0; }
+    let data = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    let command = args[0];
+    if (command == "inspect") {
+      if (args.length() != 2) { return 1.0; }
+      if (this.store.restore(args[1], 1, data, rows) == false) { return 2.0; }
+      this.report(rows);
+      return 0.0;
+    }
+    let destination = "output.bin";
+    let first = 0;
+    if (command == "encode") { first = 1; }
+    if (command == "save") {
+      if (args.length() < 2) { return 1.0; }
+      if (args.length() % 2 != 0) { return 1.0; }
+      first = 2;
+      destination = args[1];
+    }
+    if (first != 0) {
+      if (this.store.prepare(args, first, out) == false) {
+        if (out.length() != 0) { return 3.0; }
         return 2.0;
       }
-      if (args[0] != "decode") { return this.measure(args[0], data, rows); }
-      if (this.fields(data, rows, raw) == false) { return 3.0; }
-      if (this.codec.encode(1, 1, data, rows, out) == false) { return 3.0; }
+    } else {
+      let source = "input.bin";
+      if (command == "load") {
+        if (args.length() != 3) { return 1.0; }
+        source = args[1];
+        destination = args[2];
+      } else {
+        if (command == "get") {
+          if (args.length() != 4) { return 1.0; }
+          source = args[1];
+          destination = args[3];
+        } else {
+          if (args.length() != 1) { return 1.0; }
+          if (command != "decode") {
+            if (command.startsWith("bench-") == false) { return 1.0; }
+          }
+        }
+      }
+      if (command.startsWith("bench-")) {
+        if (this.store.append(source, data, 1048576) == false) { return 2.0; }
+        if (this.codec.decode(1, 1, data, rows) == false) { return 2.0; }
+        return this.measure(command, data, rows);
+      }
+      if (command == "decode") {
+        // The codec check command verifies preservation on a rejected load.
+        rows.add(new KvSpan { generation: 7, key: 0, keySize: 1, value: 1, valueSize: 0 });
+        data.add(new Octet { value: u8(97) });
+      }
+      if (this.store.restore(source, 1, data, rows) == false) {
+        if (command == "decode") {
+          if (rows.length() != 1) { return 3.0; }
+          if (rows[0].generation != 7) { return 3.0; }
+          if (data.length() != 1) { return 3.0; }
+          if (int(data[0].value) != 97) { return 3.0; }
+        }
+        return 2.0;
+      }
+      if (command == "get") {
+        let key = new List<Octet> {};
+        if (this.store.append(args[2], key, 256) == false) { return 2.0; }
+        if (key.length() == 0) { return 2.0; }
+        for (let i = 0; i < key.length(); i = i + 1) { buf[i] = key[i].value; }
+        let index = this.codec.find(1, data, rows, buf.slice(0, key.length()));
+        if (index < 0) { return 4.0; }
+        if (this.codec.copyValue(1, data, rows, index, out) == false) { return 3.0; }
+      }
+      if (command == "load") {
+        if (this.fields(data, rows, out) == false) { return 3.0; }
+      }
+      if (command == "decode") {
+        if (this.fields(data, rows, raw) == false) { return 3.0; }
+        if (this.codec.encode(1, 1, data, rows, out) == false) { return 3.0; }
+      }
     }
+    // openWrite creates exclusively. No success or row lengths before close.
+    let writer = this.files.openWrite(destination);
+    for (let p = 0; p < out.length(); p = p + 4096) {
+      let n = out.length() - p;
+      if (n > 4096) { n = 4096; }
+      for (let i = 0; i < n; i = i + 1) { buf[i] = out[p + i].value; }
+      writer.write(buf.slice(0, n));
+    }
+    writer.close();
+    if (command == "load") { this.report(rows); }
+    if (command != "decode") { return 0.0; }
     let fields = this.files.openWrite("fields.bin");
     for (let p = 0; p < raw.length(); p = p + 4096) {
       let n = raw.length() - p;
@@ -124,15 +152,15 @@ class App {
       fields.write(buf.slice(0, n));
     }
     fields.close();
-    let writer = this.files.openWrite("output.bin");
-    for (let p = 0; p < out.length(); p = p + 4096) {
-      let n = out.length() - p;
-      if (n > 4096) { n = 4096; }
-      for (let i = 0; i < n; i = i + 1) { buf[i] = out[p + i].value; }
-      writer.write(buf.slice(0, n));
-    }
-    writer.close();
+    this.report(rows);
     return 0.0;
+  }
+
+  report(rows: List<KvSpan>): void {
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      console.log(rows[i].keySize);
+      console.log(rows[i].valueSize);
+    }
   }
 
   measure(command: string, data: List<Octet>, rows: List<KvSpan>): double {
