@@ -1,0 +1,4 @@
+name = "disk-probe"
+version = "0.1.0"
+type = "application"
+target = "native"

@@ -1,0 +1,20 @@
+import { Files } from '@naxus/io/files';
+
+class App {
+  constructor(private files: Files) {}
+
+  run() {
+    let reader = this.files.openRead("input.bin");
+    let writer = this.files.openWrite("output.bin");
+    let done = false;
+    for (; done == false; ) {
+      match (reader.read()) {
+        .Data(chunk) => { writer.write(chunk.data.slice(0, chunk.size)); }
+        .Eof => { done = true; }
+      }
+    }
+    writer.close();
+    reader.close();
+    return 0.0;
+  }
+}

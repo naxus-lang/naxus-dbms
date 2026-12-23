@@ -1,0 +1,143 @@
+import { Files } from '@naxus/io/files';
+
+// Independent verifier for bounded test files. The oracle is in logical ID order.
+class App {
+  constructor(private files: Files) {}
+
+  load(path: string, data: List<int>): void {
+    let stream = this.files.openRead(path);
+    let done = false;
+    for (; done == false; ) {
+      match (stream.read()) {
+        .Data(chunk) => {
+          for (let i = 0; i < chunk.size; i = i + 1) {
+            data.add(int(chunk.data[i]));
+          }
+        }
+        .Eof => { done = true; }
+      }
+    }
+    stream.close();
+  }
+
+  word(data: List<int>, pos: int): int {
+    return data[pos] + (data[pos + 1] << 8);
+  }
+
+  number(data: List<int>, pos: int): int {
+    return this.word(data, pos) + (this.word(data, pos + 2) << 16);
+  }
+
+  checkPage(page: List<int>, pageId: int, index: List<int>, oracle: List<int>): int {
+    let size = page.length();
+    let mode = this.number(oracle, 4);
+    let slots = this.word(page, 0);
+    let top = size;
+    let live = 0;
+    if (this.number(page, 4) != pageId) { return -1; }
+    if (8 + slots * 4 > size) { return -1; }
+    for (let i = 0; i < slots; i = i + 1) {
+      let pos = this.word(page, 8 + i * 4);
+      let width = this.word(page, 10 + i * 4);
+      if (width == 0) {
+        if (pos != 0) { return -1; }
+      } else {
+        if (pos < 8 + slots * 4) { return -1; }
+        if (pos + width != top) { return -1; }
+        if (width < 4) { return -1; }
+        top = pos;
+        let rid = this.number(page, pos);
+        if (rid >= this.number(oracle, 8)) { return -1; }
+        if (this.number(index, rid * 12 + 4) != pageId) { return -1; }
+        if (this.number(index, rid * 12 + 8) != i) { return -1; }
+        let ref = 12 + rid * 28;
+        let body = pos + 4;
+        if (mode == 0) {
+          if (width < 20) { return -1; }
+          for (let k = 0; k < 16; k = k + 1) {
+            if (page[body + k] != oracle[ref + 4 + k]) { return -1; }
+          }
+          body = body + 16;
+        }
+        if (pos + width - body != this.number(oracle, ref + 20)) { return -1; }
+        let pattern = this.number(oracle, ref + 24);
+        for (let k = body; k < pos + width; k = k + 1) {
+          if (page[k] != ((pattern + k - body) & 255)) { return -1; }
+        }
+        live = live + 1;
+      }
+    }
+    if (this.word(page, 2) != top) { return -1; }
+    return live;
+  }
+
+  run() {
+    let oracle = new List<int> {};
+    let index = new List<int> {};
+    let meta = new List<int> {};
+    this.load("expected.bin", oracle);
+    this.load("index.bin", index);
+    this.load("meta.bin", meta);
+    if (oracle.length() < 12) { return 2.0; }
+    let size = this.number(oracle, 0);
+    let mode = this.number(oracle, 4);
+    let n = this.number(oracle, 8);
+    if (size < 4096) { return 2.0; }
+    if (size > 16384) { return 2.0; }
+    if (mode > 2) { return 2.0; }
+    if (oracle.length() != 12 + n * 28) { return 2.0; }
+    if (index.length() != n * 12) { return 2.0; }
+    if (mode == 0) {
+      if (meta.length() != 0) { return 2.0; }
+    } else {
+      if (meta.length() != 16 * n) { return 2.0; }
+    }
+    let live = 0;
+    for (let i = 0; i < n; i = i + 1) {
+      let ref = 12 + i * 28;
+      if (this.number(index, 12 * i) != 2 * i + 1) { return 3.0; }
+      if (this.number(oracle, ref) == 0) {
+        if (this.number(index, 12 * i + 4) != 4294967295) { return 3.0; }
+      } else {
+        live = live + 1;
+        if (mode > 0) {
+          for (let k = 0; k < 4; k = k + 1) {
+            let offset = i * 16 + k * 4;
+            if (mode == 2) { offset = k * n * 4 + i * 4; }
+            if (this.number(meta, offset) != this.number(oracle, ref + 4 + k * 4)) { return 3.0; }
+          }
+        }
+      }
+    }
+    // The input can be much larger than one page. Reuse the buffer.
+    let page = new List<int> {};
+    for (let i = 0; i < size; i = i + 1) { page.add(0); }
+    let pos = 0;
+    let pageId = 0;
+    let seen = 0;
+    let stream = this.files.openRead("data.bin");
+    let done = false;
+    for (; done == false; ) {
+      match (stream.read()) {
+        .Data(chunk) => {
+          for (let j = 0; j < chunk.size; j = j + 1) {
+            page[pos] = int(chunk.data[j]);
+            pos = pos + 1;
+            if (pos == size) {
+              let count = this.checkPage(page, pageId, index, oracle);
+              if (count < 0) { stream.close(); return 4.0; }
+              seen = seen + count;
+              pos = 0;
+              pageId = pageId + 1;
+            }
+          }
+        }
+        .Eof => { done = true; }
+      }
+    }
+    stream.close();
+    if (pos != 0) { return 5.0; }
+    if (seen != live) { return 5.0; }
+    return 0.0;
+  }
+}

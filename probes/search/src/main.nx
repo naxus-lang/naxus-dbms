@@ -1,0 +1,186 @@
+import { Process } from '@naxus/process/process';
+
+// Eight int64 columns, sorted by unique odd id. Layout is (block, step, pitch).
+// row: (n, 8, 1), column: (n, 1, n), grouped: (128, 1, 128).
+class App {
+  constructor(private process: Process) {}
+
+  cell(row: int, column: int): int {
+    if (column == 0) { return 2 * row + 1; }
+    if (column == 1) { return (row * 37 + 7) % 64; }
+    if (column == 2) { return (row * 19 + 11) % 10007 - 5003; }
+    return row * (column + 3) + column;
+  }
+
+  fill(data: List<int>, n: int, pitch: int): void {
+    for (let base = 0; base < n; base = base + pitch) {
+      for (let col = 0; col < 8; col = col + 1) {
+        for (let j = 0; j < pitch; j = j + 1) {
+          data.add(this.cell(base + j, col));
+        }
+      }
+    }
+  }
+
+  // Return position of the first field of the matching row, or -1.
+  linear(data: List<int>, n: int, block: int, step: int, key: int): int {
+    for (let base = 0; base < n * 8; base = base + block * 8) {
+      let end = base + block * step;
+      for (let p = base; p < end; p = p + step) {
+        if (data[p] == key) { return p; }
+      }
+    }
+    return -1;
+  }
+
+  offset(row: int, block: int, step: int): int {
+    let j = row & (block - 1);
+    return (row - j) * 8 + j * step;
+  }
+
+  binary(data: List<int>, n: int, block: int, step: int, key: int): int {
+    let lo = 0;
+    let hi = n;
+    for (; lo < hi; ) {
+      let mid = (lo + hi) >> 1;
+      let p = this.offset(mid, block, step);
+      let id = data[p];
+      if (id == key) { return p; }
+      if (id < key) { lo = mid + 1; } else { hi = mid; }
+    }
+    return -1;
+  }
+
+  fullRow(data: List<int>, p: int, pitch: int): int {
+    let total = 0;
+    for (let col = 0; col < 8; col = col + 1) {
+      total = total + data[p + col * pitch] * (col + 1);
+    }
+    return total;
+  }
+
+  verify(data: List<int>, n: int, block: int, step: int, pitch: int): boolean {
+    // Check every field, including signs, across all block boundaries.
+    for (let i = 0; i < n; i = i + 1) {
+      let p = this.offset(i, block, step);
+      for (let col = 0; col < 8; col = col + 1) {
+        if (data[p + col * pitch] != this.cell(i, col)) { return false; }
+      }
+    }
+    let keys = new List<int> {};
+    keys.add(-1); keys.add(0); keys.add(1); keys.add(255); keys.add(257);
+    keys.add(n); keys.add(n + 1); keys.add(2 * n - 1); keys.add(2 * n + 1);
+    for (let i = 0; i < keys.length(); i = i + 1) {
+      let key = keys[i];
+      let p = this.binary(data, n, block, step, key);
+      if (p != this.linear(data, n, block, step, key)) { return false; }
+      let expected = -1;
+      if (key > 0) {
+        if (key < n * 2) {
+          if ((key & 1) == 1) { expected = this.offset(key >> 1, block, step); }
+        }
+      }
+      if (p != expected) { return false; }
+    }
+    return true;
+  }
+
+  scan(data: List<int>, n: int, block: int, step: int, pitch: int, task: int): int {
+    let total = 0;
+    for (let base = 0; base < n * 8; base = base + block * 8) {
+      let end = base + block * step;
+      if (task == 3) {
+        for (let p = base; p < end; p = p + step) {
+          total = total + data[p + 2 * pitch];
+        }
+      } else {
+        if (task == 4) {
+          for (let p = base; p < end; p = p + step) {
+            if (data[p + pitch] == 7) {
+              total = total + data[p + 2 * pitch];
+            }
+          }
+        } else {
+          for (let p = base; p < end; p = p + step) {
+            total = total + this.fullRow(data, p, pitch);
+          }
+        }
+      }
+    }
+    return total;
+  }
+
+  batch(data: List<int>, n: int, block: int, step: int, pitch: int, task: int, reps: int): int {
+    let total = 0;
+    if (task < 3) {
+      let row = 123;
+      for (let i = 0; i < reps; i = i + 1) {
+        row = (row * 1664525 + 1013904223) & (n - 1);
+        let key = row * 2 + 1;
+        let p = 0;
+        if (task == 0) {
+          p = this.linear(data, n, block, step, key);
+        } else {
+          if (task == 1) {
+            p = this.binary(data, n, block, step, key);
+          } else {
+            p = this.offset(row, block, step);
+          }
+        }
+        if (p < 0) { return -1; }
+        total = total + this.fullRow(data, p, pitch);
+      }
+    } else {
+      for (let i = 0; i < reps; i = i + 1) {
+        total = total + this.scan(data, n, block, step, pitch, task);
+      }
+    }
+    return total;
+  }
+
+  suite(n: int, rounds: int): boolean {
+    let rows = new List<int> {};
+    let columns = new List<int> {};
+    let groups = new List<int> {};
+    this.fill(rows, n, 1);
+    this.fill(columns, n, n);
+    this.fill(groups, n, 128);
+    if (this.verify(rows, n, n, 8, 1) == false) { return false; }
+    if (this.verify(columns, n, n, 1, n) == false) { return false; }
+    if (this.verify(groups, n, 128, 1, 128) == false) { return false; }
+    for (let task = 0; task < 6; task = task + 1) {
+      let reps = 1;
+      if (rounds > 1) {
+        if (task == 0) { reps = 4194304 / n; }
+        if (task == 1) { reps = 8192; }
+        if (task == 2) { reps = 65536; }
+        if (task == 3) { reps = 2097152 / n; }
+        if (task == 4) { reps = 2097152 / n; }
+        if (task == 5) { reps = 524288 / n; }
+      }
+      for (let sample = 0; sample < rounds; sample = sample + 1) {
+        for (let j = 0; j < 3; j = j + 1) {
+          let mode = (sample + j) % 3;
+          let result = 0;
+          console.log("begin");
+          if (mode == 0) { result = this.batch(rows, n, n, 8, 1, task, reps); }
+          if (mode == 1) { result = this.batch(columns, n, n, 1, n, task, reps); }
+          if (mode == 2) { result = this.batch(groups, n, 128, 1, 128, task, reps); }
+          console.log(result);
+        }
+      }
+    }
+    return true;
+  }
+
+  run() {
+    let args = this.process.args();
+    let rounds = 1;
+    if (args.length() > 0) {
+      if (args[0] == "bench") { rounds = 15; }
+    }
+    if (this.suite(4096, rounds) == false) { return 1.0; }
+    if (this.suite(524288, rounds) == false) { return 2.0; }
+    return 0.0;
+  }
+}
