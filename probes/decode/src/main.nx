@@ -1,0 +1,153 @@
+import { Files } from '@naxus/io/files';
+import { Process } from '@naxus/process/process';
+
+// A bounded test of PostgreSQL binary COPY (int4, int4, bytea), no NULLs.
+// Mode 0 projects the two integers, 1 retains spans, 2 owns the payload.
+class App {
+  constructor(private files: Files, private process: Process) {}
+
+  word(data: Slice<u8>, p: int): int {
+    return (int(data[p]) << 8) + int(data[p + 1]);
+  }
+
+  unsigned(data: Slice<u8>, p: int): int {
+    return (this.word(data, p) << 16) + this.word(data, p + 2);
+  }
+
+  signed(data: Slice<u8>, p: int): int {
+    let v = this.unsigned(data, p);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+  }
+
+  header(data: Slice<u8>): boolean {
+    if (data.length() < 21) { return false; }
+    if (this.unsigned(data, 0) != 1346847567) { return false; }
+    if (this.unsigned(data, 4) != 1348012799) { return false; }
+    if (this.word(data, 8) != 3338) { return false; }
+    if (int(data[10]) != 0) { return false; }
+    if (this.unsigned(data, 11) != 0) { return false; }
+    return this.unsigned(data, 15) == 0;
+  }
+
+  run() {
+    let args = this.process.args();
+    if (args.length() < 1) { return 1.0; }
+    if (args.length() > 2) { return 1.0; }
+    let reader = this.files.openRead("input.bin");
+    let input = new Array<u8, 4096> {};
+    let size = 0;
+    let done = false;
+    for (; done == false; ) {
+      match (reader.read()) {
+        .Data(chunk) => {
+          if (chunk.size > 4096 - size) {
+            reader.close();
+            return 2.0;
+          }
+          for (let i = 0; i < chunk.size; i = i + 1) { input[size + i] = chunk.data[i]; }
+          size = size + chunk.size;
+        }
+        .Eof => { done = true; }
+      }
+    }
+    reader.close();
+    let mode = 0;
+    if (args[0] == "view") { mode = 1; }
+    if (args[0] == "owned") { mode = 2; }
+    if (mode == 0) {
+      if (args[0] != "numbers") { return 1.0; }
+    }
+    let reps = 1;
+    if (args.length() == 2) {
+      if (args[1] != "bench") { return 1.0; }
+      reps = 200000;
+    }
+    let timed = reps > 1;
+    // 185 is floor((4096 - 21) / 22), the maximum with zero-length bodies.
+    let ids = new Array<int, 185> {};
+    let scores = new Array<int, 185> {};
+    let starts = new Array<int, 185> {};
+    let sizes = new Array<int, 185> {};
+    let owned = new Array<u8, 4096> {};
+    let rows = 0;
+    let used = 0;
+    let answer = 0;
+    if (timed) { console.log("begin"); }
+    for (let rep = 0; rep < reps; rep = rep + 1) {
+      if (this.header(input.slice(0, size)) == false) { return 2.0; }
+      rows = 0;
+      used = 0;
+      let p = 19;
+      let finished = false;
+      for (; finished == false; ) {
+        if (size - p < 2) { return 2.0; }
+        let fields = this.word(input.slice(0, size), p);
+        if (fields == 65535) {
+          if (size - p != 2) { return 2.0; }
+          finished = true;
+        } else {
+          if (fields != 3) { return 2.0; }
+          if (size - p < 22) { return 2.0; }
+          if (this.unsigned(input.slice(0, size), p + 2) != 4) { return 2.0; }
+          if (this.unsigned(input.slice(0, size), p + 10) != 4) { return 2.0; }
+          let n = this.unsigned(input.slice(0, size), p + 18);
+          if (n > size - p - 22) { return 2.0; }
+          if (rows >= 185) { return 2.0; }
+          ids[rows] = this.signed(input.slice(0, size), p + 6);
+          scores[rows] = this.signed(input.slice(0, size), p + 14);
+          p = p + 22;
+          if (mode != 0) {
+            sizes[rows] = n;
+            if (mode == 1) {
+              starts[rows] = p;
+            } else {
+              starts[rows] = used;
+              for (let k = 0; k < n; k = k + 1) { owned[used + k] = input[p + k]; }
+              used = used + n;
+            }
+          }
+          rows = rows + 1;
+          p = p + n;
+        }
+      }
+      for (let r = 0; r < rows; r = r + 1) {
+        answer = answer + ids[r] + 3 * scores[r];
+      }
+    }
+    if (timed) { console.log(answer); }
+    // The verifier observes every result byte outside the timing interval.
+    let out = new Array<u8, 4096> {};
+    for (let i = 0; i < 19; i = i + 1) { out[i] = input[i]; }
+    let p = 19;
+    for (let r = 0; r < rows; r = r + 1) {
+      out[p + 1] = u8(2);
+      if (mode != 0) { out[p + 1] = u8(3); }
+      out[p + 5] = u8(4);
+      out[p + 13] = u8(4);
+      for (let k = 0; k < 4; k = k + 1) {
+        let bits = (3 - k) * 8;
+        out[p + 6 + k] = u8((ids[r] >> bits) & 255);
+        out[p + 14 + k] = u8((scores[r] >> bits) & 255);
+      }
+      p = p + 18;
+      if (mode != 0) {
+        let n = sizes[r];
+        out[p + 2] = u8(n >> 8);
+        out[p + 3] = u8(n & 255);
+        p = p + 4;
+        for (let j = 0; j < n; j = j + 1) {
+          if (mode == 2) { out[p + j] = owned[starts[r] + j]; }
+          else { out[p + j] = input[starts[r] + j]; }
+        }
+        p = p + n;
+      }
+    }
+    out[p] = u8(255);
+    out[p + 1] = u8(255);
+    let writer = this.files.openWrite("output.bin");
+    writer.write(out.slice(0, p + 2));
+    writer.close();
+    return 0.0;
+  }
+}

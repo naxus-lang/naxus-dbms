@@ -14,6 +14,8 @@ Naxus 製 DBMS の開発用リポジトリです。M29.0 の Native 入出力試
 
 [規模別の集計比較](benchmarks/README.md#規模別の集計比較)では 10 万件、100 万件、1,000 万件の専用表を作り、同じ 4 種類の集計の通常応答と DB 内部時間を測ります。通常の `all` とは別に実行します。1,000 万件の検証には数十 GiB の空き容量を使います。
 
+[結合・並行更新・本文検索の比較](benchmarks/README.md#結合並行更新本文検索の比較)では、結合前に集計する効果、複数接続で更新先を分ける効果、同じ長さの本文で重複が減ったときの検索時間を調べます。
+
 ## 入出力試験
 
 macOS arm64、Python 3、Xcode Command Line Tools と Naxus 製開発 SDK を使用します。リポジトリ直下で SDK のルートを指定します。
@@ -38,6 +40,36 @@ python3 -B probes/layout/space.py
 [check.py](probes/layout/check.py) が同じ入力から連続形式と 4・8・16 KiB のページ形式を生成します。Native のコピー処理で新規保存し、別プロセスの [Naxus 検証プログラム](probes/layout/src/main.nx) が全件を復元して、元のキーと値から別形式で作った期待値と照合します。終了コード 2 は構造不正、3 は期待値との不一致です。値の 1 バイトだけを変えた例は、両形式とも期待値との照合で初めて検出できます。
 
 [space.py](probes/layout/space.py) は初期配置の空き領域を変え、1 件の更新が他のページに影響せず収まるかを調べます。先に生成した Debug・Release の両方を使います。ファイル長と再配置による差分を調べる試験です。実機の部分書込量や DBMS の処理速度は測定しません。
+
+## PostgreSQL のバイナリ COPY を使った復号試験
+
+[Naxus Native の検証プログラム](probes/decode/src/main.nx)で、同じ入力から数値 2 列だけを復元する場合、本文の位置と長さも保持する場合、本文を独立した領域にコピーする場合を比較します。M29.1.2 に向けた小規模な試験です。製品の保存形式は未決定です。
+
+macOS arm64、Python 3.9 以降、開発 SDK を使います。リポジトリ直下で以下を実行します。既存の PostgreSQL 比較環境がある場合は、実サーバーとの照合を先に実行できます。
+
+```sh
+(
+    set -eu
+    pg_compose() {
+        docker compose --env-file benchmarks/out/lab.env -f benchmarks/docker/compose.yaml "$@"
+    }
+    pg_compose up -d pg
+    trap 'pg_compose stop pg' EXIT
+    until pg_compose exec -T pg pg_isready -U postgres -d lab; do sleep 1; done
+    python3 -B probes/decode/check.py .work/sdk --postgres
+)
+```
+
+[試験スクリプト](probes/decode/check.py)はオプションを付けずに実行すると Docker を使いません。`--postgres` では、専用の PostgreSQL で定数の SELECT から 3 列と 2 列の COPY を生成します。表の作成・更新は行いません。いずれも Debug・Release で既知の入力、往復変換、数値列の抽出、途中切断や長さの異常を確認します。
+
+```sh
+python3 -B probes/decode/check.py .work/sdk --bench
+python3 -B probes/decode/report.py RUN_ID
+```
+
+`--bench` は正しさの検査後、Release で 2 試行の実行時間と別走行のピーク RSS を記録します。RUN_ID は各試行の最後に出る共通の数値です。[集計スクリプト](probes/decode/report.py)は `probes/decode/out/` の `samples-RUN_ID-1.csv`、`samples-RUN_ID-2.csv` と同じ番号の `rss` ファイルを検査し、集計表を出力します。
+
+試験範囲はヘッダー拡張・フラグ・NULL を含まない `(int4, int4, bytea)` の 4,096 バイト以内です。出力先のバイト列を入力と独立に照合します。復号ループの計測には構造検査と数値列の検算を含め、プロセス起動、ファイル入出力、再符号化は含めません。入力全体がメモリにあり、圧縮、文字列解析、永続化は扱いません。
 
 ## 行検索と列走査の比較
 

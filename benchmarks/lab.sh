@@ -72,6 +72,32 @@ scale_lab() {
         exit 1
     fi
 }
+study() {
+    op=$1
+    rows=$2
+    case "$op:$rows" in
+        joins:100000|joins:1000000|joins:10000000|textscan:100000|textscan:1000000|writers:1000000|ducktext:100000) ;;
+        *) echo "Expected joins 100000/1000000/10000000, textscan 100000/1000000, ducktext 100000 or writers 1000000." >&2; exit 2 ;;
+    esac
+    if [ "$op" = ducktext ]; then
+        set --
+    else
+        if [ ! -s "out/scale-$rows" ]; then
+            echo "Run sh lab.sh scale-prepare $rows first." >&2
+            exit 1
+        fi
+        set -- "$(cat "out/scale-$rows")"
+        if [ "$op" = writers ]; then
+            compose up -d pg mysql oracle
+        else
+            set -- "$@" "$rows"
+            compose up -d pg mysql oracle clickhouse
+        fi
+    fi
+    base="out/$op-$rows-$(date +%Y%m%d-%H%M%S)-$$"
+    python3 -B -m reports.study "$base" docker compose --env-file out/lab.env -f docker/compose.yaml \
+        run --rm -T client -m "workloads.$op" "$@"
+}
 case "${1:-}" in
     up) compose up -d pg mysql oracle ;;
     ps) compose ps -a ;;
@@ -79,6 +105,7 @@ case "${1:-}" in
     build) compose build client ;;
     run|verify|analytics|internal) measure "$1" ;;
     scale-prepare|scale) scale_lab "$1" "${2:-}" ;;
+    joins|textscan|writers|ducktext) study "$1" "${2:-}" ;;
     all)
         compose build client
         trap 'compose stop' EXIT
@@ -88,5 +115,5 @@ case "${1:-}" in
         measure analytics
         measure internal
         ;;
-    *) echo "usage: sh lab.sh all|build|up|ps|stop|run|verify|analytics|internal|scale-prepare|scale|scale-report|report|compare|test" >&2; exit 2 ;;
+    *) echo "usage: sh lab.sh all|build|up|ps|stop|run|verify|analytics|internal|scale-prepare|scale|scale-report|joins|textscan|writers|ducktext|report|compare|test" >&2; exit 2 ;;
 esac

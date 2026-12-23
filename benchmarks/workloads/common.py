@@ -1,10 +1,16 @@
 """Timing and validation shared by transactional and analytical workloads."""
 from statistics import median
+import sys
 import time
 
 from datasets.articles import BODY, N, check, totals
 
 WARMUP = 2
+
+
+def mark_round(i):
+    """Emit the boundary before round i (and once after the last round)."""
+    print("iteration", i, time.time_ns(), file=sys.stderr, flush=True)
 
 
 def aggregate_queries(table, start, rows=N):
