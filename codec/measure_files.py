@@ -19,11 +19,12 @@ OPS = ("save", "inspect")
 WARM = 2
 ROUNDS = 9
 CONDITIONS = tuple(product(CASES, OPS))
+PAIRS = 12
 
 
-def one(d, n, op, target, sources, memory=False):
+def one(d, n, op, target, sources, memory=False, exe=EXE):
     rows = CASES[n]
-    args = [EXE, "save", target, *sources[n]] if op == "save" else [EXE, "inspect", "saved"]
+    args = [exe, "save", target, *sources[n]] if op == "save" else [exe, "inspect", "saved"]
     if memory:
         args = ["/usr/bin/time", "-l", *args]
     wall = time.time_ns()
@@ -90,9 +91,58 @@ def report():
         print(f"| {len(rows)} | {n:,} | " + " | ".join(cells) + " |")
 
 
+def compare(baseline):
+    require(not baseline.samefile(EXE), "specify a separate baseline binary")
+    n = 1048576
+    with TemporaryDirectory() as tmp, (OUT/"files-compare.csv").open("w", newline="") as f:
+        d = Path(tmp)
+        sources = {n: inputs(d, CASES[n])}
+        one(d, n, "save", "saved", sources)
+        writer = csv.writer(f)
+        writer.writerow(("op", "round", "first", "before_ns", "after_ns"))
+        for i in range(-WARM, PAIRS):
+            for op in (OPS if (i//2)%2 == 0 else OPS[::-1]):
+                elapsed = {}
+                order = [("before", baseline), ("after", EXE)]
+                if i % 2:
+                    order.reverse()
+                for name, exe in order:
+                    elapsed[name] = one(d, n, op, f"{name}-{i}", sources, exe=exe)
+                if i >= 0:
+                    writer.writerow((op, i, order[0][0], elapsed["before"], elapsed["after"]))
+
+
+def compare_report():
+    pairs = {}
+    with (OUT/"files-compare.csv").open(newline="") as f:
+        for row in csv.DictReader(f):
+            key = row["op"], int(row["round"])
+            values = int(row["before_ns"])/1e6, int(row["after_ns"])/1e6
+            require(key not in pairs and min(values) > 0, key)
+            require(row["first"] == ("after" if key[1] % 2 else "before"), key)
+            pairs[key] = values
+    require(set(pairs) == set(product(OPS, range(PAIRS))), "missing comparison")
+    print("| 1 MiB の操作 | 変更前 ms | 変更後 ms | 短縮率 | 変更後が短い回数 |")
+    print("|---|---:|---:|---:|---:|")
+    for op, label in zip(OPS, ("新規保存", "再読込")):
+        samples = [pairs[op, i] for i in range(PAIRS)]
+        a, b = map(median, zip(*samples))
+        wins = sum(y < x for x, y in samples)
+        print(f"| {label} | {a:.3f} | {b:.3f} | {100*(1-b/a):.1f}% | {wins}/{PAIRS} |")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--report", action="store_true")
-    if not parser.parse_args().report:
-        measure()
-    report()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--report", action="store_true")
+    mode.add_argument("--compare", type=Path, help="compare a baseline Release executable against this build")
+    mode.add_argument("--compare-report", action="store_true")
+    args = parser.parse_args()
+    if args.compare or args.compare_report:
+        if args.compare:
+            compare(args.compare.resolve())
+        compare_report()
+    else:
+        if not args.report:
+            measure()
+        report()

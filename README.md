@@ -54,6 +54,20 @@ python3 -B codec/measure_files.py --report
 
 [保存と再読込の測定](codec/measure_files.py)は上の試験で作った Release 実行ファイルを使います。毎回別のプロセスを起動し、実行時間とピーク RSS を別々に測定します。`codec/out/files-timing.csv` と `codec/out/files-rss.csv` は再測定時に上書きされます。[検証結果と測定範囲](../naxus-docs/development/dbms/kv-files.md)を参照してください。
 
+1 MiB の入力で、読み込んだ配列を毎回参照する版と、有効範囲を一度だけ `Slice<u8>` で渡す版を比較できます。変更前のソースを一時ディレクトリに展開し、同じ SDK でビルドします。保存・再読込とも各版を 2 回ずつ予熱し、実行順を交互に入れ替えて 12 組ずつ測ります。再集計には `codec/out/files-compare.csv` を使用します。
+
+```sh
+(
+    set -eu
+    baseline=$(mktemp -d)
+    git archive a5599cf codec | tar -x -C "$baseline"
+    sdk="$PWD/.work/sdk"
+    (cd "$baseline/codec" && "$sdk/bin/naxus" build --release)
+    python3 -B codec/measure_files.py --compare "$baseline/codec/out/release/kv-copy"
+    python3 -B codec/measure_files.py --compare-report
+)
+```
+
 ### 2 件を保存する例
 
 試験後、次の例をリポジトリ直下から実行できます。作成した一時ディレクトリのパスを最初に表示します。

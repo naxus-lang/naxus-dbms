@@ -6,6 +6,14 @@ import { KvSpan } from './kv-span.nx';
 class KvFiles {
   constructor(private files: Files, private codec: KvCopy) {}
 
+  // Borrow the valid part of the chunk once. Indexing the array field
+  // directly in the loop is costly with the pinned self-hosted SDK.
+  extend(bytes: Slice<u8>, scratch: List<Octet>): void {
+    for (let i = 0; i < bytes.length(); i = i + 1) {
+      scratch.add(new Octet { value: bytes[i] });
+    }
+  }
+
   // A short read is not EOF. Bound the entire input, including the
   // last chunk, before adding any of that chunk to the scratch buffer.
   append(path: string, scratch: List<Octet>, limit: int): boolean {
@@ -18,9 +26,7 @@ class KvFiles {
             reader.close();
             return false;
           }
-          for (let i = 0; i < chunk.size; i = i + 1) {
-            scratch.add(new Octet { value: chunk.data[i] });
-          }
+          this.extend(chunk.data.slice(0, chunk.size), scratch);
         }
         .Eof => { done = true; }
       }
