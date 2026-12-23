@@ -1,8 +1,44 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.0 の Native 入出力試験、M29.1.1 の保存形式の比較試験、GPU の予備試験、既存 DBMS の共通試験を実行できます。DBMS 本体は未実装です。
+Naxus 製 DBMS の開発用リポジトリです。M29.1.2 でバイナリのキーと値をメモリ上で変換する処理を実装しました。Native 入出力、保存形式、GPU、既存 DBMS も比較できます。データを永続化して検索を受け付ける DBMS は開発前です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
+
+## M29.1.2 キーと値の変換
+
+[変換処理](codec/src/kv-copy.nx)を Native で実装しました。比較相手が同じ入力を独立に生成できるように、PostgreSQL のバイナリ COPY のうち、キーと値がともに `bytea` の 2 列を扱います。製品用のディスク形式は未決定です。[PostgreSQL との違いと試験結果](../naxus-docs/development/dbms/kv-copy.md)を参照してください。
+
+- `encode` はバイト列と[各キー・値の位置と長さ](codec/src/kv-span.nx)を受け取ります。出力には空のリストを指定します。全件を検査した後で出力を始めます。`decode` は末尾まで検査した後に位置と長さの一覧を置き換えます。どちらも入力が不正なら `false` を返し、既存の出力を変更しません。
+- `find` はキーが一致した行の番号を返し、見つからない場合や無効な参照には `-1` を返します。`copyValue` は指定した行の値だけを空の出力先へコピーします。入力は利用中に変更せず、別の入力に替えるときは呼び出し側が新しい正の世代番号を割り当てます。同じ番号の誤用を自動検出する機能はありません。
+- API の版は引数で指定し、現在は 1 だけを受け付けます。COPY のフラグと拡張長はともに 0 とします。キーは 1〜256 バイトで重複不可、値は 0〜65,536 バイトです。NULL は不可です。1 回の変換は最大 256 件、ヘッダーと終端を含めて 1 MiB までです。これらは今回の検証範囲です。
+
+macOS arm64、Python 3.9 以降、開発 SDK（`719bbc9`）でリポジトリ直下から実行します。最初のコマンドは [Native 単体試験](codec/src/kv-copy.test.nx)、Debug・Release のビルド、[独立した期待値との照合](codec/check.py)を行います。測定は Release を使い、結果は `codec/out/timing.csv` と `codec/out/rss.csv` に上書きします。
+
+```sh
+python3 -B codec/check.py .work/sdk
+python3 -B codec/measure.py
+python3 -B codec/measure.py --report
+```
+
+PostgreSQL とも照合する場合は、試験専用の Compose プロジェクトが停止した状態から以下を実行します。サーバーでの出力、Naxus からの取り込み、上限の違いを接続ごとの一時表で検査します。通常の永続表は変更しません。
+
+```sh
+(
+    set -eu
+    cd benchmarks
+    sh lab.sh ps
+    lab_compose() { docker compose --env-file out/lab.env -f docker/compose.yaml "$@"; }
+    trap 'lab_compose stop pg' EXIT
+    lab_compose up -d pg
+    for attempt in $(seq 1 45); do
+        if lab_compose exec -T pg pg_isready -U postgres -d lab >/dev/null; then break; fi
+        sleep 1
+    done
+    python3 -B ../codec/check.py ../.work/sdk --postgres
+)
+```
+
+[試験用の実行ファイル](codec/src/main.nx)は一時ディレクトリで入力と検算用の出力を受け渡します。ファイル操作とプロセス起動は[変換時間の測定](codec/measure.py)から除外します。M29.1.3 の保存・再読込は別の工程です。
 
 ## DBMS 性能比較基盤
 
@@ -139,4 +175,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.1.2 では、入力の境界を検査した上で、値の位置を保持する処理と、入力の再利用後にも必要な値をコピーする処理を検証する案です。[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。保存形式は未選定です。M29.1 の目標は正常終了後に別プロセスから同じキーと値が読めることです。強制終了時の復旧と耐久性は M29.3 で検証します。
+M29.1.3 ではファイルの新規作成、分割読み込み、正常終了後の別プロセスからの照合を検証します。保存形式と索引の候補は[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。強制終了時の復旧と耐久性は M29.3 で検証します。

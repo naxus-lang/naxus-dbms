@@ -1,0 +1,2 @@
+// The pinned self-hosted SDK accepts a list of records with a u8 field.
+struct Octet { value: u8; }

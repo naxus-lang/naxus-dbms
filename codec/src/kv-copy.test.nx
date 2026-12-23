@@ -1,0 +1,96 @@
+import { Test, Expect } from '@naxus/test';
+import { Octet } from './octet.nx';
+import { KvSpan } from './kv-span.nx';
+import { KvCopy } from './kv-copy.nx';
+
+class KvCopyTest {
+  constructor(private codec: KvCopy) {}
+
+  @Test("encode a key and an empty value from separate spans")
+  emptyValue() {
+    let data = new List<Octet> {};
+    data.add(new Octet { value: u8(254) });
+    let rows = new List<KvSpan> {};
+    rows.add(new KvSpan { generation: 2, key: 0, keySize: 1, value: 1, valueSize: 0 });
+    let encoded = new List<Octet> {};
+    Expect.equal(this.codec.encode(1, 2, data, rows, encoded), true);
+    Expect.equal(encoded.length(), 32);
+    Expect.equal(int(encoded[25].value), 254);
+    let decoded = new List<KvSpan> {};
+    Expect.equal(this.codec.decode(1, 9, encoded, decoded), true);
+    let key = [u8(254)];
+    let missing = [u8(255)];
+    Expect.equal(this.codec.find(9, encoded, decoded, key.slice(0, 1)), 0);
+    Expect.equal(this.codec.find(9, encoded, decoded, missing.slice(0, 1)), -1);
+    Expect.equal(decoded[0].valueSize, 0);
+    let copy = new List<Octet> {};
+    Expect.equal(this.codec.copyValue(9, encoded, decoded, 0, copy), true);
+    Expect.equal(copy.length(), 0);
+  }
+
+  @Test("invalidate borrowed offsets and retain an owned value across reuse")
+  lifetime() {
+    let data = new List<Octet> {};
+    data.add(new Octet { value: u8(1) });
+    data.add(new Octet { value: u8(255) });
+    let rows = new List<KvSpan> {};
+    rows.add(new KvSpan { generation: 1, key: 0, keySize: 1, value: 1, valueSize: 1 });
+    let wire = new List<Octet> {};
+    Expect.equal(this.codec.encode(1, 1, data, rows, wire), true);
+    let decoded = new List<KvSpan> {};
+    Expect.equal(this.codec.decode(1, 3, wire, decoded), true);
+    let copy = new List<Octet> {};
+    Expect.equal(this.codec.copyValue(3, wire, decoded, 0, copy), true);
+    wire[30] = new Octet { value: u8(17) };
+    let next = new List<Octet> {};
+    let key = [u8(1)];
+    Expect.equal(this.codec.find(4, wire, decoded, key.slice(0, 1)), -1);
+    Expect.equal(this.codec.copyValue(4, wire, decoded, 0, next), false);
+    Expect.equal(this.codec.encode(1, 4, wire, decoded, next), false);
+    Expect.equal(next.length(), 0);
+    Expect.equal(this.codec.decode(1, 4, wire, decoded), true);
+    Expect.equal(this.codec.copyValue(4, wire, decoded, 1, next), false);
+    Expect.equal(this.codec.copyValue(4, wire, decoded, 0, next), true);
+    Expect.equal(int(next[0].value), 17);
+    Expect.equal(int(copy[0].value), 255);
+  }
+
+  @Test("unknown versions and corrupt trailers leave prior records intact")
+  failure() {
+    let data = new List<Octet> {};
+    data.add(new Octet { value: u8(2) });
+    let rows = new List<KvSpan> {};
+    rows.add(new KvSpan { generation: 6, key: 0, keySize: 1, value: 0, valueSize: 1 });
+    let out = new List<Octet> {};
+    Expect.equal(this.codec.encode(2, 6, data, rows, out), false);
+    Expect.equal(out.length(), 0);
+    Expect.equal(this.codec.encode(1, 6, data, rows, out), true);
+    Expect.equal(this.codec.decode(2, 7, out, rows), false);
+    out.pop();
+    Expect.equal(this.codec.decode(1, 7, out, rows), false);
+    Expect.equal(rows.length(), 1);
+    Expect.equal(rows[0].generation, 6);
+    Expect.equal(rows[0].key, 0);
+    Expect.equal(rows[0].valueSize, 1);
+    Expect.equal(this.codec.encode(1, 6, data, rows, out), false);
+    Expect.equal(out.length(), 32);
+  }
+
+  @Test("negative, huge and overlapping duplicate key spans cannot publish partial bytes")
+  bounds() {
+    let src = new List<Octet> {};
+    src.add(new Octet { value: u8(0) });
+    let out = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    rows.add(new KvSpan { generation: 1, key: 0, keySize: 1, value: 0, valueSize: 1 });
+    rows.add(new KvSpan { generation: 1, key: 0, keySize: 1, value: 1, valueSize: 0 });
+    Expect.equal(this.codec.encode(1, 1, src, rows, out), false);
+    rows[1] = new KvSpan { generation: 1, key: -1, keySize: 1, value: 1, valueSize: 0 };
+    Expect.equal(this.codec.encode(1, 1, src, rows, out), false);
+    rows[1] = new KvSpan { generation: 1, key: 1, keySize: 1, value: 1, valueSize: 0 };
+    Expect.equal(this.codec.encode(1, 1, src, rows, out), false);
+    rows[1] = new KvSpan { generation: 1, key: 0, keySize: 1, value: 4294967295, valueSize: 1 };
+    Expect.equal(this.codec.copyValue(1, src, rows, 1, out), false);
+    Expect.equal(out.length(), 0);
+  }
+}

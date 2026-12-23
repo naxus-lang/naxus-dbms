@@ -1,0 +1,2 @@
+// Byte offsets are valid only within one immutable input generation.
+struct KvSpan { generation: int; key: int; keySize: int; value: int; valueSize: int; }

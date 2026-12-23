@@ -1,0 +1,161 @@
+import { KvSpan } from './kv-span.nx';
+import { Octet } from './octet.nx';
+
+// Version 1 of this API accepts PostgreSQL binary COPY of (bytea, bytea).
+// The version is separate from PostgreSQL's flags. The caller owns the
+// input and assigns a new positive generation on every reuse.
+class KvCopy {
+  word(src: List<Octet>, p: int): int {
+    return (int(src[p].value) << 8) + int(src[p + 1].value);
+  }
+
+  length32(src: List<Octet>, p: int): int {
+    return (this.word(src, p) << 16) + this.word(src, p + 2);
+  }
+
+  valid(size: int, generation: int, row: KvSpan): boolean {
+    if (generation < 1) { return false; }
+    if (row.generation != generation) { return false; }
+    if (row.key < 0) { return false; }
+    if (row.value < 0) { return false; }
+    if (row.keySize < 1) { return false; }
+    if (row.keySize > 256) { return false; }
+    if (row.keySize > size - row.key) { return false; }
+    if (row.valueSize < 0) { return false; }
+    if (row.valueSize > 65536) { return false; }
+    return row.valueSize <= size - row.value;
+  }
+
+  same(src: List<Octet>, a: int, b: int, n: int): boolean {
+    for (let i = 0; i < n; i = i + 1) {
+      if (src[a + i].value != src[b + i].value) { return false; }
+    }
+    return true;
+  }
+
+  matches(src: List<Octet>, p: int, key: Slice<u8>): boolean {
+    for (let i = 0; i < key.length(); i = i + 1) {
+      if (src[p + i].value != key[i]) { return false; }
+    }
+    return true;
+  }
+
+  unique(src: List<Octet>, rows: List<KvSpan>, count: int, key: int, n: int): boolean {
+    for (let i = 0; i < count; i = i + 1) {
+      if (rows[i].keySize == n) {
+        if (this.same(src, rows[i].key, key, n)) { return false; }
+      }
+    }
+    return true;
+  }
+
+  // Parse only into scratch metadata. Replace the previous result once
+  // the entire stream, including the final marker, has been verified.
+  decode(version: int, generation: int, src: List<Octet>, rows: List<KvSpan>): boolean {
+    if (version != 1) { return false; }
+    if (generation < 1) { return false; }
+    let size = src.length();
+    if (size < 21) { return false; }
+    if (size > 1048576) { return false; }
+    if (this.length32(src, 0) != 1346847567) { return false; }
+    if (this.length32(src, 4) != 1348012799) { return false; }
+    if (this.word(src, 8) != 3338) { return false; }
+    for (let i = 10; i < 19; i = i + 1) {
+      if (int(src[i].value) != 0) { return false; }
+    }
+    let staged = new List<KvSpan> {};
+    let p = 19;
+    for (; size - p > 2; ) {
+      if (staged.length() >= 256) { return false; }
+      if (size - p < 6) { return false; }
+      if (this.word(src, p) != 2) { return false; }
+      let k = this.length32(src, p + 2);
+      p = p + 6;
+      if (k < 1) { return false; }
+      if (k > 256) { return false; }
+      if (k > size - p) { return false; }
+      let start = p;
+      p = p + k;
+      if (size - p < 4) { return false; }
+      let n = this.length32(src, p);
+      p = p + 4;
+      if (n > 65536) { return false; }
+      if (n > size - p) { return false; }
+      if (this.unique(src, staged, staged.length(), start, k) == false) { return false; }
+      staged.add(new KvSpan { generation: generation, key: start, keySize: k, value: p, valueSize: n });
+      p = p + n;
+    }
+    if (size - p != 2) { return false; }
+    if (this.word(src, p) != 65535) { return false; }
+    for (; rows.length() > 0; ) { rows.pop(); }
+    for (let i = 0; i < staged.length(); i = i + 1) {
+      rows.add(staged[i]);
+    }
+    return true;
+  }
+
+  find(generation: int, src: List<Octet>, rows: List<KvSpan>, key: Slice<u8>): int {
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      if (this.valid(src.length(), generation, rows[i]) == false) { return -1; }
+      if (rows[i].keySize == key.length()) {
+        if (this.matches(src, rows[i].key, key)) { return i; }
+      }
+    }
+    return -1;
+  }
+
+  copyValue(generation: int, src: List<Octet>, rows: List<KvSpan>, index: int, out: List<Octet>): boolean {
+    if (out.length() != 0) { return false; }
+    if (index < 0) { return false; }
+    if (index >= rows.length()) { return false; }
+    if (this.valid(src.length(), generation, rows[index]) == false) { return false; }
+    let p = rows[index].value;
+    for (let j = 0; j < rows[index].valueSize; j = j + 1) {
+      out.add(src[p + j]);
+    }
+    return true;
+  }
+
+  put16(out: List<Octet>, n: int): void {
+    out.add(new Octet { value: u8(n >> 8) });
+    out.add(new Octet { value: u8(n & 255) });
+  }
+
+  put32(out: List<Octet>, n: int): void {
+    this.put16(out, n >> 16);
+    this.put16(out, n & 65535);
+  }
+
+  field(out: List<Octet>, src: List<Octet>, p: int, size: int): void {
+    this.put32(out, size);
+    for (let i = 0; i < size; i = i + 1) { out.add(src[p + i]); }
+  }
+
+  // A fresh destination is required. Validate all lengths, generations
+  // and keys before writing even the first byte of the header.
+  encode(version: int, generation: int, src: List<Octet>, rows: List<KvSpan>, out: List<Octet>): boolean {
+    if (version != 1) { return false; }
+    if (generation < 1) { return false; }
+    if (out.length() != 0) { return false; }
+    if (rows.length() > 256) { return false; }
+    let remaining = 1048576 - 21;
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      if (this.valid(src.length(), generation, rows[i]) == false) { return false; }
+      let width = 10 + rows[i].keySize + rows[i].valueSize;
+      if (width > remaining) { return false; }
+      remaining = remaining - width;
+      if (this.unique(src, rows, i, rows[i].key, rows[i].keySize) == false) { return false; }
+    }
+    this.put32(out, 1346847567);
+    this.put32(out, 1348012799);
+    this.put16(out, 3338);
+    for (let i = 10; i < 19; i = i + 1) { out.add(new Octet { value: u8(0) }); }
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      this.put16(out, 2);
+      this.field(out, src, rows[i].key, rows[i].keySize);
+      this.field(out, src, rows[i].value, rows[i].valueSize);
+    }
+    this.put16(out, 65535);
+    return true;
+  }
+}
