@@ -102,9 +102,45 @@ sh lab.sh stop
 | ClickHouse | [X-ClickHouse-Summary](https://clickhouse.com/blog/building-single-page-applications-with-clickhouse-and-http) の elapsed_ns | wait_end_of_query=1 で結果をバッファーに格納し、応答前に計測値を確定します。サーバー側の計画作成や結果の整形を含み得ます。 |
 | DuckDB | [EXPLAIN ANALYZE](https://duckdb.org/dev/profiling) の JSON にある query.total_time | 組み込みで通信はありません。計画作成とプロファイリングを含む内部経過時間です。各演算の CPU 時間は合算しません。 |
 
-`out/art_*-internal-*.json` の `samples_ns` と `median_ms` は通常の応答時間、`internal_ns` と `internal_median_ms` は内部時間です。生データの単位は ns に換算しています。元のタイマー分解能は製品により異なります。
+`out/art_*-internal-*.json` と `out/art_*-scale-*.json` の `samples_ns` と `median_ms` は通常の応答時間、`internal_ns` と `internal_median_ms` は内部時間です。生データの単位は ns に換算しています。元のタイマー分解能は製品により異なります。
 
 内部時間は CPU 専有時間とは異なり、I/O やスケジューリングの待ち時間も含み得ます。計測の負荷や実行方法が異なるため、通常実行より長くなる場合があります。両者の差を通信時間とみなすことはできません。
+
+## 規模別の集計比較
+
+[規模別の準備と検査](workloads/scale.py)は、通常の更新試験が終わった状態と同じ規則で、10 万件、100 万件、1,000 万件の表を別々に用意します。5 製品で記事の集計を検証します。更新・再起動の試験は通常の `all` で扱います。
+
+**容量を確認してから実行します。** 1,000 万件の本文だけで圧縮前に 5.12 GB あります。実行環境では 3 規模の表、索引、各種ログ、一時領域などに、合わせて数十 GiB を使いました。Oracle の試験利用者 NXLAB に、通常の表領域とは別の NXSCALE を上限 9 GiB で割り当てます。専用コンテナ内での利用を前提としています。
+
+リポジトリ直下から実行します。データ生成と計測が重ならないように順番に進めます。
+
+```sh
+cd benchmarks
+(
+    set -eu
+    trap 'sh lab.sh stop' EXIT
+    sh lab.sh test
+    sh lab.sh build
+    for n in 100000 1000000 10000000
+    do
+        sh lab.sh scale-prepare "$n"
+    done
+    for n in 100000 1000000 10000000
+    do
+        sh lab.sh scale "$n"
+    done
+)
+```
+
+- `scale-prepare` は 3 製品の表を 10 万件ずつ投入・確定し、公開状態の索引を作って統計を収集します。規模ごとの表名は `out/scale-件数` に保持し、通常の `out/last` は変更しません。途中で停止したときは同じコマンドで確定済みの最終 ID から再開できます。既存の表を削除せずに再利用するため、表名ファイルと `out/lab.env` はボリュームと一緒に保持してください。
+- `scale` は ClickHouse と DuckDB の保存表を初回に生成し、以後は再利用します。各 DB で行数、ID の下限・上限・異なる ID 数、公開状態・点数・版・本文が規則に合わない行数を検査します。件数を N として `[N, 1, N, N, 0]` との一致が必要です。検査の SQL と結果は JSON の `verification` に残ります。
+- 集計の ID 範囲は 1,001〜2,000、公開状態は ID の 1,000 の倍数だけ 1、点数別集計は 97 組です。内部計測と通常実行を交互に予熱 2 回、測定 10 回ずつ実行します。表の準備と全件検査の時間は計測に含めません。再測定だけなら `sh lab.sh scale 1000000` のように 1 規模を指定し、終了後に `sh lab.sh stop` を実行します。
+
+結果ファイル名は `scale` が表示したものに置き換えます。3 規模の比較では `scale-report` が版・設定・測定法・順番・SQL の一致を確認し、中央値、100 万件から 1,000 万件への時間比、1,000 万件の第 1〜第 3 四分位数を表示します。通常の `compare` は従来どおり同一規模の比較専用です。
+
+```sh
+sh lab.sh scale-report out/100k.json out/1m.json out/10m.json >out/scale-summary.md
+```
 
 ## 3 製品の更新試験と測定条件
 

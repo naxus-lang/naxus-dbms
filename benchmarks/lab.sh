@@ -5,6 +5,7 @@ umask 077
 case "${1:-}" in
   report) exec python3 -B reports/render.py "${2:?specify result JSON}" ;;
   compare) exec python3 -B reports/render.py --baseline "${2:?specify baseline JSON}" "${3:?specify new JSON}" ;;
+  scale-report) exec python3 -B reports/render.py "${2:?100k JSON}" --series "${3:?1M JSON}" "${4:?10M JSON}" ;;
   test) exec python3 -B -m unittest discover -s tests ;;
 esac
 mkdir -p out
@@ -23,8 +24,12 @@ compose() {
 }
 measure() {
     mode=$1
+    shift
     if [ "$mode" = run ]; then
         id=$(python3 -c 'import secrets; print("art_" + secrets.token_hex(5))')
+    elif [ "$mode" = scale ]; then
+        id=$(cat "out/scale-$1")
+        set -- --rows "$1"
     else
         if [ ! -s out/last ]; then
             echo "Run sh lab.sh run first." >&2
@@ -34,11 +39,11 @@ measure() {
     fi
     python3 -B -c 'import sys; from datasets.articles import table_name; table_name(sys.argv[1])' "$id"
     case "$mode" in
-        analytics|internal) compose up -d pg mysql oracle clickhouse ;;
+        analytics|internal|scale) compose up -d pg mysql oracle clickhouse ;;
         *) compose up -d pg mysql oracle ;;
     esac
     base="out/$id-$mode-$(date +%Y%m%d-%H%M%S)-$$"
-    compose run --rm -T client run.py "$mode" "$id" >"$base.json.tmp"
+    compose run --rm -T client run.py "$mode" "$id" "$@" >"$base.json.tmp"
     python3 -B reports/render.py "$base.json.tmp" >"$base.md.tmp"
     mv "$base.json.tmp" "$base.json"
     mv "$base.md.tmp" "$base.md"
@@ -48,12 +53,32 @@ measure() {
     fi
     printf '%s\n' "$base.json" "$base.md"
 }
+scale_lab() {
+    case "$2" in
+        100000|1000000|10000000) ;;
+        *) echo "Specify 100000, 1000000 or 10000000 rows." >&2; exit 2 ;;
+    esac
+    file="out/scale-$2"
+    if [ "$1" = scale-prepare ]; then
+        if [ ! -f "$file" ]; then
+            python3 -c 'import secrets, sys; open(sys.argv[1], "x").write("art_" + secrets.token_hex(5) + "\n")' "$file"
+        fi
+        compose up -d pg mysql oracle clickhouse
+        compose run --rm -T client -m workloads.scale "$(cat "$file")" "$2"
+    elif [ -s "$file" ]; then
+        measure scale "$2"
+    else
+        echo "Run sh lab.sh scale-prepare $2 first." >&2
+        exit 1
+    fi
+}
 case "${1:-}" in
     up) compose up -d pg mysql oracle ;;
     ps) compose ps -a ;;
     stop) compose stop ;;
     build) compose build client ;;
     run|verify|analytics|internal) measure "$1" ;;
+    scale-prepare|scale) scale_lab "$1" "${2:-}" ;;
     all)
         compose build client
         trap 'compose stop' EXIT
@@ -63,5 +88,5 @@ case "${1:-}" in
         measure analytics
         measure internal
         ;;
-    *) echo "usage: sh lab.sh all|build|up|ps|stop|run|verify|analytics|internal|report|compare|test" >&2; exit 2 ;;
+    *) echo "usage: sh lab.sh all|build|up|ps|stop|run|verify|analytics|internal|scale-prepare|scale|scale-report|report|compare|test" >&2; exit 2 ;;
 esac

@@ -12,6 +12,8 @@ Naxus 製 DBMS の開発用リポジトリです。M29.0 の Native 入出力試
 
 [集計比較](benchmarks/README.md#5-製品の集計比較)では ClickHouse と DuckDB を加え、5 製品で同じ記事の範囲集計、公開状態別の集計、点数別の GROUP BY を実行できます。
 
+[規模別の集計比較](benchmarks/README.md#規模別の集計比較)では 10 万件、100 万件、1,000 万件の専用表を作り、同じ 4 種類の集計の通常応答と DB 内部時間を測ります。通常の `all` とは別に実行します。1,000 万件の検証には数十 GiB の空き容量を使います。
+
 ## 入出力試験
 
 macOS arm64、Python 3、Xcode Command Line Tools と Naxus 製開発 SDK を使用します。リポジトリ直下で SDK のルートを指定します。

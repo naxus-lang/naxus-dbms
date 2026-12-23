@@ -11,7 +11,7 @@ class DuckDB(Engine):
     name = "duckdb"
     method = "EXPLAIN ANALYZE JSON, query.total_time (s)"
 
-    def __init__(self, stack, table, initialize):
+    def __init__(self, stack, table, initialize, rows=N):
         self.table = table
         self.db = db = stack.enter_context(closing(duckdb.connect(
             "/data/articles.duckdb", config={"threads": 2, "memory_limit": "2GB"})))
@@ -22,7 +22,7 @@ class DuckDB(Engine):
                    (n%97)::INTEGER AS score,
                    CASE WHEN n=42 THEN {REVISION} ELSE 0 END AS revision,
                    'a' || repeat('b',511) AS body
-            FROM range(1, {N+1}) AS ids(n) ORDER BY n""")
+            FROM (SELECT n FROM range(1, {rows+1}) AS ids(n) ORDER BY n) ordered_ids""")
         db.execute("CHECKPOINT")
         cfg = dict(self.read("SELECT name, value FROM duckdb_settings() "
                         "WHERE name IN ('threads', 'memory_limit')"))

@@ -28,7 +28,7 @@ class ClickHouse(Engine):
     name = "clickhouse"
     method = "buffered HTTP response, X-ClickHouse-Summary.elapsed_ns"
 
-    def __init__(self, stack, table, initialize):
+    def __init__(self, stack, table, initialize, rows=N):
         self.table = table
         wait_for_http()
         self.ch = ch = stack.enter_context(closing(clickhouse_connect.get_client(
@@ -45,7 +45,7 @@ class ClickHouse(Engine):
             ch.command(f"""INSERT INTO {table}
                 SELECT n, n % 1000 = 0, n % 97, if(n = 42, {REVISION}, 0),
                        concat('a', repeat('b', 511))
-                FROM (SELECT number+1 AS n FROM numbers({N}))""")
+                FROM (SELECT number+1 AS n FROM numbers({rows}))""")
         cfg = dict(self.read("SELECT name, value FROM system.settings "
                         "WHERE name IN ('max_threads', 'use_query_cache')"))
         cfg["reused_table"] = existing > 0

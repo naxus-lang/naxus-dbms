@@ -3,10 +3,18 @@ import re
 
 NAME = "articles-v1"
 N = 100_000
+SIZES = (N, 1_000_000, 10_000_000)
 BODY = "a" + "b" * 511
 REVISION = 12
-TOTAL = sum(i % 97 for i in range(1, N + 1))
-PUBLISHED = sum(i % 97 for i in range(1000, N + 1, 1000))
+
+
+def totals(rows):
+    cycles, remainder = divmod(rows, 97)
+    total = cycles * sum(range(97)) + sum(range(1, remainder + 1))
+    return total, sum(i % 97 for i in range(1000, rows + 1, 1000))
+
+
+TOTAL, PUBLISHED = totals(N)
 
 
 def table_name(value):
@@ -29,11 +37,13 @@ def check_articles(records):
     return count
 
 
-def grouped():
-    groups = [[0, 0, 0] for _ in range(97)]
-    for i in range(1, N + 1):
-        group = groups[i % 97]
-        group[0] += 1
-        group[1] += int(i % 1000 == 0)
-        group[2] += i
-    return [(score, *values) for score, values in enumerate(groups)]
+def grouped(rows=N):
+    published = [0] * 97
+    for i in range(1000, rows + 1, 1000):
+        published[i % 97] += 1
+    groups = []
+    for score in range(97):
+        ids = range(score or 97, rows + 1, 97)
+        if ids:
+            groups.append((score, len(ids), published[score], (ids[0] + ids[-1]) * len(ids) // 2))
+    return groups

@@ -1,10 +1,12 @@
 from copy import deepcopy
+from contextlib import closing
+import sqlite3
 from unittest import TestCase
 from unittest.mock import patch
 
-from datasets.articles import BODY, N, REVISION, TOTAL, check_articles, table_name
-from reports.render import render
-from workloads import analytics, common, transactions
+from datasets.articles import BODY, N, REVISION, SIZES, TOTAL, check_articles, grouped, table_name, totals
+from reports.render import render, render_scale
+from workloads import analytics, common, scale, transactions
 
 
 class DatasetTests(TestCase):
@@ -34,6 +36,49 @@ class DatasetTests(TestCase):
         self.assertEqual(sum(row[0]*row[1] for row in groups), TOTAL)
         self.assertEqual(cases["rare"][1][0][1] + cases["common"][1][0][1], TOTAL)
         self.assertEqual(REVISION, 1 + common.WARMUP + transactions.ROUNDS)
+
+    def test_scaled_reference(self):
+        for n in (*SIZES, 96, 97, 98, 999, 1000, 1001):
+            cases = analytics.queries("article", n)
+            groups = cases["group"][1]
+            self.assertEqual(sum(g[1] for g in groups), n)
+            self.assertEqual(sum(g[2] for g in groups), n // 1000)
+            self.assertEqual(sum(g[3] for g in groups), n * (n + 1) // 2)
+            self.assertEqual(cases["rare"][1], [(n // 1000, sum(g[0]*g[2] for g in groups))])
+            self.assertEqual(cases["common"][1], [(n - n // 1000, sum(g[0]*(g[1]-g[2]) for g in groups))])
+        self.assertEqual(grouped(98)[1], (1, 2, 0, 99))
+        self.assertEqual(totals(1001), (sum(i % 97 for i in range(1, 1002)), 1000 % 97))
+
+    def test_reject_duplicate_missing_or_corrupt_rows(self):
+        class Engine:
+            name = "duckdb"
+            table = "art_0123456789"
+
+            def read(self, sql):
+                return [self.result]
+
+        engine = Engine()
+        for result in [(N, 1, N, N-1, 0), (N, 1, N, N, 1), (N, 2, N+1, N, 0), (N-1, 1, N, N-1, 0)]:
+            engine.result = result
+            with self.assertRaises(ValueError):
+                scale.verify(engine, N)
+
+    def test_verification_query_checks_each_column(self):
+        # Exercise the portable SQL case expression without a running server.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.create_function("mod", 2, lambda x, y: x % y)
+            db.create_function("repeat", 2, lambda s, n: s * n)
+            db.execute("CREATE TABLE articles(id INTEGER, published INTEGER, score INTEGER, revision INTEGER, body TEXT)")
+            db.executemany("INSERT INTO articles VALUES (?, ?, ?, ?, ?)",
+                           [(42, 0, 42, REVISION, BODY), (1000, 1, 1000 % 97, 0, BODY)])
+            sql = scale.verification_sql("duckdb", "articles")
+            self.assertEqual(db.execute(sql).fetchone(), (2, 42, 1000, 2, 0))
+            db.commit()
+            for column, value in (("published", 1), ("score", 0), ("revision", 0),
+                                  ("body", "A" + BODY[1:]), ("body", None)):
+                db.execute(f"UPDATE articles SET {column}=? WHERE id=42", (value,))
+                self.assertEqual(db.execute(sql).fetchone()[-1], 1)
+                db.rollback()
 
 
 class ClockTests(TestCase):
@@ -86,6 +131,39 @@ class ReportTests(TestCase):
         text = render(current, self.data)
         self.assertIn("+25.0%", text)
         self.assertIn("DB 内部", text)
+
+    def test_scale_labels_and_verification(self):
+        series = []
+        for n in SIZES:
+            data = deepcopy(self.data)
+            data.update(mode="scale", rows=n)
+            for engine in data["engines"].values():
+                engine.update(verified_rows=n, verification={"sql": "select", "counts": [n, 1, n, n, 0]})
+            text = render(data)
+            self.assertIn(f"公開 {n // 1000:,} 件", text)
+            self.assertIn(f"非公開 {n - n // 1000:,} 件", text)
+            self.assertIn("DB 内部", text)
+            if series:
+                with self.assertRaises(ValueError):
+                    render(data, series[-1])
+            series.append(deepcopy(data))
+            data["engines"]["pg"]["verification"]["counts"][-1] = 1
+            with self.assertRaises(ValueError):
+                render(data)
+        text = render_scale(series)
+        self.assertIn("2.0000 | 2.0000 | 2.0000 | 1.00 倍 | 1.0000〜3.0000", text)
+        self.assertIn("1.0000 | 1.0000 | 1.0000 | 1.00 倍 | 1.0000〜1.0000", text)
+        for invalid in (series[:2], series[::-1], [self.data, *series[1:]]):
+            with self.assertRaises(ValueError):
+                render_scale(invalid)
+        changed = deepcopy(series)
+        changed[1]["engines"]["pg"]["verification"]["sql"] = "other"
+        with self.assertRaises(ValueError):
+            render_scale(changed)
+        changed = deepcopy(series)
+        changed[2]["queries"]["common"] = "other"
+        with self.assertRaises(ValueError):
+            render_scale(changed)
 
     def test_reject_incompatible_or_incomplete_results(self):
         for change in ({"verified_rows": 0}, {"internal_method": "other"},

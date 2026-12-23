@@ -2,18 +2,19 @@
 from statistics import median
 import time
 
-from datasets.articles import BODY, N, PUBLISHED, TOTAL, check
+from datasets.articles import BODY, N, check, totals
 
 WARMUP = 2
 
 
-def aggregate_queries(table, start):
+def aggregate_queries(table, start, rows=N):
+    total, published = totals(rows)
     prefix = f"SELECT COUNT(*), SUM(score) FROM {table} WHERE "
     return {
         "range": (prefix + f"id BETWEEN {start} AND {start + 999}",
                   [(1000, sum(i % 97 for i in range(start, start + 1000)))]),
-        "rare": (prefix + "published=1", [(N // 1000, PUBLISHED)]),
-        "common": (prefix + "published=0", [(N - N // 1000, TOTAL - PUBLISHED)]),
+        "rare": (prefix + "published=1", [(rows // 1000, published)]),
+        "common": (prefix + "published=0", [(rows - rows // 1000, total - published)]),
     }
 
 
@@ -47,12 +48,14 @@ def client_time(engine, sql, expected):
     return elapsed
 
 
-def measure(engines, cases_at, rounds, paired=False):
+def measure(engines, cases_at, rounds, paired=False, on_round=None):
     """Rotate products, alternate internal/client order, discard warmups."""
     keys = cases_at(0).keys()
     modes = ("samples_ns", "internal_ns") if paired else ("samples_ns",)
     results = {name: {mode: {key: [] for key in keys} for mode in modes} for name in engines}
     for i in range(-WARMUP, rounds):
+        if on_round:
+            on_round(i)
         order = rotate(engines, i)
         mode_order = modes[::-1] if i % 2 else modes
         for key, (sql, expected) in cases_at(i).items():
