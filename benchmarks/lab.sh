@@ -106,6 +106,22 @@ case "${1:-}" in
     run|verify|analytics|internal) measure "$1" ;;
     scale-prepare|scale) scale_lab "$1" "${2:-}" ;;
     joins|textscan|writers|ducktext) study "$1" "${2:-}" ;;
+    mixed|writecost)
+        case "$#:$1:${2:-}" in
+            1:mixed:|1:writecost:|2:writecost:reverse) ;;
+            *) echo "Expected mixed or writecost [reverse]" >&2; exit 2 ;;
+        esac
+        if [ "$1" = mixed ]; then
+            compose up -d pg
+        else
+            compose up -d pg mysql
+        fi
+        base="out/$1-$(date +%Y%m%d-%H%M%S)-$$"
+        mode=$1
+        shift
+        python3 -B -m reports.study "$base" docker compose --env-file out/lab.env -f docker/compose.yaml \
+            run --rm -T client -m "workloads.$mode" "$@"
+        ;;
     all)
         compose build client
         trap 'compose stop' EXIT
@@ -115,5 +131,5 @@ case "${1:-}" in
         measure analytics
         measure internal
         ;;
-    *) echo "usage: sh lab.sh all|build|up|ps|stop|run|verify|analytics|internal|scale-prepare|scale|scale-report|joins|textscan|writers|ducktext|report|compare|test" >&2; exit 2 ;;
+    *) echo "usage: sh lab.sh all|build|up|ps|stop|run|verify|analytics|internal|scale-prepare|scale|scale-report|joins|textscan|writers|ducktext|mixed|writecost|report|compare|test" >&2; exit 2 ;;
 esac

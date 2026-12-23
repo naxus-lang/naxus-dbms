@@ -12,3 +12,4 @@ clickhouse-connect==1.14.0
 duckdb==2.0.1
 lz4==4.4.5
 urllib3==2.8.1
+rocksdict==0.3.29

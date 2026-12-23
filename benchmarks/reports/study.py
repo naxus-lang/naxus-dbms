@@ -28,8 +28,14 @@ def render(data):
     usable = [i for i in range(rounds) if i not in skipped]
     lines = [f"# {data['mode']}（{data['rows']:,} 行）", "",
              f"採用した周回は {len(usable)} / {rounds} です。除外した周回（0 始まり、負は予熱）は {skipped} です。", ""]
-    if not usable or (data["mode"] == "writers" and skipped):
+    if not usable or (data["mode"] in ("writers", "mixed", "writecost") and skipped):
         return "\n".join(lines + ["時計の不連続を検出しました。再測定してください。"])
+    if data["mode"] == "mixed":
+        from reports.decisions import mixed
+        return "\n".join(lines + mixed(data))
+    if data["mode"] == "writecost":
+        from reports.decisions import writecost
+        return "\n".join(lines + writecost(data))
     if data["mode"] == "writers":
         lines += ["| 製品 | 条件 | 確定件数/秒 | p50 (ms) | p95 (ms) |", "|---|---|---:|---:|---:|"]
         for name, info in data["engines"].items():
@@ -51,8 +57,14 @@ def render(data):
 def run(base, command):
     marks = []
     tmp = Path(base + ".json.tmp")
-    with tmp.open("x") as out, subprocess.Popen(command, stdout=out, stderr=subprocess.PIPE, text=True) as process:
+    interactive = "workloads.writecost" in command
+    with tmp.open("x") as out, subprocess.Popen(command, stdout=out, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if interactive else None, text=True) as process:
         for line in process.stderr:
+            if interactive and line.startswith("lab-io "):
+                from reports.container_io import sample
+                print(sample(line.strip()), file=process.stdin, flush=True)
+                continue
             wall, mono = time.time_ns(), time.monotonic_ns()
             match = re.fullmatch(r"iteration (-?\d+) (\d+)", line.strip())
             if match:

@@ -174,6 +174,36 @@ cd benchmarks
 
 各コマンドは `out/` に JSON と Markdown を作ります。JSON の試料と集計値には予熱後の全周を残します。[集計処理](reports/study.py)は、周回の境界で周回番号・ホストの実時刻・ホストの単調時計・コンテナの実時刻を `marks_ns` に記録します。各時計の経過時間が正でない場合、またはどちらかの実時刻の経過が単調時計と 1 秒を超えてずれた場合に、読み取り試験では同じ周回を全製品・全条件から外して Markdown の中央値を再計算します。並行更新では中断時に再測定を求めます。時刻の検査で負荷の変動をすべて検知できるわけではありません。
 
+## 混合負荷と書き込み量の比較
+
+`benchmarks/` で以下を実行します。`all` や規模別の表は不要です。各回で新しい試験表を作り、終了時に片付けます。既存のデータを残したまま比較できます。書き込み量に別の作業が混ざらないように、この Compose プロジェクトで他の試験を同時に走らせないでください。
+
+```sh
+(
+    set -eu
+    trap 'sh lab.sh stop' EXIT
+    sh lab.sh test
+    sh lab.sh build
+    sh lab.sh mixed
+    sh lab.sh mixed
+    sh lab.sh writecost
+    sh lab.sh writecost reverse
+)
+```
+
+- [mixed](workloads/mixed.py) は PostgreSQL で本文を同じ行と別表に置き、DuckDB では永続表に置きます。記事 10 万件で数値の取得、本文の取得、点数別集計、版の更新を組み合わせ、全応答と試験前後の全行を検算します。1 周 400 操作で読取率は 95%、80%、50%、10% です。全件集計だけを 6 回行う条件もあります。
+- [writecost](workloads/writecost.py) は PostgreSQL、MySQL InnoDB と、クライアントに組み込んだ RocksDB で同じ 65,536 件を使います。4,096 件の上書きごとに、1 件ずつまたは 64 件ずつ同期確定した時間、書き込み量、主キー 512 件と範囲 16 本の取得時間を記録します。`reverse` で各周の確定単位の順を反転します。更新するキーと値の順序は保ちます。
+- 書き込み量の観測にはコンテナから読み取れる cgroup v2 の `io.stat` が必要です。試験専用の PostgreSQL で CHECKPOINT、MySQL で対象表の FLUSH TABLES FOR EXPORT と UNLOCK TABLES、RocksDB で flush と整理完了待ちを行います。同期確定までの時間からこれらの処理を除き、書き込み量には含めます。[ホスト側](reports/container_io.py)で Compose を呼び出し、MySQL の管理者接続は試験用コンテナ内で行います。
+
+予熱 1 周、測定 6 周です。各回の JSON と Markdown を `out/` に出力します。同じ試験の 2 回の JSON を実行順に指定すると[比較表](reports/paired.py)を再生成できます。下のファイル名は各コマンドが出力したパスに置き換えます。時計の不連続や周回の欠落があれば、該当する試行をやり直します。
+
+```sh
+python3 -B -m reports.paired out/mixed-first.json out/mixed-second.json
+python3 -B -m reports.paired out/writecost-first.json out/writecost-reverse.json
+```
+
+SQL はドライバーと通信を含み、組み込み製品は同一プロセス内で測ります。書込倍率はコンテナの書き込み量を更新した値のバイト数で割った値です。ログ量の定義とデータの書き出し方は製品ごとに違います。
+
 ## 3 製品の更新試験と測定条件
 
 記事は 10 万件です。主キーは 1〜100,000、公開状態は 1,000 の倍数だけ 1、点数は ID を 97 で割った余り、本文は ASCII 512 バイトです。主キーと公開状態に索引を設けます。統計の取得には PostgreSQL の ANALYZE、MySQL の ANALYZE TABLE、Oracle の DBMS_STATS（公開状態は 2 バケット指定）を使います。
