@@ -83,7 +83,9 @@ static void data_name(void) {
 // The last committed free map is sorted. Retirements are separate so an
 // operation can never overwrite something reachable from its starting root.
 enum { FOOT=52, ENTRY=16, PREFIX=HEAD+FOOT, MAX_EXTENT=66048 };
-static int recycling, pinned;
+static int recycling, pinned, wal_enabled, managed_wal;
+static U durable_seq;
+static void cache_forget(U pos);
 static U committed, reclaimed, retired, free_bytes, added;
 static U ready_at, flushed_at, synced_at, head_at, before_at, renamed_at, done_at;
 static unsigned char footer_bytes[FOOT];
@@ -116,6 +118,7 @@ static void remember(U pos, U len, U limit) {
 
 void bk_retire(U pos, U len) {
     if (!recycling) return;
+    if (managed_wal) cache_forget(pos);
     remember(pos,len,committed);
     retired += len;
 }
@@ -197,15 +200,21 @@ static U allocate(const unsigned char *data, U reserve) {
 }
 
 static void load_extents(int h, const unsigned char *b, U total, int writable) {
-    if (total < PREFIX || (total-PREFIX)%ENTRY || total > PREFIX+ENTRY*(1ULL<<26)) exit(2);
+    U extra = !memcmp(b,"NXH3",4) ? 8 : 0;
+    if (total < PREFIX+extra || (total-PREFIX-extra)%ENTRY ||
+        total > PREFIX+extra+ENTRY*(1ULL<<26)) exit(2);
     U n = total-HEAD;
     unsigned char *p = malloc(n);
     if (!p) exit(7);
     if (pread(h,p,n,HEAD) != (ssize_t)n ||
         unpack(b+28,4) != crc32(crc32(0,b,28),p,(uInt)n)) exit(2);
     memcpy(footer_bytes,p,FOOT);
+    if (extra) {
+        durable_seq = unpack(p+FOOT,8);
+        if (!durable_seq) exit(2);
+    }
     if (writable) {
-        for (U i=FOOT; i<n; i+=ENTRY) {
+        for (U i=FOOT+extra; i<n; i+=ENTRY) {
             U pos = unpack(p+i,8);
             if (count && holes[count-1].pos+holes[count-1].len >= pos) exit(2);
             remember(pos,unpack(p+i+8,8),committed);
@@ -220,19 +229,21 @@ static int by_position(const void *a, const void *b) {
     return (x>y)-(x<y);
 }
 
-static int save_extents(int fd) {
+static unsigned char *encode_extents(U seq, U *bytes) {
     TRACE(lat.map_merge = nanos());
     // Merge the already sorted residual ranges with only this batch's
     // retirements. Overlap means the map or the tree was inconsistent.
     if (count > original) qsort(holes+original,count-original,sizeof(*holes),by_position);
-    unsigned char *p = malloc(PREFIX+count*ENTRY);
-    if (!p) return 7;
-    memcpy(p,"NXH2",4);
+    U prefix = PREFIX+(seq ? 8 : 0);
+    unsigned char *p = malloc(prefix+count*ENTRY);
+    if (!p) exit(7);
+    memcpy(p,seq ? "NXH3" : "NXH2",4);
+    if (seq) pack(p+PREFIX,8,seq);
     pack(p+4,8,token);
     pack(p+12,8,size);
     pack(p+20,8,~size);
     memcpy(p+HEAD,footer_bytes,FOOT);
-    U at = PREFIX, start_pos = 0, limit = 0;
+    U at = prefix, start_pos = 0, limit = 0;
     for (size_t i=0,j=original; i<original || j<count;) {
         struct extent e = (j == count || (i<original && holes[i].pos<holes[j].pos))
                           ? holes[i++] : holes[j++];
@@ -253,6 +264,13 @@ static int save_extents(int fd) {
     }
     pack(p+28,4,crc32(crc32(0,p,28),p+HEAD,(uInt)(at-HEAD)));
     TRACE(lat.map_merge = nanos()-lat.map_merge);
+    *bytes = at;
+    return p;
+}
+
+static int save_extents(int fd) {
+    U at;
+    unsigned char *p = encode_extents(0,&at);
     TRACE(lat.map_write = nanos());
     int err = write(fd,p,at) != (ssize_t)at;
     TRACE(lat.map_write = nanos()-lat.map_write);
@@ -279,7 +297,7 @@ static int snapshot(int writable) {
             return 0;
         }
         U limit = unpack(b+12,8);
-        int managed = !memcmp(b,"NXH2",4);
+        int managed = !memcmp(b,"NXH2",4) || (managed_wal && !memcmp(b,"NXH3",4));
         U total = st.st_size;
         if ((!managed && (total != HEAD || memcmp(b,"NXH1",4) ||
              unpack(b+28,4) != crc32(0,b,28) || limit < 72)) ||
@@ -403,7 +421,6 @@ U bk_open(U mode) {
 void bk_managed(void) { recycling = 1; }
 U bk_reuse(void) { return recycling; }
 U bk_size(void) { return recycling ? committed+FOOT : size; }
-static int wal_enabled;
 U bk_resume(void) {
     if (wal_enabled) return 0;
     TRACE(lat.resume_start = nanos());
@@ -426,7 +443,9 @@ U bk_resume(void) {
     return 0;
 }
 
-static int publish(U limit) {
+typedef struct { U start, used, calls, largest, slept; } Pacer;
+static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos);
+static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     unsigned char b[HEAD] = {'N','X','H','1'};
     pack(b+4,8,token);
     pack(b+12,8,limit);
@@ -436,7 +455,9 @@ static int publish(U limit) {
     int h = mkstemp(temp);
     if (h < 0) return 7;
     pending = 1;
-    if (recycling ? save_extents(h) : write(h,b,HEAD) != HEAD) return 7;
+    if (map) {
+        write_paced(p,h,map,bytes,0);
+    } else if (recycling ? save_extents(h) : write(h,b,HEAD) != HEAD) return 7;
     if (HEAD_SYNC(h) || close(h)) return 7;
     head_at = nanos();
     MARK(prepared);
@@ -538,7 +559,7 @@ U bk_extent(U s, U bytes, U reserve, U together) {
         return size;
     }
     if (reserve > bytes) memset(ptr(s,bytes,reserve-bytes),0,reserve-bytes);
-    if (wal_enabled) return wal_stage(data,reserve);
+    if (wal_enabled) return wal_stage(data,reserve,together);
     U pos = together && group_enabled ? group_write(data,reserve) : allocate(data,reserve);
 #ifdef NX_PROFILE
     write_time += nanos()-t;
@@ -546,8 +567,7 @@ U bk_extent(U s, U bytes, U reserve, U together) {
     return pos;
 }
 U bk_write(U s, U bytes) { return bk_extent(s,bytes,bytes,0); }
-static void fetch(unsigned char *data, U offset, U bytes) {
-    if (wal_enabled) bytes = wal_overlay(data,offset,bytes);
+static void fetch_file(unsigned char *data, U offset, U bytes) {
     U t = wal_enabled && bytes ? wal_clock() : 0;
     for (U p=0; p<bytes;) {
         ssize_t n = pread(store, data+p, bytes-p, (off_t)(offset+p));
@@ -557,6 +577,10 @@ static void fetch(unsigned char *data, U offset, U bytes) {
         p += n;
     }
     if (t) wal_read_time(wal_clock()-t);
+}
+static void fetch(unsigned char *data, U offset, U bytes) {
+    if (wal_enabled) wal_fetch(data,offset,bytes);
+    else fetch_file(data,offset,bytes);
 }
 U bk_read(U s, U offset, U bytes) {
     TRACE(if (lat.resumed && !lat.first_node) lat.first_node = nanos());
@@ -587,6 +611,8 @@ U bk_read(U s, U offset, U bytes) {
             memcpy(data,sequential+(offset-window),bytes);
         else fetch(data,offset,bytes);
         next_read = offset+bytes;
+    } else if (wal_enabled && s>=3 && s<=18) {
+        cache_read(data,offset,bytes);
     } else fetch(data,offset,bytes);
     TRACE(lat.reads_ns += nanos()-lat.load_start);
 #ifdef NX_PROFILE
@@ -620,7 +646,7 @@ U bk_end(U rows, U height, U leaves, U blocks) {
         synced_at = nanos();
         MARK(synced);
         boundary("data");
-        int err = publish(size);
+        int err = publish(size,NULL,0,NULL);
         if (err) return err;
     } else if (fflush(stdout) || close(store)) return 7;
 #ifdef NX_PROFILE

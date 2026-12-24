@@ -51,9 +51,9 @@ class Client:
 
 
 @contextmanager
-def client(d, output):
+def client(d, output, command="wal", exe=EXE, env=None):
     with output.open("wb") as stream, sp.Popen(
-            [EXE,"wal"],cwd=d,stdin=sp.PIPE,stderr=sp.PIPE,stdout=stream) as p:
+            [exe,command],cwd=d,env=env,stdin=sp.PIPE,stderr=sp.PIPE,stdout=stream) as p:
         try:
             c = Client(p,output)
             yield c

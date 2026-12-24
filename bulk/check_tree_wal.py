@@ -10,8 +10,9 @@ from tempfile import TemporaryDirectory
 
 from build import ROOT, build
 from check_bulk import pack, require
+from check_reuse import audit
 
-KILLS = ("wal-half", "wal-sync", "wal-written", "wal-data", "head", "ready",
+KILLS = ("wal-chunk","wal-half", "wal-sync", "wal-written", "wal-data", "head", "ready",
          "renamed", "published", "wal-reset")
 
 
@@ -19,12 +20,15 @@ def key(i):
     return i.to_bytes(8,"big")
 
 
-def verify(exe, root):
+def verify(exe, root, managed):
+    service = "wal-reuse" if managed else "wal"
     model = {key(i*2): b"x" for i in range(20000)}
-    def run(commands, code=0, rows=None, kill=None, command="wal"):
+    def run(commands, code=0, rows=None, kill=None, command=service):
         if rows is not None:
             (root/"batch").write_bytes(pack(rows))
-        env = os.environ.copy()
+        env = dict(os.environ,NX_WAL_CHUNK_KIB="1")
+        env.pop("NX_BULK_HOLD",None)
+        env.pop("NX_BULK_KILL",None)
         if kill:
             env["NX_BULK_KILL"] = kill
             code = -signal.SIGKILL
@@ -35,24 +39,34 @@ def verify(exe, root):
     def scan(cmd=(3,)):
         p = run(cmd)
         require(p.stdout == pack(sorted(model.items())), ("scan", cmd))
+        if managed and 9 in cmd:
+            audit(root,model)
         return [json.loads(s) for s in p.stderr.splitlines() if b'"mode":3,' in s][0]
 
-    # Starting the WAL on legacy or reclaiming formats must fail closed.
-    for cmd in ("load","replace-reuse"):
+    # Each WAL dialect is bound to its own starting layout.
+    for cmd in ("load","replace-split" if managed else "replace-reuse"):
         run(pack([]),command=cmd)
         run([],2)
         require(not (root/"wal.d").exists(), "unsupported tree converted")
-    run(pack(sorted(model.items())), command="replace-split")
+    run(pack(sorted(model.items())), command="replace-reuse" if managed else "replace-split")
     require(scan()["levels"] == 3, "height")
     for command in ("update","replace","scan","select","append"):
         run([], 9, command=command)
-    for i, point in enumerate(KILLS):
+    for i, point in enumerate(KILLS+(("wal-map-chunk",) if managed else ())):
         rows = [(key(i*2+1), b"y"*512)]
         run([6,9], rows=rows, kill=point)
         if point != "wal-half":
             model.update(rows)
         scan()
         scan([9,3])
+    if managed:
+        # Force a head larger than 1 KiB, crash after the first piece,
+        # then replay a WAL that allocates from an existing free map.
+        edits = [(key(i*2), b"u"*23) for i in range(0,20000,83)]
+        run([7,9], rows=edits, kill="wal-map-chunk")
+        model.update(edits)
+        scan([9,3])
+        require((root/"tree.nxb").stat().st_size>1024,"short map")
     for code, mode, rows in [(5,6,[(key(1),b""),(key(2),b"x")]),
                              (11,7,[(key(0),b"x"),(key(50001),b"y")]),
                              (11,8,[(key(0),b""),(key(50001),b"")])]:
@@ -60,7 +74,7 @@ def verify(exe, root):
         scan()
     # The second acknowledged transaction depends on a still-frozen root.
     (root/"batch").write_bytes(pack([(key(100),b"first")]))
-    with sp.Popen([exe,"wal"],cwd=root,stdin=sp.PIPE,stderr=sp.PIPE,stdout=sp.DEVNULL,
+    with sp.Popen([exe,service],cwd=root,stdin=sp.PIPE,stderr=sp.PIPE,stdout=sp.DEVNULL,
                   env=dict(os.environ,NX_BULK_HOLD="1")) as p:
         try:
             require("ready" in json.loads(p.stderr.readline()), "startup")
@@ -96,7 +110,7 @@ def verify(exe, root):
     model[key(400)] = b"z"*65536
     scan()
     second = log.read_bytes()[len(saved):]
-    require(second[:4]==b"NWL1","second record")
+    require(second[:4]==(b"NWR3" if managed else b"NWL1"),"second record")
     for corrupted in (second, saved+saved, second+saved):
         log.write_bytes(corrupted)
         run([],2)
@@ -112,9 +126,10 @@ def main(sdk):
         shutil.copytree(ROOT/"src",project/"src")
         build(sdk, project=project, faults=True)
         for profile in ("debug","release"):
-            with TemporaryDirectory(dir=project) as path:
-                verify(project/"out"/profile/"kv-bulk", Path(path))
-            print(profile, "WAL kill x9, two-segment loss of process, conflicts, CRC, range, scans OK")
+            for managed in (False,True):
+                with TemporaryDirectory(dir=project) as path:
+                    verify(project/"out"/profile/"kv-bulk", Path(path),managed)
+            print(profile, "WAL kill x22, two-segment loss of process, conflicts, CRC, range, scans OK")
 
 
 if __name__ == "__main__":

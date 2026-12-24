@@ -510,6 +510,36 @@ mkdir -p bulk/out/reports
 
 [3 方式の比較](bulk/compare_tree_wal.py)は規模ごとに異なる順序で 2 巡し、取引ごとに全変更キーを読み返します。[連続試験](bulk/burst_tree_wal.py)は途中の検算を除いて WAL 版だけを測り、再起動後に全行を検査します。[集計](bulk/report_tree_wal.py)は両方の 3 規模が必要です。追加の `--warm-index` は、初期の索引領域を先に読み、[先読み時間を含む比較](bulk/report_prefetch.py)に使います。[PostgreSQL 単独の対照試験](bulk/tree_pg_control.py)は 1,000 万件の 2 巡の設定を比較時の JSON と照合します。[WAL 単独の対照試験](bulk/tree_wal_control.py)も同じく変更のたびに対象キーを検算します。[自動回収版の診断](bulk/trace_flush.py)は最後の書き込みを 4 工程に分けて `bulk/out/flush.csv` に出力します。
 
+### 多段索引の WAL と旧版の自動回収
+
+[再比較と判定](../naxus-docs/development/dbms/managed-wal.md)・[復旧と再利用の設計](../naxus-docs/adr/dbms/0018-managed-wal.md)
+
+専用ディレクトリで `kv-bulk load-reuse` により作った木に `kv-bulk wal-reuse` を使います。上の `wal` と同じバイナリ命令です。既存の読み手がデータファイルを保持している場合は 9 で終了します。開始後は `wal.d`、`tree.nxb`、`nodes.*` を一組で扱い、同じ実装で再開してください。9 の正常応答で直前までの書き戻しを確認できます。旧形式への変換や複数の所有者を想定していません。
+
+- [世代ごとの配置と索引キャッシュ](bulk/wal-pages.h)と[書き戻し・復旧](bulk/tree-wal.h)を参照してください。空きの予約をメモリで行い、先行世代の公開が終わってから次の世代をディスクに書きます。上位ノードは 4 段以上の木で 9 件以上を変更するときに 64 KiB ごとにまとめます。
+- 両 WAL コマンドで `NX_WAL_CHUNK_KIB` は分割上限（既定 512、1〜131072）、`NX_WAL_MIB_S` は書き戻しの目標速度（既定 2048、0〜65536、0 で待機なし）、`NX_INDEX_MIB` は索引キャッシュの上限（既定 64、0〜512、0 で無効）です。キャッシュの予算に管理タグを含めます。書き込み用の 128 MiB × 2、空き一覧などは別枠です。取引ごとの WAL 同期は速度制御の対象外です。
+- [正しさの試験](bulk/check_managed.py)では上限・追い出し・再利用・再起動を、[強制終了試験](bulk/check_tree_wal.py)では両形式の公開境界などを検査します。[比較](bulk/managed_probe.py)は各方式を別々に 2 巡します。[旧版ビルド](bulk/managed_native.py)には `741daad` のローカル履歴が必要です。旧版の実測にはそのバイナリを使います。
+
+```sh
+py=.work/layout312/bin/python
+mkdir -p bulk/out/reports
+"$py" -B bulk/build.py .work/sdk
+"$py" -B bulk/check_managed.py
+"$py" -B bulk/check_tree_wal.py .work/sdk
+"$py" -B bulk/managed_native.py .work/sdk
+for engine in pg prior managed; do
+  "$py" -B bulk/managed_probe.py "$engine"
+done
+for engine in uncached unpaced whole burst; do
+  "$py" -B bulk/managed_probe.py "$engine" --sizes 10000000
+done
+"$py" -B bulk/report_managed.py bulk/out/managed-wal bulk/out/reports
+for engine in pg nx; do
+  "$py" -B bulk/managed_reads.py "$engine" bulk/out/managed-wal
+done
+"$py" -B bulk/managed_reads.py report bulk/out/managed-wal --dest bulk/out/reports
+```
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。

@@ -18,7 +18,9 @@ def audit(root, expected):
     """Every committed byte belongs to exactly one live extent or free interval."""
     head = (root/"tree.nxb").read_bytes()
     number = lambda b: int.from_bytes(b, "big")
-    require(head[:4] == b"NXH2" and (len(head)-84)%16 == 0, "header")
+    prefix = 92 if head[:4]==b"NXH3" else 84
+    require(head[:4] in (b"NXH2",b"NXH3") and len(head)>=prefix and
+            (len(head)-prefix)%16 == 0, "header")
     require(number(head[28:32]) == zlib.crc32(head[:28]+head[32:]), "free map CRC")
     size = number(head[12:20])
     require(number(head[20:28])^size == (1<<64)-1, "size guard")
@@ -66,7 +68,7 @@ def audit(root, expected):
     require(number(footer[4:8]) == 3 and number(footer[24:32]) == len(expected),"version and rows")
     visit(number(footer[8:12]),number(footer[16:24]),number(footer[12:16]))
     require(got == sorted(expected.items()), "independent scan")
-    for i in range(84,len(head),16):
+    for i in range(prefix,len(head),16):
         pos, length = number(head[i:i+8]), number(head[i+8:i+16])
         require(not free or free[-1][1]<pos,"unmerged ranges")
         free.append((pos,pos+length))
