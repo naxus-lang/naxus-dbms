@@ -1,0 +1,210 @@
+import { Buffers } from './buffers.nx';
+import { TreeReader } from './tree-reader.nx';
+import { BulkTree } from './bulk-tree.nx';
+import { EditBatch } from './edit-batch.nx';
+import { bk_resume } from './io-ffi.nx';
+
+// Copy-on-write for one batch of unique keys. Read slots 3..18 pin the
+// recursion path. Slots 19..34 build its replacement from the leaves up.
+// State contains 16 counts, 16 payload ends, and reachable node/leaf counts.
+class EditTree {
+  constructor(private buf: Buffers, private reader: TreeReader, private writer: BulkTree,
+              private batch: EditBatch) {}
+
+  // A full output node sends a new separator to the next level. Its parent
+  // may itself split, so each level stages its own separator above the page.
+  push(h: int, state: List<int>): boolean {
+    if (h >= 15) { return false; }
+    let s = h + 19;
+    let n = state[h];
+    let end = state[h + 16];
+    let at = this.writer.sealAt(s, h, n, end);
+    state[32] = state[32] + 1;
+    let p = 16;
+    if (h == 0) {
+      p = 18;
+      state[33] = state[33] + 1;
+    }
+    let key = this.buf.get(s, p, 4);
+    this.buf.move(s, 72000, s, p, key + 4);
+    this.buf.put(s, 72004 + key, 8, at);
+    this.buf.put(s, 72012 + key, 4, end + n * 4 + 4);
+    state[h] = 0;
+    state[h + 16] = 16;
+    return this.add(h + 1, s, 72000, key + 16, state);
+  }
+
+  add(h: int, src: int, at: int, bytes: int, state: List<int>): boolean {
+    let full = state[h] == 128;
+    if (state[h + 16] + bytes + (state[h] + 1) * 4 + 4 > 16384) { full = true; }
+    if (h == 0) {
+      if (state[h] == state[34]) { full = true; }
+    }
+    if (full) {
+      if (state[h] > 0) {
+        if (this.push(h, state) == false) { return false; }
+        if (h == 0) { state[34] = 129; }
+      }
+    }
+    let s = h + 19;
+    let end = state[h + 16];
+    this.buf.put(s, 70000 + state[h] * 4, 4, end);
+    this.buf.move(s, end, src, at, bytes);
+    state[h] = state[h] + 1;
+    state[h + 16] = end + bytes;
+    return true;
+  }
+
+  row(at: int, state: List<int>): boolean {
+    let len = this.buf.get(35, at + 2, 4);
+    return this.add(0, 35, at, len + 10 + this.buf.get(35, at + 6 + len, 4), state);
+  }
+
+  // Merge one leaf and its assigned mutations. Updates and deletions must
+  // match existing keys. Failure never publishes an earlier partial result.
+  leaf(mode: int, n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
+    // When an insert spills one old leaf into two, split at a row
+    // boundary near the middle. The hard byte limit always takes priority.
+    state[34] = 129;
+    if (mode == 6) {
+      let total = n + hi - lo;
+      let bytes = end + total * 4 + 4;
+      for (let k = lo; k < hi; k = k + 1) {
+        let len = this.buf.get(35, items[k] + 2, 4);
+        bytes = bytes + 10 + len + this.buf.get(35, items[k] + 6 + len, 4);
+      }
+      let split = total > 128;
+      if (bytes > 16384) { split = true; }
+      if (split) {
+        if (bytes <= 32768) {
+          if (total <= 256) { state[34] = (total + 1) / 2; }
+        }
+      }
+    }
+    let j = lo;
+    for (let i = 0; i < n; i = i + 1) {
+      let key = this.reader.record(3, end, i, n);
+      if (key < 0) { return 2; }
+      let cmp = 1;
+      if (j < hi) { cmp = this.batch.compare(items[j], 3, key); }
+      for (; cmp < 0; ) {
+        if (mode != 6) { return 11; }
+        if (this.row(items[j], state) == false) { return 6; }
+        j = j + 1;
+        cmp = 1;
+        if (j < hi) { cmp = this.batch.compare(items[j], 3, key); }
+      }
+      if (cmp == 0) {
+        if (mode == 6) { return 5; }
+        if (mode == 7) {
+          if (this.row(items[j], state) == false) { return 6; }
+        }
+        j = j + 1;
+      } else {
+        let len = this.buf.get(3, key, 4);
+        let bytes = 10 + len + this.buf.get(3, key + 4 + len, 4);
+        if (this.add(0, 3, key - 2, bytes, state) == false) { return 6; }
+      }
+    }
+    for (; j < hi; j = j + 1) {
+      if (mode != 6) { return 11; }
+      if (this.row(items[j], state) == false) { return 6; }
+    }
+    return 0;
+  }
+
+  // Partition the sorted edits by the next child's minimum key. The first
+  // child also accepts keys smaller than the old minimum. Reuse references
+  // to every untouched subtree, including those between distant edits.
+  visit(mode: int, h: int, pos: int, bytes: int, parent: int, items: List<int>,
+        lo: int, hi: int, state: List<int>): int {
+    let s = h + 3;
+    let n = this.reader.node(h, pos, bytes, parent);
+    if (n < 0) { return 2; }
+    state[32] = state[32] - 1;
+    let end = this.buf.get(s, 12, 4);
+    if (h == 0) {
+      state[33] = state[33] - 1;
+      let err = this.leaf(mode, n, end, items, lo, hi, state);
+      if (err != 0) { return err; }
+    } else {
+      let j = lo;
+      for (let i = 0; i < n; i = i + 1) {
+        let key = this.reader.record(s, end, i, n);
+        if (key < 0) { return 2; }
+        let len = this.buf.get(s, key, 4);
+        let child = this.buf.get(s, key + 4 + len, 8);
+        let size = this.buf.get(s, key + 12 + len, 4);
+        if (child < 0) { return 2; }
+        if (child > pos - size) { return 2; }
+        let stop = hi;
+        if (i + 1 < n) {
+          let next = this.reader.record(s, end, i + 1, n);
+          if (next < 0) { return 2; }
+          stop = j;
+          let more = stop < hi;
+          for (; more; ) {
+            if (this.batch.compare(items[stop], s, next) < 0) {
+              stop = stop + 1;
+              more = stop < hi;
+            } else { more = false; }
+          }
+        }
+        if (j == stop) {
+          if (this.add(h, s, key, len + 16, state) == false) { return 6; }
+        } else {
+          let err = this.visit(mode, h - 1, child, size, key, items, j, stop, state);
+          if (err != 0) { return err; }
+        }
+        j = stop;
+      }
+    }
+    // An emptied child simply disappears from its parent.
+    if (parent != 0) {
+      if (state[h] > 0) {
+        if (this.push(h, state) == false) { return 6; }
+      }
+    }
+    return 0;
+  }
+
+  apply(mode: int): double {
+    let items = new List<int> {};
+    let err = this.batch.parse(mode, items);
+    if (err != 0) { return double(err); }
+    let h = this.reader.footer();
+    if (h < 0) { return 2.0; }
+    let state = new List<int> {};
+    for (let i = 0; i < 16; i = i + 1) { state.add(0); }
+    for (let i = 0; i < 16; i = i + 1) { state.add(16); }
+    state.add(this.buf.get(2, 40, 8));
+    state.add(this.buf.get(2, 32, 8));
+    state.add(129);
+    let rows = this.buf.get(2, 24, 8);
+    if (mode == 6) { rows = rows + items.length(); }
+    if (mode == 8) { rows = rows - items.length(); }
+    if (int(bk_resume()) != 0) { return 7.0; }
+    let status = this.visit(mode, h, this.buf.get(2, 16, 8), this.buf.get(2, 12, 4),
+                            0, items, 0, items.length(), state);
+    if (status != 0) { return double(status); }
+    if (state[h] == 0) {
+      if (rows != 0) { return 2.0; }
+      h = 0;
+    }
+    let more = true;
+    for (; more; ) {
+      more = false;
+      if (h < 15) {
+        if (state[h + 1] > 0) {
+          if (this.push(h, state) == false) { return 6.0; }
+          h = h + 1;
+          more = true;
+        }
+      }
+    }
+    if (h == 0) { state[33] = state[33] + 1; }
+    let root = this.writer.sealAt(h + 19, h, state[h], state[h + 16]);
+    let length = state[h + 16] + state[h] * 4 + 4;
+    return this.writer.finish(h, root, length, rows, state[33], state[32] + 1);
+  }
+}

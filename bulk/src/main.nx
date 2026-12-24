@@ -1,10 +1,11 @@
 import { Process } from '@naxus/process/process';
+import { EditTree } from './edit-tree.nx';
 import { BulkTree } from './bulk-tree.nx';
 import { TreeReader } from './tree-reader.nx';
 import { bk_open } from './io-ffi.nx';
 
 class App {
-  constructor(private process: Process, private tree: BulkTree, private reader: TreeReader) {}
+  constructor(private process: Process, private tree: BulkTree, private reader: TreeReader, private edits: EditTree) {}
   run() {
     let args = this.process.args();
     if (args.length() != 1) { return 1.0; }
@@ -14,11 +15,15 @@ class App {
     if (args[0] == "scan") { mode = 3; }
     if (args[0] == "select") { mode = 4; }
     if (args[0] == "append") { mode = 5; }
+    if (args[0] == "insert") { mode = 6; }
+    if (args[0] == "update") { mode = 7; }
+    if (args[0] == "delete") { mode = 8; }
     if (mode == 0) { return 1.0; }
     let code = int(bk_open(u64(mode)));
     if (code != 0) { return double(code); }
     if (mode < 3) { return this.tree.load(false); }
     if (mode == 5) { return this.tree.load(true); }
+    if (mode >= 6) { return this.edits.apply(mode); }
     return this.reader.read(mode);
   }
 }

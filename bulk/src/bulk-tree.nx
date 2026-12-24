@@ -8,7 +8,10 @@ class BulkTree {
   constructor(private buf: Buffers, private reader: TreeReader) {}
 
   seal(level: int, n: int, end: int): int {
-    let s = level + 3;
+    return this.sealAt(level + 3, level, n, end);
+  }
+
+  sealAt(s: int, level: int, n: int, end: int): int {
     this.buf.put(s, 0, 4, 1314410545);
     this.buf.put(s, 4, 4, level);
     this.buf.put(s, 8, 4, n);
@@ -96,16 +99,20 @@ class BulkTree {
     let root = this.seal(level, counts[level], ends[level]);
     totals[level] = totals[level] + 1;
     let blocks = totals[16] + 1;
+    return this.finish(level, root, ends[level] + counts[level] * 4 + 4, rows, totals[0], blocks);
+  }
+
+  finish(level: int, root: int, bytes: int, rows: int, leaves: int, blocks: int): double {
     this.buf.put(2, 0, 4, 1314406961);
     this.buf.put(2, 4, 4, 1);
     this.buf.put(2, 8, 4, level);
-    this.buf.put(2, 12, 4, ends[level] + counts[level] * 4 + 4);
+    this.buf.put(2, 12, 4, bytes);
     this.buf.put(2, 16, 8, root);
     this.buf.put(2, 24, 8, rows);
-    this.buf.put(2, 32, 8, totals[0]);
+    this.buf.put(2, 32, 8, leaves);
     this.buf.put(2, 40, 8, blocks);
     let footer = int(bk_write(u64(2), u64(52)));
     if (footer <= root) { return 3.0; }
-    return double(int(bk_end(u64(rows), u64(level + 1), u64(totals[0]), u64(blocks))));
+    return double(int(bk_end(u64(rows), u64(level + 1), u64(leaves), u64(blocks))));
   }
 }

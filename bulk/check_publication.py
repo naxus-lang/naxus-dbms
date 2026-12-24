@@ -31,12 +31,26 @@ def invoke(exe, root, mode, wire=b"", kill=None):
 
 
 def verify(exe, root, mode, kill):
-    old = pairs(1, 4000)
-    new = pairs(4001, 7000)
+    if mode in ("insert", "update", "delete"):
+        old = [(k.to_bytes(8, "big"), VALUE) for k in range(2, 8001, 2)]
+        delta = 1 if mode == "insert" else 0
+        new = [((2*i-delta).to_bytes(8, "big"), b"" if mode == "delete" else b"y"*512)
+               for i in range(4000, 0, -2)]
+        expected = dict(old)
+        for k, v in new:
+            if mode == "delete":
+                del expected[k]
+            else:
+                expected[k] = v
+        committed = sorted(expected.items())
+    else:
+        old = pairs(1, 4000)
+        new = pairs(4001, 7000)
+        committed = old + new if mode == "append" else new
     invoke(exe, root, "load", pack(old))
     prior = (root/"tree.nxb").read_bytes()
     invoke(exe, root, mode, pack(new), kill)
-    visible = old if kill in BEFORE else (old+new if mode == "append" else new)
+    visible = old if kill in BEFORE else committed
     require(((root/"tree.nxb").read_bytes() == prior) == (kill in BEFORE), (mode, kill))
     for _ in range(2):
         require(invoke(exe, root, "scan") == pack(visible), (mode, kill, "wrong root"))
@@ -71,13 +85,13 @@ def check(sdk):
         build(sdk, project=root, faults=True)
         for profile in ("debug", "release"):
             exe = root/"out"/profile/"kv-bulk"
-            for mode in ("append", "replace"):
+            for mode in ("append", "replace", "insert", "update", "delete"):
                 for point in BEFORE+AFTER:
                     with TemporaryDirectory(dir=root) as d:
                         verify(exe, Path(d), mode, point)
             with TemporaryDirectory(dir=root) as d:
                 legacy(exe, Path(d))
-            print(profile, "append/replace SIGKILL x12, reopened twice, shorter retry, legacy migration OK")
+            print(profile, "append/replace/insert/update/delete SIGKILL x30, reopened twice, shorter retry, legacy migration OK")
 
 
 if __name__ == "__main__":

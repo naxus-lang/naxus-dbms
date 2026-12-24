@@ -16,6 +16,10 @@
 typedef uint64_t U;
 enum { SLOTS = 36, CAP = 131072, CHUNK = 1048576 };
 static unsigned char pages[SLOTS][CAP], input[2*CHUNK], output[CHUNK];
+// The batch slot holds complete validated COPY records. Index operations
+// and key ordering stay in Naxus. Large loads and scans never touch it.
+enum { BATCH = 35, BATCH_BYTES = 64*1024*1024 };
+static unsigned char changes[BATCH_BYTES];
 static size_t begin, end;
 static int store = -1, dir = -1, pending;
 static FILE *sink;
@@ -144,7 +148,7 @@ U bk_open(U mode) {
         if (mode == 1 || !S_ISREG(st.st_mode)) return 10;
     } else if (errno != ENOENT || mode != 1) return 7;
     if (atexit(discard)) return 7;
-    appending = mode == 5;
+    appending = mode >= 5;
     int fd;
     if (appending) {
         int err = snapshot(1);
@@ -169,8 +173,8 @@ U bk_open(U mode) {
 
 U bk_size(void) { return size; }
 U bk_resume(void) {
-    if (!sink || store < 0 || close(store)) return 7;
-    store = -1;
+    // Edits continue to pread old pages while appending new ones.
+    if (!sink || store < 0) return 7;
     // Only an aborted append can leave an uncommitted suffix.
     int fd = fileno(sink);
     struct stat st;
@@ -232,8 +236,9 @@ void bk_take(U n) {
     begin += n;
 }
 static unsigned char *ptr(U s, U p, U n) {
-    U cap = s ? CAP : end-begin;
+    U cap = s == BATCH ? BATCH_BYTES : (s ? CAP : end-begin);
     if (s >= SLOTS || p > cap || n > cap-p) exit(2);
+    if (s == BATCH) return changes+p;
     return (s ? pages[s] : input+begin)+p;
 }
 U bk_get(U s, U p, U n) {
@@ -285,6 +290,7 @@ void bk_out(U s, U at, U n) {
 }
 U bk_end(U rows, U height, U leaves, U blocks) {
     if (sink) {
+        if (store >= 0 && close(store)) return 7;
         MARK(encoded);
         if (fflush(sink)) return 7;
         MARK(flushed);
