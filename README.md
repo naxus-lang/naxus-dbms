@@ -1,6 +1,6 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.4 で、同じ保存先を開く複数のプロセスから、読み取り中の世代の維持、複数の書き手の競合、1 行の条件付き更新を検証しました。M29.3 の確定と復旧、M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。サーバーは未実装です。
+Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込](#多段索引と大量取込)では、昇順の入力を最大 1,000 万件まで PostgreSQL と比較します。M29.4 で、同じ保存先を開く複数のプロセスから、読み取り中の世代の維持、複数の書き手の競合、1 行の条件付き更新を検証しました。M29.3 の確定と復旧、M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。サーバーは未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
@@ -351,6 +351,40 @@ M29.1.2 と M29.4 のビルド後に実行します。
 )
 ```
 
+## 多段索引と大量取込
+
+[索引の構築](bulk/src/bulk-tree.nx)、[読込と末尾の再開](bulk/src/tree-reader.nx)、[入力検査](bulk/src/buffers.nx)を Native Naxus で実装しました。[C の補助処理](bulk/io.c)は固定バッファの操作、入出力、CRC32、ファイル複製、排他、同期・公開と時計を担当します。[検証結果と PostgreSQL との差](../naxus-docs/development/dbms/bulk.md)を参照してください。M29.2〜4 の保存先と形式は独立しています。既存の `kv-tx` の上限や操作は変わりません。
+
+macOS arm64、APFS、Xcode Command Line Tools、Python 3.9 以降と上記の SDK を使います。比較にはネイティブ版 PostgreSQL 19 の `pg_config`、同じ配布物のサーバーとクライアントが必要です。リポジトリ直下で一般ユーザーとして実行します。
+
+```sh
+python3 -B bulk/build.py .work/sdk
+python3 -B bulk/check_bulk.py
+python3 -Bu bulk/compare.py --smoke
+python3 -Bu bulk/compare.py
+python3 -B bulk/report.py
+python3 -B bulk/report.py --csv
+python3 -Bu bulk/append_profile.py .work/sdk
+```
+
+[比較処理](bulk/compare.py)は `/private/tmp` の新しい専用ディレクトリに、[外部接続を無効にした一時クラスタ](bulk/cluster.py)と Naxus の作業領域を作ります。作業前に数十 GB の空きを確保してください。起動中の別の PostgreSQL は使いません。終了時に検証用クラスタを止めて専用領域を削除します。予備試験は 10 万件を 1 回、本試験は 10 万・100 万・1,000 万件を各 4 回実行し、`bulk/out/smoke.jsonl` と `bulk/out/comparison.jsonl` をそれぞれ上書きします。[集計](bulk/report.py)は本試験の件数、実行順、試行数、走査量、主キー索引の利用を検査します。
+
+[末尾追加の内訳](bulk/append_profile.py)は別ディレクトリに計測用の Release を作り、各規模で 1,000 件ずつ 10 回続けて追加します。最後に全件を照合し、内訳は `bulk/out/append-parts.csv` に保存します。本比較にはこの時間を含めません。
+
+### kv-bulk の使い方
+
+専用ディレクトリで `bulk/out/release/kv-bulk` を絶対パスで起動します。保存名は `tree.nxb` です。入出力は `bytea` 2 列のバイナリ COPY で、フラグと拡張長は 0、NULL は不可です。保存時は重複のないキーのバイト昇順で、キー 1〜256 B、値 0〜65,536 B を使います。1 回の入力は終端と EOF まで読みます。
+
+| コマンド | 動作 |
+|---|---|
+| `load` | 標準入力から新規作成します。既存の木がある場合は拒否します。 |
+| `replace` | 既存の木を標準入力の全行で置き換えます。空の入力表での置換も可能です。 |
+| `append` | 既存の最大キーより大きい行だけを標準入力から追加します。ファイル複製に対応した保存先が必要です。 |
+| `scan` | 全行をキー順に標準出力へ返し、全ノードを検査します。 |
+| `select` | 標準入力の 2 列を下限・上限のキーとして両端を含めて検索します。同値で点検索します。各結果を入力順に連結し、重複範囲は繰り返し出力します。 |
+
+標準エラーの成功時の JSON に経過時間（ns）、行数、段数、葉数、総ノード数、ファイル長、読込回数・バイト数を返します。読込量は木への `pread` 分です。出力途中の破損も検出するため、終了値 0 の場合だけ結果を使ってください。1 は使い方、2 は不正なデータ、5 はキー順違反、6 は段数超過、7 は入出力などの失敗、8 は公開結果が不確定、9 は書き手競合、10 は新規作成先の衝突を表します。8 の場合は再度開いて内容を照合してください。強制停止で残る場合がある `.bulk.*` は読み手から参照されません。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
@@ -486,4 +520,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.5 では、[M29.4 の並行実行](../naxus-docs/development/dbms/concurrency.md)を踏まえ、記事のデータ型・制約、登録、条件検索、並べ替え、更新、削除と実行計画を検証します。
+M29.5 では、[M29.4 の並行実行](../naxus-docs/development/dbms/concurrency.md)と[多段索引の比較](../naxus-docs/development/dbms/bulk.md)を踏まえ、記事のデータ型・制約、登録、条件検索、並べ替え、更新、削除と実行計画を検証します。

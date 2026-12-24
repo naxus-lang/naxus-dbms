@@ -1,0 +1,236 @@
+import { Buffers } from './buffers.nx';
+import { bk_read, bk_size, bk_out, bk_end, bk_take, bk_trim } from './io-ffi.nx';
+
+class TreeReader {
+  constructor(private buf: Buffers) {}
+
+  // Each slot points to one COPY tuple (leaf) or a minimum key + extent (branch).
+  record(s: int, end: int, at: int, n: int): int {
+    let p = this.buf.get(s, end + at * 4, 4);
+    if (p < 16) { return -1; }
+    let limit = end;
+    if (at + 1 < n) { limit = this.buf.get(s, end + at * 4 + 4, 4); }
+    if (limit > end) { return -1; }
+    if (limit - p < 11) { return -1; }
+    let key = p;
+    if (s == 3) {
+      if (this.buf.get(s, p, 2) != 2) { return -1; }
+      key = p + 2;
+    }
+    let size = this.buf.get(s, key, 4);
+    if (size < 1) { return -1; }
+    if (size > 256) { return -1; }
+    if (s == 3) {
+      if (limit - p < size + 10) { return -1; }
+      let value = this.buf.get(s, p + 6 + size, 4);
+      if (value > 65536) { return -1; }
+      if (limit - p != 10 + size + value) { return -1; }
+    } else {
+      if (limit - p != 16 + size) { return -1; }
+    }
+    return key;
+  }
+
+  // Last separator <= lower bound in branches, first key >= it in leaves.
+  start(s: int, end: int, n: int, loSize: int): int {
+    let lo = 0;
+    let hi = n;
+    for (; lo < hi; ) {
+      let mid = (lo + hi) / 2;
+      let key = this.record(s, end, mid, n);
+      if (key < 0) { return -1; }
+      let size = this.buf.get(s, key, 4);
+      let cmp = this.buf.compare(s, key + 4, size, 0, 6, loSize);
+      if (cmp == 0) { return mid; }
+      if (cmp < 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    if (s == 3) { return lo; }
+    if (lo == 0) { return 0; }
+    return lo - 1;
+  }
+
+  node(level: int, pos: int, bytes: int, parentKey: int): int {
+    let s = level + 3;
+    if (bytes < 20) { return -1; }
+    if (bytes > 65826) { return -1; }
+    if (int(bk_read(u64(s), u64(pos), u64(bytes))) != 1) { return -1; }
+    if (this.buf.get(s, 0, 4) != 1314410545) { return -1; }
+    if (this.buf.get(s, 4, 4) != level) { return -1; }
+    let n = this.buf.get(s, 8, 4);
+    let end = this.buf.get(s, 12, 4);
+    if (n > 128) { return -1; }
+    if (end < 16) { return -1; }
+    if (end + 4 * n + 4 != bytes) { return -1; }
+    if (bytes > 16384) {
+      if (level != 0) { return -1; }
+      if (n != 1) { return -1; }
+    }
+    if (n == 0) {
+      if (level != 0) { return -1; }
+      if (parentKey != 0) { return -1; }
+      if (end != 16) { return -1; }
+      return 0;
+    }
+    if (this.buf.get(s, end, 4) != 16) { return -1; }
+    if (parentKey != 0) {
+      let first = this.record(s, end, 0, n);
+      if (first < 0) { return -1; }
+      let length = this.buf.get(s, first, 4);
+      if (this.buf.get(s + 1, parentKey, 4) != length) { return -1; }
+      if (this.buf.compare(s, first + 4, length, s + 1, parentKey + 4, length) != 0) { return -1; }
+    }
+    return n;
+  }
+
+  // A branch only references earlier extents. Reuse one buffer per depth.
+  walk(level: int, pos: int, bytes: int, parentKey: int, lower: int, upper: int, stats: List<int>): int {
+    let s = level + 3;
+    let n = this.node(level, pos, bytes, parentKey);
+    if (n < 0) { return -1; }
+    stats[0] = stats[0] + 1;
+    if (level == 0) { stats[1] = stats[1] + 1; }
+    if (n == 0) { return 0; }
+    let end = this.buf.get(s, 12, 4);
+    let begin = 0;
+    if (lower > 0) {
+      begin = this.start(s, end, n, lower);
+      if (begin < 0) { return -1; }
+    }
+    let count = 0;
+    for (let i = begin; i < n; i = i + 1) {
+      let key = this.record(s, end, i, n);
+      if (key < 0) { return -1; }
+      let len = this.buf.get(s, key, 4);
+      if (upper > 0) {
+        if (this.buf.compare(s, key + 4, len, 0, 10 + lower, upper) > 0) { return count; }
+      }
+      if (level == 0) {
+        if (this.buf.ascending(s, key + 4, len) == false) { return -1; }
+        let size = 10 + len + this.buf.get(s, key + 4 + len, 4);
+        bk_out(u64(s), u64(key - 2), u64(size));
+        count = count + 1;
+      } else {
+        let child = this.buf.get(s, key + 4 + len, 8);
+        let size = this.buf.get(s, key + 12 + len, 4);
+        if (child < 0) { return -1; }
+        if (child > pos - size) { return -1; }
+        let rows = this.walk(level - 1, child, size, key, lower, upper, stats);
+        if (rows < 0) { return -1; }
+        count = count + rows;
+      }
+    }
+    return count;
+  }
+
+  footer(): int {
+    let footer = int(bk_size()) - 52;
+    if (footer < 20) { return -1; }
+    if (int(bk_read(u64(2), u64(footer), u64(52))) != 1) { return -1; }
+    if (this.buf.get(2, 0, 4) != 1314406961) { return -1; }
+    if (this.buf.get(2, 4, 4) != 1) { return -1; }
+    let level = this.buf.get(2, 8, 4);
+    let bytes = this.buf.get(2, 12, 4);
+    let pos = this.buf.get(2, 16, 8);
+    let expected = this.buf.get(2, 24, 8);
+    let leaves = this.buf.get(2, 32, 8);
+    let blocks = this.buf.get(2, 40, 8);
+    if (level >= 16) { return -1; }
+    if (pos < 0) { return -1; }
+    if (pos != footer - bytes) { return -1; }
+    if (expected < 0) { return -1; }
+    if (leaves < 1) { return -1; }
+    if (blocks < leaves) { return -1; }
+    if (blocks > footer / 20) { return -1; }
+    if (expected > leaves * 128) { return -1; }
+    return level;
+  }
+
+  // Reopen the path to the greatest key. A branch retains all but
+  // its final child, which will be resealed and propagated by the loader.
+  resume(counts: List<int>, ends: List<int>, totals: List<int>): int {
+    let top = this.footer();
+    if (top < 0) { return -1; }
+    let len = this.buf.get(2, 12, 4);
+    let offset = this.buf.get(2, 16, 8);
+    let rows = this.buf.get(2, 24, 8);
+    totals[0] = this.buf.get(2, 32, 8) - 1;
+    totals[16] = this.buf.get(2, 40, 8) - top - 1;
+    if (totals[16] < totals[0]) { return -1; }
+    let parent = 0;
+    let cut = int(bk_size()) - 52;
+    for (let h = top; h >= 0; h = h - 1) {
+      let s = h + 3;
+      let n = this.node(h, offset, len, parent);
+      if (n < 0) { return -1; }
+      if (offset == cut - len) { cut = offset; }
+      let end = this.buf.get(s, 12, 4);
+      let last = 0;
+      for (let i = 0; i < n; i = i + 1) {
+        last = this.record(s, end, i, n);
+        if (last < 0) { return -1; }
+        if (this.buf.ascending(s, last + 4, this.buf.get(s, last, 4)) == false) { return -1; }
+      }
+      if (h == 0) {
+        counts[0] = n;
+        ends[0] = end;
+      } else {
+        if (n == 0) { return -1; }
+        if (h < top) { totals[h] = 1; }
+        counts[h] = n - 1;
+        ends[h] = last;
+        parent = last;
+        let ref = last + 4 + this.buf.get(s, last, 4);
+        let child = this.buf.get(s, ref, 8);
+        len = this.buf.get(s, ref + 8, 4);
+        if (child < 0) { return -1; }
+        if (child > offset - len) { return -1; }
+        offset = child;
+        this.buf.put(1, 0, 4, 0);
+      }
+      this.buf.move(s, 70000, s, end, counts[h] * 4);
+    }
+    if (int(bk_trim(u64(cut))) != 0) { return -1; }
+    return rows;
+  }
+
+  read(mode: int): double {
+    if (this.footer() < 0) { return 2.0; }
+    let level = this.buf.get(2, 8, 4);
+    let bytes = this.buf.get(2, 12, 4);
+    let pos = this.buf.get(2, 16, 8);
+    let expected = this.buf.get(2, 24, 8);
+    let leaves = this.buf.get(2, 32, 8);
+    let blocks = this.buf.get(2, 40, 8);
+    let stats = new List<int> {};
+    stats.add(0);
+    stats.add(0);
+    this.buf.emitHeader();
+    let total = 0;
+    if (mode == 3) {
+      total = this.walk(level, pos, bytes, 0, 0, 0, stats);
+      if (total != expected) { return 2.0; }
+      if (stats[0] != blocks) { return 2.0; }
+      if (stats[1] != leaves) { return 2.0; }
+    } else {
+      if (this.buf.header() == false) { return 2.0; }
+      let frame = this.buf.frame();
+      for (; frame > 0; ) {
+        let lower = this.buf.get(0, 2, 4);
+        let upper = frame - 10 - lower;
+        if (upper < 1) { return 2.0; }
+        if (upper > 256) { return 2.0; }
+        if (this.buf.compare(0, 6, lower, 0, 10 + lower, upper) > 0) { return 2.0; }
+        this.buf.put(1, 0, 4, 0);
+        let found = this.walk(level, pos, bytes, 0, lower, upper, stats);
+        if (found < 0) { return 2.0; }
+        total = total + found;
+        bk_take(u64(frame));
+        frame = this.buf.frame();
+      }
+      if (frame < 0) { return 2.0; }
+    }
+    this.buf.put(2, 0, 2, 65535);
+    bk_out(u64(2), u64(0), u64(2));
+    return double(int(bk_end(u64(total), u64(level + 1), u64(leaves), u64(blocks))));
+  }
+}

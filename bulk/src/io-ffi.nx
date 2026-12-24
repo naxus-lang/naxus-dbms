@@ -1,0 +1,13 @@
+extern "C" function bk_open(mode: u64): u64;
+extern "C" function bk_end(rows: u64, height: u64, leaves: u64, blocks: u64): u64;
+extern "C" function bk_trim(offset: u64): u64;
+extern "C" function bk_size(): u64;
+extern "C" function bk_need(n: u64): u64;
+extern "C" function bk_take(n: u64): void;
+extern "C" function bk_get(slot: u64, at: u64, width: u64): u64;
+extern "C" function bk_set(slot: u64, at: u64, width: u64, value: u64): void;
+extern "C" function bk_move(dst: u64, offset: u64, src: u64, at: u64, n: u64): void;
+extern "C" function bk_compare(left: u64, a: u64, right: u64, b: u64, n: u64): CInt;
+extern "C" function bk_write(slot: u64, bytes: u64): u64;
+extern "C" function bk_read(slot: u64, offset: u64, bytes: u64): u64;
+extern "C" function bk_out(slot: u64, at: u64, n: u64): void;

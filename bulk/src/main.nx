@@ -1,0 +1,24 @@
+import { Process } from '@naxus/process/process';
+import { BulkTree } from './bulk-tree.nx';
+import { TreeReader } from './tree-reader.nx';
+import { bk_open } from './io-ffi.nx';
+
+class App {
+  constructor(private process: Process, private tree: BulkTree, private reader: TreeReader) {}
+  run() {
+    let args = this.process.args();
+    if (args.length() != 1) { return 1.0; }
+    let mode = 0;
+    if (args[0] == "load") { mode = 1; }
+    if (args[0] == "replace") { mode = 2; }
+    if (args[0] == "scan") { mode = 3; }
+    if (args[0] == "select") { mode = 4; }
+    if (args[0] == "append") { mode = 5; }
+    if (mode == 0) { return 1.0; }
+    let code = int(bk_open(u64(mode)));
+    if (code != 0) { return double(code); }
+    if (mode < 3) { return this.tree.load(false); }
+    if (mode == 5) { return this.tree.load(true); }
+    return this.reader.read(mode);
+  }
+}
