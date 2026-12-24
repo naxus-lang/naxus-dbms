@@ -14,10 +14,12 @@ sys.path.insert(0, str(HERE.parent/"codec"))
 from check import EMPTY, KNOWN, fixtures, malformed, pack, require
 
 
-def check(exe, root):
+def check(exe, root, split):
     head = root/"tree.nxb"
 
     def run(mode, data=b"", code=0, expected=None):
+        if split and mode in ("load", "replace"):
+            mode += "-split"
         p = sp.run([exe, mode], input=data, cwd=root, capture_output=True, timeout=30)
         require(p.returncode == code, (mode, code, p.returncode, p.stderr))
         if expected is not None:
@@ -68,7 +70,8 @@ def check(exe, root):
     small = [(i.to_bytes(4, "big"), b"") for i in range(1, 16514)]
     run("replace", EMPTY)
     last = 0
-    for stop, height in ((128, 1), (129, 2), (16384, 2), (16385, 3), (16513, 3)):
+    width = 48 if split else 128
+    for stop, height in ((width, 1), (width+1, 2), (width*128, 2), (width*128+1, 3), (16513, 3)):
         m = run("append", pack(small[last:stop]))
         require(m["levels"] == height and m["rows"] == stop, m)
         run("scan", expected=pack(small[:stop]))
@@ -92,7 +95,7 @@ def check(exe, root):
     expected = pack(row for lo, hi in ranges for row in values[bisect_left(keys, lo):bisect_right(keys, hi)])
     run("select", pack(ranges), expected=expected)
     point = run("select", pack([(keys[-1], keys[-1])]), expected=pack(values[-1:]))
-    require(point["reads"] == point["levels"]+1, point)
+    require(point["reads"] == point["levels"]+1+int(split), point)
 
     raw = head.read_bytes()
     require(len(raw) == 32 and raw[:4] == b"NXH1", raw[:4])
@@ -104,6 +107,12 @@ def check(exe, root):
         run("append", EMPTY, 2)
     head.write_bytes(raw)
     old = tree.read_bytes()
+    if split:
+        require(int.from_bytes(old[-48:-44],"big") == 2, "version")
+        with tree.open("r+b") as f:
+            f.write(bytes([old[0]^1]))
+        run("select", pack([(keys[0],keys[0])]), 2)
+        tree.write_bytes(old)
     for index in (0, len(old)//2, len(old)-53, len(old)-1):
         with tree.open("r+b") as f:
             f.seek(index)
@@ -120,6 +129,7 @@ def check(exe, root):
     for start, end, at, size, value in (
         (root_at, len(old)-52, 8, 4, 129),
         (root_at, len(old)-52, root_end, 4, 15),
+        (len(old)-52, len(old), 4, 4, 3),
         (len(old)-52, len(old), 8, 4, 16),
         (len(old)-52, len(old), 16, 8, (1 << 64)-1),
         (len(old)-52, len(old), 24, 8, len(values)+1),
@@ -151,7 +161,7 @@ def check(exe, root):
             if pinned.poll() is None:
                 pinned.kill()
     run("replace", data)
-    with sp.Popen([exe, "replace"], cwd=root, stdin=sp.PIPE, stderr=sp.PIPE) as writer:
+    with sp.Popen([exe, "replace-split" if split else "replace"], cwd=root, stdin=sp.PIPE, stderr=sp.PIPE) as writer:
         try:
             writer.stdin.write(data[:1024*1024])
             writer.stdin.flush()
@@ -175,11 +185,12 @@ def check(exe, root):
             if reader.poll() is None:
                 reader.kill()
     run("scan", expected=KNOWN)
-    print(exe.parent.name, "OK", bad, "rejected streams,", len(ranges), "queries,",
+    print(exe.parent.name, "split" if split else "inline", "OK", bad, "rejected streams,", len(ranges), "queries,",
           len(keys), "binary keys, splits, CRC, truncation, lock, kill, pinned reader")
 
 
 if __name__ == "__main__":
     for profile in ("debug", "release"):
-        with TemporaryDirectory() as d:
-            check(HERE/"out"/profile/"kv-bulk", Path(d))
+        for split in (False, True):
+            with TemporaryDirectory() as d:
+                check(HERE/"out"/profile/"kv-bulk", Path(d), split)

@@ -30,7 +30,7 @@ def invoke(exe, root, mode, wire=b"", kill=None):
     return p.stdout
 
 
-def verify(exe, root, mode, kill):
+def verify(exe, root, mode, kill, split):
     if mode in ("insert", "update", "delete"):
         old = [(k.to_bytes(8, "big"), VALUE) for k in range(2, 8001, 2)]
         delta = 1 if mode == "insert" else 0
@@ -47,7 +47,9 @@ def verify(exe, root, mode, kill):
         old = pairs(1, 4000)
         new = pairs(4001, 7000)
         committed = old + new if mode == "append" else new
-    invoke(exe, root, "load", pack(old))
+    if split and mode == "replace":
+        mode = "replace-split"
+    invoke(exe, root, "load-split" if split else "load", pack(old))
     prior = (root/"tree.nxb").read_bytes()
     invoke(exe, root, mode, pack(new), kill)
     visible = old if kill in BEFORE else committed
@@ -87,11 +89,12 @@ def check(sdk):
             exe = root/"out"/profile/"kv-bulk"
             for mode in ("append", "replace", "insert", "update", "delete"):
                 for point in BEFORE+AFTER:
-                    with TemporaryDirectory(dir=root) as d:
-                        verify(exe, Path(d), mode, point)
+                    for split in (False, True):
+                        with TemporaryDirectory(dir=root) as d:
+                            verify(exe, Path(d), mode, point, split)
             with TemporaryDirectory(dir=root) as d:
                 legacy(exe, Path(d))
-            print(profile, "append/replace/insert/update/delete SIGKILL x30, reopened twice, shorter retry, legacy migration OK")
+            print(profile, "append/replace/insert/update/delete SIGKILL x60 (inline + split), reopened twice, shorter retry, legacy migration OK")
 
 
 if __name__ == "__main__":

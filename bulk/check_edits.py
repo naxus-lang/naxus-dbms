@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from random import Random
 import subprocess as sp
+import zlib
 from tempfile import TemporaryDirectory
 
 from build import ROOT
@@ -13,12 +14,14 @@ def key(i):
     return i.to_bytes(8, "big")
 
 
-def check(exe, root):
+def check(exe, root, split):
     db = {}
     head = root/"tree.nxb"
     commits = 0
 
     def call(mode, wire=b"", expected=0):
+        if split and mode in ("load","replace"):
+            mode += "-split"
         p = sp.run([exe,mode], cwd=root, input=wire, capture_output=True, timeout=45)
         require(p.returncode == expected, (mode, p.returncode, expected, p.stderr[:160]))
         return p
@@ -27,7 +30,7 @@ def check(exe, root):
         p = call("scan")
         require(p.stdout == pack(sorted(db.items())), "full scan")
         m = json.loads(p.stderr)
-        require(m["rows"] == len(db) and m["reads"] == m["blocks"]+1, m)
+        require(m["rows"] == len(db) and m["reads"] == m["blocks"]+1+(len(db) if split else 0), m)
         return m
 
     def change(mode, data):
@@ -97,16 +100,28 @@ def check(exe, root):
         f.write(last)
     scan()
 
-    # First edit of a standalone v1 file, followed by an append and a split.
     change("replace", [(key(2*i), b"z"*512) for i in range(1,31)])
-    old_nodes, = root.glob("nodes.*")
-    old_nodes.replace(head)
+    if not split:
+        # First edit of a standalone v1 file, followed by an append and a split.
+        old_nodes, = root.glob("nodes.*")
+        old_nodes.replace(head)
     m = change("insert", [(key(3),b"i"*512)])
-    require(m["levels"] == 2 and m["leaves"] == 2 and m["head_bytes"] == 32, m)
+    levels = 1 if split else 2
+    require(m["levels"] == levels and m["leaves"] == levels and m["head_bytes"] == 32, m)
     change("append", [(key(1000), b"z"*512)])
     change("delete", [(k,b"") for k in sorted(db)[:-1]])
     change("append", [(key(1001),b"z"*512)])
     change("replace", [(key(i*2), b"z"*512) for i in range(1,10001)])
+    if split:
+        # Nearby references can grow, shrink and move across branch boundaries.
+        adjacent = [(key(96*i), bytes(i)) for i in range(1,201)]
+        change("update", adjacent)
+        change("delete", [(k,b"") for k,_ in adjacent])
+        change("insert", adjacent)
+        # Many inserts into a rightmost leaf propagate past the old root.
+        extra = [(key(i),b"z") for i in range(20001,45001)]
+        change("insert", extra)
+        change("delete", [(k,b"") for k,_ in extra])
     # Errors after visiting many earlier leaves must leave the old root intact.
     reject("insert", pack([(key(2*i-1),b"a"*512) for i in range(1,4000)]+[(key(20000),b"")]), 5)
     for op in ("update","delete"):
@@ -138,10 +153,47 @@ def check(exe, root):
             finally:
                 if reader.poll() is None:
                     reader.kill()
-    print(exe.parent.name, commits, "commits, full scans, 45 randomized batches, pinned readers OK")
+    if split:
+        # Rebuild in each direction without changing a single COPY byte.
+        canonical = pack(sorted(db.items()))
+        for fmt, mode in ((1,"replace"), (2,"replace-split")):
+            sp.run([exe,mode], cwd=root, input=canonical, capture_output=True, check=True, timeout=45)
+            nodes, = root.glob("nodes.*")
+            with nodes.open("rb") as f:
+                f.seek(-48,2)
+                require(int.from_bytes(f.read(4),"big") == fmt, "wrong format")
+            require(call("scan").stdout == canonical, mode)
+
+        # Mix short and maximum-length keys; changing a leftmost key can
+        # also change the width of separators in otherwise untouched spans.
+        def variable(i):
+            return key(i) + b"v"*(248 if i % 3 else 0)
+
+        change("replace", [(variable(i*2),key(i)) for i in range(1,15001)])
+        change("insert", [(variable(i),key(i)) for i in range(1,30000,19*2)])
+        change("delete", [(variable(i*2),b"") for i in range(1,15001,48)])
+        change("update", [(variable(i*2),b"y") for i in range(5,15001,96)])
+
+        # Verify reference bounds even with a valid leaf checksum.
+        change("replace", [(key(1), b"value")])
+        path, = root.glob("nodes.*")
+        original = path.read_bytes()
+        start = int.from_bytes(original[-36:-28],"big")
+        ref = start + 16 + 10 + 8
+        for pos, size, value in ((ref,8,start), (ref,8,2**64-1), (ref+8,4,65537)):
+            bad = bytearray(original)
+            bad[pos:pos+size] = value.to_bytes(size,"big")
+            bad[-56:-52] = zlib.crc32(bad[start:-56]).to_bytes(4,"big")
+            path.write_bytes(bad)
+            call("scan", expected=2)
+            call("select", pack([(key(1),key(1))]), 2)
+        path.write_bytes(original)
+        scan()
+    print(exe.parent.name, "split" if split else "inline", commits, "commits, full scans, 45 randomized batches, pinned readers OK")
 
 
 if __name__ == "__main__":
     for profile in ("debug","release"):
-        with TemporaryDirectory() as d:
-            check(ROOT/"out"/profile/"kv-bulk", Path(d))
+        for split in (False, True):
+            with TemporaryDirectory() as d:
+                check(ROOT/"out"/profile/"kv-bulk", Path(d), split)

@@ -1,11 +1,43 @@
 import { TreeReader } from './tree-reader.nx';
 import { Buffers } from './buffers.nx';
-import { bk_write, bk_take, bk_end, bk_resume } from './io-ffi.nx';
+import { bk_open, bk_stage, bk_replay, bk_write, bk_take, bk_end, bk_resume } from './io-ffi.nx';
 
 // Bottom-up construction. Each level holds only its current page.
 // Offsets are staged above the payload and compacted when sealing a node.
 class BulkTree {
   constructor(private buf: Buffers, private reader: TreeReader) {}
+
+  // Store each value with its own checksum. The leaf retains the key,
+  // absolute payload offset and original size, including empty values.
+  reference(src: int, at: int, key: int): int {
+    let len = this.buf.get(src, at + 6 + key, 4);
+    this.buf.move(36, 0, src, at + 10 + key, len);
+    let pos = int(bk_write(u64(36), u64(len + 4)));
+    this.buf.move(37, 0, src, at, key + 6);
+    this.buf.put(37, key + 6, 4, 12);
+    this.buf.put(37, key + 10, 8, pos);
+    this.buf.put(37, key + 18, 4, len);
+    return key + 22;
+  }
+
+  createSplit(mode: int): double {
+    let code = int(bk_open(u64(mode)));
+    if (code != 0) { return double(code); }
+    if (this.buf.header() == false) { return 2.0; }
+    let size = this.buf.frame();
+    for (; size > 0; ) {
+      let len = this.reference(0, 0, this.buf.get(0, 2, 4));
+      bk_stage(u64(37), u64(len));
+      bk_take(u64(size));
+      size = this.buf.frame();
+    }
+    if (size != 0) { return 2.0; }
+    this.buf.put(37, 0, 2, 65535);
+    bk_stage(u64(37), u64(2));
+    bk_replay();
+    this.buf.put(2, 100, 4, 2);
+    return this.build(false);
+  }
 
   seal(level: int, n: int, end: int): int {
     return this.sealAt(level + 3, level, n, end);
@@ -53,6 +85,10 @@ class BulkTree {
 
   load(append: boolean): double {
     if (this.buf.header() == false) { return 2.0; }
+    return this.build(append);
+  }
+
+  build(append: boolean): double {
     let counts = new List<int> {};
     let ends = new List<int> {};
     let totals = new List<int> {};
@@ -70,22 +106,33 @@ class BulkTree {
       if (rows < 0) { return 2.0; }
       if (int(bk_resume()) != 0) { return 7.0; }
     }
+    let split = this.buf.split();
+    let capacity = 128;
+    if (split) { capacity = 48; }
     let size = this.buf.frame();
     for (; size > 0; ) {
       let keySize = this.buf.get(0, 2, 4);
       if (this.buf.ascending(0, 6, keySize) == false) { return 5.0; }
       let full = false;
-      if (counts[0] == 128) { full = true; }
-      if (ends[0] + size + (counts[0] + 1) * 4 + 4 > 16384) { full = true; }
+      let src = 0;
+      let stored = size;
+      if (split) {
+        if (append) {
+          stored = this.reference(0, 0, keySize);
+          src = 37;
+        }
+      }
+      if (counts[0] >= capacity) { full = true; }
+      if (ends[0] + stored + (counts[0] + 1) * 4 + 4 > 16384) { full = true; }
       if (counts[0] > 0) {
         if (full) {
           if (this.flush(0, counts, ends, totals) == false) { return 6.0; }
         }
       }
       this.buf.put(3, 70000 + counts[0] * 4, 4, ends[0]);
-      this.buf.move(3, ends[0], 0, 0, size);
+      this.buf.move(3, ends[0], src, 0, stored);
       counts[0] = counts[0] + 1;
-      ends[0] = ends[0] + size;
+      ends[0] = ends[0] + stored;
       rows = rows + 1;
       bk_take(u64(size));
       size = this.buf.frame();
@@ -104,7 +151,9 @@ class BulkTree {
 
   finish(level: int, root: int, bytes: int, rows: int, leaves: int, blocks: int): double {
     this.buf.put(2, 0, 4, 1314406961);
-    this.buf.put(2, 4, 4, 1);
+    let version = 1;
+    if (this.buf.split()) { version = 2; }
+    this.buf.put(2, 4, 4, version);
     this.buf.put(2, 8, 4, level);
     this.buf.put(2, 12, 4, bytes);
     this.buf.put(2, 16, 8, root);

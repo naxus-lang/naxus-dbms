@@ -14,13 +14,17 @@
 #include <zlib.h>
 
 typedef uint64_t U;
-enum { SLOTS = 36, CAP = 131072, CHUNK = 1048576 };
+enum { SLOTS = 38, CAP = 131072, CHUNK = 1048576 };
 static unsigned char pages[SLOTS][CAP], input[2*CHUNK], output[CHUNK];
 // The batch slot holds complete validated COPY records. Index operations
 // and key ordering stay in Naxus. Large loads and scans never touch it.
 enum { BATCH = 35, BATCH_BYTES = 64*1024*1024 };
 static unsigned char changes[BATCH_BYTES];
 static size_t begin, end;
+static int input_fd = STDIN_FILENO;
+static FILE *spool;
+static unsigned char sequential[CHUNK];
+static U window, available, next_read;
 static int store = -1, dir = -1, pending;
 static FILE *sink;
 static char temp[] = ".bulk.XXXXXX";
@@ -40,6 +44,7 @@ static int new_nodes, appending;
 
 #ifdef NX_PROFILE
 static U opened, resumed, encoded, flushed, synced, prepared, presync, switched;
+static U read_time, write_time;
 #define MARK(name) (name = nanos())
 #else
 #define MARK(name) ((void)0)
@@ -222,7 +227,7 @@ U bk_need(U n) {
         end -= begin;
         begin = 0;
         while (end < n) {
-            ssize_t k = read(STDIN_FILENO, input+end, CHUNK);
+            ssize_t k = read(input_fd, input+end, CHUNK);
             if (k < 0 && errno == EINTR) continue;
             if (k < 0) exit(7);
             if (!k) break;
@@ -240,6 +245,20 @@ static unsigned char *ptr(U s, U p, U n) {
     if (s >= SLOTS || p > cap || n > cap-p) exit(2);
     if (s == BATCH) return changes+p;
     return (s ? pages[s] : input+begin)+p;
+}
+// A single temporary stream lets a non-seekable bulk import place its
+// entire index after the values. It is neither published nor reused.
+void bk_stage(U s, U bytes) {
+    if (!spool) {
+        spool = tmpfile();
+        if (!spool || setvbuf(spool, NULL, _IOFBF, CHUNK)) exit(7);
+    }
+    if (fwrite(ptr(s,0,bytes),1,bytes,spool) != bytes) exit(7);
+}
+void bk_replay(void) {
+    if (!spool || fflush(spool) || fseeko(spool,0,SEEK_SET)) exit(7);
+    input_fd = fileno(spool);
+    begin = end = 0;
 }
 U bk_get(U s, U p, U n) {
     unsigned char *a = ptr(s, p, n);
@@ -266,21 +285,50 @@ U bk_write(U s, U bytes) {
     if (!s || bytes < 4) exit(2);
     unsigned char *data = ptr(s,0,bytes);
     bk_set(s,bytes-4,4,crc32(0,data,(uInt)bytes-4));
+#ifdef NX_PROFILE
+    U t = nanos();
+#endif
     if (fwrite(data,1,bytes,sink) != bytes) exit(7);
+#ifdef NX_PROFILE
+    write_time += nanos()-t;
+#endif
     U pos = size;
     size += bytes;
     return pos;
 }
-U bk_read(U s, U offset, U bytes) {
-    if (!s || bytes < 4 || offset > size || bytes > size-offset) return 0;
-    unsigned char *data = ptr(s,0,bytes);
+static void fetch(unsigned char *data, U offset, U bytes) {
     for (U p=0; p<bytes;) {
         ssize_t n = pread(store, data+p, bytes-p, (off_t)(offset+p));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) exit(7);
-        if (!n) return 0;
+        if (!n) exit(2);
         p += n;
     }
+}
+U bk_read(U s, U offset, U bytes) {
+    if (!s || bytes < 4 || offset > size || bytes > size-offset) return 0;
+    unsigned char *data = ptr(s,0,bytes);
+#ifdef NX_PROFILE
+    U t = nanos();
+#endif
+    // Only read ahead after consecutive payload requests. A random
+    // lookup does not need the whole window. Never exceed the snapshot.
+    if (s == 36) {
+        if (offset < window || offset+bytes > window+available) {
+            if (next_read && offset == next_read) {
+                window = offset;
+                available = size-offset < CHUNK ? size-offset : CHUNK;
+                fetch(sequential,window,available);
+            }
+        }
+        if (offset >= window && offset+bytes <= window+available)
+            memcpy(data,sequential+(offset-window),bytes);
+        else fetch(data,offset,bytes);
+        next_read = offset+bytes;
+    } else fetch(data,offset,bytes);
+#ifdef NX_PROFILE
+    if (resumed) read_time += nanos()-t;
+#endif
     ++reads;
     transferred += bytes;
     return bk_get(s,bytes-4,4) == crc32(0,data,(uInt)bytes-4);
@@ -312,9 +360,16 @@ U bk_end(U rows, U height, U leaves, U blocks) {
         fputs("]\n", stderr);
     }
 #endif
-    fprintf(stderr,"{\"ns\":%llu,\"rows\":%llu,\"levels\":%llu,\"leaves\":%llu,"
+#ifdef NX_PROFILE
+#define PROFILE_FIELDS "\"read_ns\":%llu,\"write_ns\":%llu,"
+#define PROFILE_ARGS (unsigned long long)read_time, (unsigned long long)write_time,
+#else
+#define PROFILE_FIELDS
+#define PROFILE_ARGS
+#endif
+    fprintf(stderr,"{" PROFILE_FIELDS "\"ns\":%llu,\"rows\":%llu,\"levels\":%llu,\"leaves\":%llu,"
             "\"blocks\":%llu,\"bytes\":%llu,\"head_bytes\":%llu,\"reads\":%llu,\"read_bytes\":%llu}\n",
-            (unsigned long long)(nanos()-start), (unsigned long long)rows,
+            PROFILE_ARGS (unsigned long long)(nanos()-start), (unsigned long long)rows,
             (unsigned long long)height, (unsigned long long)leaves,
             (unsigned long long)blocks, (unsigned long long)(size+head_bytes), (unsigned long long)head_bytes,
             (unsigned long long)reads, (unsigned long long)transferred);

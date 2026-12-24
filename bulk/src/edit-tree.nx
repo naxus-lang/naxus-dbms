@@ -57,7 +57,100 @@ class EditTree {
 
   row(at: int, state: List<int>): boolean {
     let len = this.buf.get(35, at + 2, 4);
+    if (this.buf.split()) {
+      let size = this.writer.reference(35, at, len);
+      return this.add(0, 37, 0, size, state);
+    }
     return this.add(0, 35, at, len + 10 + this.buf.get(35, at + 6 + len, 4), state);
+  }
+
+  // First leaf key >= target, or the branch with greatest minimum <= target.
+  locate(s: int, end: int, n: int, item: int): int {
+    let a = 0;
+    let b = n;
+    for (; a < b; ) {
+      let mid = (a + b) / 2;
+      let p = this.reader.record(s, end, mid, n);
+      if (p < 0) { return -1; }
+      let cmp = this.batch.compare(item, s, p);
+      if (cmp == 0) { return mid; }
+      if (cmp > 0) { a = mid + 1; } else { b = mid; }
+    }
+    if (s == 3) { return a; }
+    if (a == 0) { return 0; }
+    return a - 1;
+  }
+
+  // Reuse contiguous encoded entries from a checksum-verified node.
+  // Child replacement usually preserves both key length and offsets.
+  span(h: int, end: int, n: int, first: int, stop: int, state: List<int>): int {
+    if (first == stop) { return 0; }
+    let s = h + 3;
+    let dst = h + 19;
+    if (this.reader.record(s, end, first, n) < 0) { return 2; }
+    if (this.reader.record(s, end, stop - 1, n) < 0) { return 2; }
+    let from = this.buf.get(s, end + first * 4, 4);
+    let limit = end;
+    if (stop < n) { limit = this.buf.get(s, end + stop * 4, 4); }
+    if (limit <= from) { return 2; }
+    let count = state[h] + stop - first;
+    let pos = state[h + 16];
+    let after = pos + limit - from;
+    let fits = count <= 128;
+    if (after + count * 4 + 4 > 16384) { fits = false; }
+    if (fits) {
+      this.buf.move(dst, pos, s, from, limit - from);
+      let target = 70000 + state[h] * 4;
+      if (pos == from) {
+        this.buf.move(dst, target, s, end + first * 4, (stop - first) * 4);
+      } else {
+        for (let k = first; k < stop; k = k + 1) {
+          let at = this.buf.get(s, end + k * 4, 4);
+          if (at < from) { return 2; }
+          if (at >= limit) { return 2; }
+          this.buf.put(dst, target, 4, pos + at - from);
+          target = target + 4;
+        }
+      }
+      state[h] = count;
+      state[h + 16] = after;
+      return 0;
+    }
+    // A split or larger separator can overflow the destination branch.
+    for (let k = first; k < stop; k = k + 1) {
+      let key = this.reader.record(s, end, k, n);
+      if (key < 0) { return 2; }
+      let len = this.buf.get(s, key, 4);
+      if (h == 0) {
+        if (this.add(0, s, key - 2, 22 + len, state) == false) { return 6; }
+      } else {
+        if (this.add(h, s, key, len + 16, state) == false) { return 6; }
+      }
+    }
+    return 0;
+  }
+
+  single(mode: int, n: int, end: int, item: int, state: List<int>): int {
+    let at = this.locate(3, end, n, item);
+    if (at < 0) { return 2; }
+    let exists = false;
+    if (at < n) {
+      let key = this.reader.record(3, end, at, n);
+      if (key < 0) { return 2; }
+      exists = this.batch.compare(item, 3, key) == 0;
+    }
+    if (mode == 6) {
+      if (exists) { return 5; }
+    } else {
+      if (exists == false) { return 11; }
+    }
+    let err = this.span(0, end, n, 0, at, state);
+    if (err != 0) { return err; }
+    if (mode != 8) {
+      if (this.row(item, state) == false) { return 6; }
+    }
+    if (exists) { at = at + 1; }
+    return this.span(0, end, n, at, n, state);
   }
 
   // Merge one leaf and its assigned mutations. Updates and deletions must
@@ -66,12 +159,24 @@ class EditTree {
     // When an insert spills one old leaf into two, split at a row
     // boundary near the middle. The hard byte limit always takes priority.
     state[34] = 129;
+    if (this.buf.split()) {
+      if (hi - lo == 1) {
+        let fits = true;
+        if (mode == 6) {
+          if (n == 128) { fits = false; }
+          if (end + (n + 1) * 4 + 26 + this.buf.get(35, items[lo] + 2, 4) > 16384) { fits = false; }
+        }
+        if (fits) { return this.single(mode, n, end, items[lo], state); }
+      }
+    }
     if (mode == 6) {
       let total = n + hi - lo;
       let bytes = end + total * 4 + 4;
       for (let k = lo; k < hi; k = k + 1) {
         let len = this.buf.get(35, items[k] + 2, 4);
-        bytes = bytes + 10 + len + this.buf.get(35, items[k] + 6 + len, 4);
+        let value = this.buf.get(35, items[k] + 6 + len, 4);
+        if (this.buf.split()) { value = 12; }
+        bytes = bytes + 10 + len + value;
       }
       let split = total > 128;
       if (bytes > 16384) { split = true; }
@@ -129,7 +234,18 @@ class EditTree {
       if (err != 0) { return err; }
     } else {
       let j = lo;
-      for (let i = 0; i < n; i = i + 1) {
+      let sparse = false;
+      if (this.buf.split()) { sparse = (hi - lo) * 8 < n; }
+      let i = 0;
+      let active = n > 0;
+      for (; active; ) {
+        if (sparse) {
+          let target = this.locate(s, end, n, items[j]);
+          if (target < i) { return 2; }
+          let prefix = this.span(h, end, n, i, target, state);
+          if (prefix != 0) { return prefix; }
+          i = target;
+        }
         let key = this.reader.record(s, end, i, n);
         if (key < 0) { return 2; }
         let len = this.buf.get(s, key, 4);
@@ -157,6 +273,16 @@ class EditTree {
           if (err != 0) { return err; }
         }
         j = stop;
+        i = i + 1;
+        active = i < n;
+        if (sparse) {
+          if (j == hi) { active = false; }
+        }
+      }
+      if (j != hi) { return 2; }
+      if (i < n) {
+        let tail = this.span(h, end, n, i, n, state);
+        if (tail != 0) { return tail; }
       }
     }
     // An emptied child simply disappears from its parent.

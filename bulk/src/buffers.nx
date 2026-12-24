@@ -23,6 +23,10 @@ class Buffers {
     return n - m;
   }
 
+  // Format 2 uses an ordinary COPY tuple with a 12-byte extent as
+  // its second field. Keep the version outside the output header.
+  split(): boolean { return this.get(2, 100, 4) == 2; }
+
   header(): boolean {
     if (int(bk_need(u64(19))) < 19) { return false; }
     if (this.get(0, 0, 4) != 1346847567) { return false; }

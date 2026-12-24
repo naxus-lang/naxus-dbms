@@ -106,8 +106,22 @@ class TreeReader {
       }
       if (level == 0) {
         if (this.buf.ascending(s, key + 4, len) == false) { return -1; }
-        let size = 10 + len + this.buf.get(s, key + 4 + len, 4);
-        bk_out(u64(s), u64(key - 2), u64(size));
+        let value = this.buf.get(s, key + 4 + len, 4);
+        if (this.buf.split()) {
+          if (value != 12) { return -1; }
+          let offset = this.buf.get(s, key + 8 + len, 8);
+          let size = this.buf.get(s, key + 16 + len, 4);
+          if (size > 65536) { return -1; }
+          if (offset < 0) { return -1; }
+          if (offset > pos - size - 4) { return -1; }
+          if (int(bk_read(u64(36), u64(offset), u64(size + 4))) != 1) { return -1; }
+          bk_out(u64(s), u64(key - 2), u64(len + 6));
+          this.buf.put(2, 104, 4, size);
+          bk_out(u64(2), u64(104), u64(4));
+          bk_out(u64(36), u64(0), u64(size));
+        } else {
+          bk_out(u64(s), u64(key - 2), u64(10 + len + value));
+        }
         count = count + 1;
       } else {
         let child = this.buf.get(s, key + 4 + len, 8);
@@ -127,7 +141,10 @@ class TreeReader {
     if (footer < 20) { return -1; }
     if (int(bk_read(u64(2), u64(footer), u64(52))) != 1) { return -1; }
     if (this.buf.get(2, 0, 4) != 1314406961) { return -1; }
-    if (this.buf.get(2, 4, 4) != 1) { return -1; }
+    let version = this.buf.get(2, 4, 4);
+    if (version < 1) { return -1; }
+    if (version > 2) { return -1; }
+    this.buf.put(2, 100, 4, version);
     let level = this.buf.get(2, 8, 4);
     let bytes = this.buf.get(2, 12, 4);
     let pos = this.buf.get(2, 16, 8);

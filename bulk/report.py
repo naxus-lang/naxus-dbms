@@ -5,7 +5,7 @@ import json
 from statistics import median
 import sys
 
-from compare import HERE, ORDERS, REPEATS, SIZES
+from compare import HERE, ORDERS, REPEATS, SIZES, LAYOUTS
 
 OPS = ("load", "scan", "point", "span", "append")
 
@@ -18,8 +18,8 @@ def samples(r, op):
     return [r[op]]
 
 
-def validate(records):
-    expected = [(n, i, k) for n in SIZES for i, order in enumerate(ORDERS, 1) for k in order]
+def validate(records, orders=ORDERS):
+    expected = [(n, i, k) for n in SIZES for i, order in enumerate(orders, 1) for k in order]
     if [(r["n"], r["run"], r["engine"]) for r in records] != expected:
         raise ValueError("incomplete comparison or wrong order")
     for r in records:
@@ -33,13 +33,15 @@ def validate(records):
             for x in batch:
                 if not 0 < x["ns"] <= x["wall_ns"]:
                     raise ValueError(x)
-                if r["engine"] == "nx":
+                if r["engine"] in ("nx", "split"):
+                    split = r["engine"] == "split"
+                    width = 48 if split else 30
                     rows = dict(point=1022, span=32000, append=n+1000).get(op, n)
-                    if x["rows"] != rows or x["leaves"] != ((rows if op == "append" else n)+29)//30:
+                    if x["rows"] != rows or x["leaves"] != ((rows if op == "append" else n)+width-1)//width:
                         raise ValueError(x)
                     if op != "append" and x["bytes"] != r["bytes"]:
                         raise ValueError(x)
-                    if op == "scan" and (x["reads"] != x["blocks"]+1 or x["read_bytes"] + x["head_bytes"] != r["bytes"]):
+                    if op == "scan" and (x["reads"] != x["blocks"]+1+(n if split else 0) or x["read_bytes"] + x["head_bytes"] != r["bytes"]):
                         raise ValueError(x)
                     if x["head_bytes"] != 32 or r["after_bytes"] != r["append"]["bytes"]:
                         raise ValueError("invalid published length")
@@ -85,10 +87,12 @@ def summary(records):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", action="store_true")
+    parser.add_argument("--layouts",action="store_true",help="validate and export the three-way comparison as CSV")
     args = parser.parse_args()
-    version, *records = map(json.loads, (HERE/"out/comparison.jsonl").read_text().splitlines())
-    validate(records)
-    if args.csv:
+    name = "layouts-comparison.jsonl" if args.layouts else "comparison.jsonl"
+    version, *records = map(json.loads, (HERE/"out"/name).read_text().splitlines())
+    validate(records, LAYOUTS if args.layouts else ORDERS)
+    if args.csv or args.layouts:
         export(records)
     else:
         print(version["postgres"])

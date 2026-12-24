@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 EXE = HERE/"out/release/kv-bulk"
 SIZES = (100_000, 1_000_000, 10_000_000)
 ORDERS = (("nx", "pg"), ("pg", "nx")) * 2
+LAYOUTS = (("nx","split","pg"), ("pg","split","nx"))
 HEADER = b"PGCOPY\n\xff\r\n\0" + bytes(8)
 END = b"\xff\xff"
 VALUE = b"x"*512
@@ -54,8 +55,10 @@ def identical(a, b):
                 return
 
 
-def native(root, name, output):
+def native(root, name, output, split=False):
     mode = "select" if name in ("point", "span") else name
+    if split and name == "load":
+        mode = "load-split"
     input_name = {"load": "src", "scan": "src", "append": "extra"}.get(name, name)
     with (root/input_name).open("rb") as src, output.open("wb") as dst:
         start = time.perf_counter_ns()
@@ -106,7 +109,7 @@ def trial(db, n, engine, run):
         result["index"] = int(db.sql("SELECT pg_relation_size('kv_pkey')"))
         db.ctl("-m", "fast", "restart")
     else:
-        result["load"] = native(root, "load", output)
+        result["load"] = native(root, "load", output, split=engine=="split")
         output.unlink()
         result["bytes"] = stored_bytes(root)
         if result["load"]["rows"] != n or result["bytes"] != result["load"]["bytes"]:
@@ -164,13 +167,15 @@ def trial(db, n, engine, run):
     return result
 
 
-def run(smoke):
-    target = HERE/"out"/("smoke.jsonl" if smoke else "comparison.jsonl")
+def run(smoke, layouts=False):
+    orders = LAYOUTS if layouts else ORDERS
+    target = HERE/"out"/(("layouts-" if layouts else "")+
+                         ("smoke.jsonl" if smoke else "comparison.jsonl"))
     with cluster() as db, target.open("w") as f:
         print(json.dumps(dict(postgres=db.sql("SELECT version()"))), file=f, flush=True)
         for n in SIZES[:1] if smoke else SIZES:
             inputs(db.root, n)
-            for index, order in enumerate(ORDERS[:1] if smoke else ORDERS, 1):
+            for index, order in enumerate(orders[:1] if smoke else orders, 1):
                 for engine in order:
                     data = trial(db, n, engine, index)
                     print(json.dumps(data), file=f, flush=True)
@@ -180,4 +185,6 @@ def run(smoke):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
-    run(parser.parse_args().smoke)
+    parser.add_argument("--layouts", action="store_true", help="compare both layouts with PostgreSQL")
+    args = parser.parse_args()
+    run(args.smoke, args.layouts)

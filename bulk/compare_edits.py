@@ -17,6 +17,7 @@ ENGINES = ("nx", "pg")
 BATCH = 1000
 REPS = 4
 SINGLES = 50
+SERIES = 50
 WIRE = struct.Struct(">HIQI")
 ROW_SIZE = WIRE.size + len(VALUE)
 
@@ -55,6 +56,16 @@ def operations(n, op, run):
             rng.shuffle(indexes)
             keys = [i*2-int(op == "insert") for i in indexes]
             yield rep, shape, keys
+
+
+def continuous(n, op, run):
+    # The first 50,000 positions of a random permutation. No position is
+    # revisited, so the final reference is the sorted union of all batches.
+    rng = random.Random(49220 + run)
+    positions = rng.sample(range(1, n+1), SERIES * BATCH)
+    for i in range(SERIES):
+        chunk = positions[i*BATCH:(i+1)*BATCH]
+        yield i, "spread", [k*2-int(op == "insert") for k in chunk]
 
 
 def payload(op, keys, undo=False):
@@ -189,7 +200,7 @@ def points(db, pg, op, n, run, batches):
     return samples
 
 
-def trial(db, n, op, run, engine):
+def trial(db, n, op, run, engine, split_values, series=False):
     d = db.root
     src, batch, output = d/"base", d/"batch", d/"result"
     pg = engine == "pg"
@@ -202,12 +213,18 @@ def trial(db, n, op, run, engine):
         db.sql("CHECKPOINT")
         record["before"] = int(db.sql("SELECT pg_total_relation_size('kv')"))
     else:
-        native(d, "load", src, output)
+        record["load"] = native(d, "load-split" if split_values else "load", src, output)
         output.unlink()
         record["before"] = stored_bytes(d)
 
-    batches = list(operations(n,op,run))
-    record["points"] = points(db,pg,op,n,run,batches)
+    if series:
+        batches = list(continuous(n,op,run))
+        record["points"] = []
+    else:
+        batches = list(operations(n,op,run))
+        record["points"] = points(db,pg,op,n,run,batches)
+    final = []
+    delta = dict(insert=BATCH,update=0,delete=-BATCH)[op]
     for at, (rep, shape, keys) in enumerate(batches):
         _, changed = payload(op,keys)
         batch.write_bytes(wire(changed))
@@ -220,11 +237,13 @@ def trial(db, n, op, run, engine):
             sample = native(d, op, batch, output)
             sample["growth"] = sample["bytes"] - before
             output.unlink()
-            if sample["rows"] != n+dict(insert=BATCH,update=0,delete=-BATCH)[op]:
+            if sample["rows"] != n+delta*(at+1 if series else 1):
                 raise ValueError(sample)
         record["samples"].append(dict(rep=rep,shape=shape,**sample))
         verify_keys(db, pg, output, keys, [] if op == "delete" else changed)
-        if at+1 < REPS*2:
+        if series or at+1 == len(batches):
+            final.extend(changed)
+        else:
             inverse, back = payload(op,keys,True)
             batch.write_bytes(wire(back))
             if pg:
@@ -238,11 +257,11 @@ def trial(db, n, op, run, engine):
     if pg:
         record["after"] = int(db.sql("SELECT pg_total_relation_size('kv')"))
         db.ctl("-m", "fast", "restart")
-        db.sql(f"COPY (SELECT k,v FROM kv ORDER BY k) TO '{output}' (FORMAT binary)")
+        record["scan"] = db.timed(f"COPY (SELECT k,v FROM kv ORDER BY k) TO '{output}' (FORMAT binary)")
     else:
         record["after"] = stored_bytes(d)
-        native(d, "scan", src, output)
-    verify_all(src, output, op, changed)
+        record["scan"] = native(d, "scan", src, output)
+    verify_all(src, output, op, final)
     output.unlink()
     if pg:
         db.sql("DROP TABLE kv, edits, probes")
@@ -250,22 +269,25 @@ def trial(db, n, op, run, engine):
         (d/"tree.nxb").unlink()
         nodes, = d.glob("nodes.*")
         nodes.unlink()
-    record["verified"] = n+dict(insert=BATCH,update=0,delete=-BATCH)[op]
+    record["verified"] = n+delta*(SERIES if series else 1)
     print(n, op, run, engine, "verified", record["verified"],
-          [s["ns"]/1e6 for s in record["samples"]], flush=True)
+          [s["ns"]/1e6 for s in record["samples"][:8]], flush=True)
     return record
 
 
-def compare(smoke):
-    path = ROOT/"out"/("edits-smoke.jsonl" if smoke else "edits.jsonl")
+def compare(smoke, split_values, series=False):
+    name = "split-edits" if split_values else "edits"
+    if series:
+        name += "-series"
+    path = ROOT/"out"/(name + ("-smoke.jsonl" if smoke else ".jsonl"))
     with cluster() as db, path.open("w") as out:
-        print(json.dumps({"pg":db.sql("select version()"),"batch":BATCH}),file=out,flush=True)
+        print(json.dumps({"pg":db.sql("select version()"),"batch":BATCH,"split_values":split_values,"series":series}),file=out,flush=True)
         for n in SIZES[:1] if smoke else SIZES:
             base(db.root/"base", n)
             for run in ((1,) if smoke else (1,2)):
                 for op in (OPS if run == 1 else OPS[::-1]):
                     for engine in (ENGINES if run == 1 else ENGINES[::-1]):
-                        record = trial(db,n,op,run,engine)
+                        record = trial(db,n,op,run,engine,split_values,series)
                         print(json.dumps(record),file=out,flush=True)
     print(path)
 
@@ -273,4 +295,7 @@ def compare(smoke):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke",action="store_true")
-    compare(parser.parse_args().smoke)
+    parser.add_argument("--split-values",action="store_true",help="separate payloads from the index")
+    parser.add_argument("--series",action="store_true",help="keep 50 successive spread batches per run")
+    args = parser.parse_args()
+    compare(args.smoke,args.split_values,args.series)
