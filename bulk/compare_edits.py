@@ -201,7 +201,7 @@ def points(db, pg, op, n, run, batches):
     return samples
 
 
-def trial(db, n, op, run, engine, split_values, series=False):
+def trial(db, n, op, run, engine, split_values, series=False, observe=None):
     d = db.root
     src, batch, output = d/"base", d/"batch", d/"result"
     pg = engine == "pg"
@@ -236,9 +236,12 @@ def trial(db, n, op, run, engine, split_values, series=False):
                 sample["plan"] = db.sql("EXPLAIN (COSTS OFF) "+sql_for(op))
         else:
             before = stored_bytes(d)
-            sample = native(d, op, batch, output)
+            if observe is None:
+                sample = native(d, op, batch, output)
+                output.unlink()
+            else:
+                sample = observe(d, op, batch, at)
             sample["growth"] = sample["bytes"] - before
-            output.unlink()
             if sample["rows"] != n+delta*(at+1 if series else 1):
                 raise ValueError(sample)
         record["samples"].append(dict(rep=rep,shape=shape,**sample))

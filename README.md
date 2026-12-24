@@ -463,6 +463,25 @@ python3 -B bulk/report_edits.py --reuse --slow
 
 [領域の独立検査](bulk/check_reuse.py)では、現行の本文・索引と空き一覧を突き合わせます。[空きの長さによる比較](bulk/reuse_profile.py)は自動回収版の確保条件だけを変更した一時ビルドを用意し、連続更新の結果を `bulk/out/reuse-threshold.csv` に出力します。`--reuse` の比較は従来の本文分離形式、自動回収形式、PostgreSQL の 3 者です。`bulk/out/` の `reuse-edits-smoke.jsonl`、`reuse-edits-series.jsonl`、`reuse-edits.jsonl` を順に作成します。[設計案](../naxus-docs/adr/dbms/0013-reuse.md)と[試験結果](../naxus-docs/development/dbms/reuse.md)を参照してください。
 
+### 1,000 万件の連続挿入で遅延箇所を調べる
+
+[前回遅れた連続挿入の追試](../naxus-docs/development/dbms/latency.md)は、1,000 件ずつ 50 回、前回と同じ位置に挿入します。[通常版の再実行](bulk/replay_insert.py)と、個々の工程に時計を追加する[診断用ビルド](bulk/latency_probe.py)、[PostgreSQL の WAL とチェックポイント計測](bulk/wal_probe.py)を分けました。診断ビルドだけで有効な `NX_LATENCY_APPEND` は、空き一覧を保持しながら再利用だけを停止します。同期はすべての条件で有効です。
+
+```sh
+python3 -B bulk/build.py .work/sdk
+python3 -Bu bulk/wal_probe.py --smoke
+python3 -Bu bulk/wal_probe.py
+python3 -Bu bulk/latency_probe.py .work/sdk --smoke
+python3 -B bulk/report_latency.py --smoke
+python3 -Bu bulk/latency_probe.py .work/sdk
+python3 -B bulk/report_latency.py
+python3 -Bu bulk/replay_insert.py
+python3 -Bu bulk/latency_history.py .work/sdk
+python3 -B bulk/latency_history.py
+```
+
+専用の一時クラスタを使用します。macOS の `disk0` 全体の読み書きも計時の外で取得します。並行書込の条件では、一時ファイルに 32 MiB を 50 回書いて毎回同期します。[全順序の追試](bulk/latency_history.py)は、SDK を指定すると 10 万件から全 54 系列を測定し、省略すると集計のみ行います。実測値と集計は `bulk/out/latency-*` に保存します。通常の比較やビルドを並行させないでください。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
@@ -552,6 +571,39 @@ python3 -B probes/search/check.py .work/sdk
 ```
 
 [Native 試験](probes/search/src/main.nx)は同じ整数 8 列の表を行順、列順、128 行ごとの列順にメモリ上に配置します。主キーの逐次検索・二分探索、位置が既知の行の取得、単一列集計、条件付き集計、全列走査を区別します。[実行スクリプト](probes/search/check.py)で独立した期待値と照合し、Release の計測結果を `probes/search/out/samples.csv` に出力します。起動とデータ生成は計測から除外します。ファイルからの検索や索引の性能は未測定です。
+
+## テーブルごとに行指向と列指向を選ぶ試験
+
+[Native の検証用コード](probes/table/src/main.nx)は、作成時に一つの形式を指定し、再度開く際にファイルのヘッダーから読み取ります。[測定結果と採用条件](../naxus-docs/development/dbms/table-layout.md)を参照してください。固定長の数値 8 列に対して、本文なしと 512 バイトの本文ありを比較します。専用の試験ファイルを使い、既存の `kv-bulk` の形式は変えません。
+
+macOS arm64、検証済みの SDK、Python 3.12、`pg_config` が PostgreSQL 19 を指す環境を使います。DuckDB は前回の比較と同じ版です。2 番目の試験は一時ディレクトリに PostgreSQL の専用クラスタと各表を作り、終了時に破棄します。PostgreSQL は共有メモリとローカルの Unix ソケットを使います。大きい表の作成と WAL のため、開始時に数十 GB の空き容量を確保してください。
+
+```sh
+python3.12 -m venv .work/layout312
+.work/layout312/bin/python -m pip install duckdb==2.0.1
+.work/layout312/bin/python -B probes/table/check.py .work/sdk
+.work/layout312/bin/python -B probes/table/compare.py --repeats 16 --out probes/table/out/series1
+.work/layout312/bin/python -B probes/table/report.py probes/table/out/series1 > probes/table/out/table-layout.csv
+```
+
+- [check.py](probes/table/check.py) は Debug と Release の両方で全件検査、キーの境界、繰り返し更新、再読込、破損時の拒否を確認します。ファイル内の固定長データと整列済みキーを [C の入出力層](probes/table/io.c)でメモリにマップします。位置計算、検索、集計、更新は Native Naxus で行います。
+- [compare.py](probes/table/compare.py) は 10 万・100 万・1,000 万件の各条件で実行順を交替し、予熱を含む全計測を CSV、実行計画と容量を JSON に保存します。予備試験には `--sizes 10000 --repeats 1 --out probes/table/out/smoke` を使えます。
+- [report.py](probes/table/report.py) は 3 規模、本文の有無、4 者で試行番号・入力・実行順の偏りを検査します。予熱 2 回を除き、8 の倍数の測定を集計します。更新の対象ページ数はファイル位置から計算した値です。
+- Naxus の更新は一時表の直接上書きと同期までです。複数行の原子性や障害時の復旧は提供しません。SQL の計画作成や結果の変換も含まないため、既存 DB との数値は参考値です。
+
+### 公開記事の部分索引と全件走査の比較
+
+上の `check.py` でビルドした後に実行します。結果は[公開率 0.1% の再測定](../naxus-docs/development/dbms/public-index.md)にまとめています。
+
+```sh
+.work/layout312/bin/python -B probes/table/public_probe.py --repeats 24 --out probes/table/out/public
+.work/layout312/bin/python -B probes/table/public_report.py probes/table/out/public > probes/table/out/public-index.csv
+```
+
+- [対象ファイル](probes/table/src/main.nx)のディレクトリで `table-probe index` を実行すると、保存済みの公開状態を確認し、該当する ID と点数をキー順にファイル末尾に追加して同期します。再度開くと、公開記事の集計はこの索引を使用します。従来の索引なしの表は全件走査できます。全件の合計値は保存しません。
+- 索引は 1 件 8 バイト、末尾の形式・件数・検査値・版は計 16 バイトです。開くときに長さと検査値を確認します。索引作成は専用の試験ファイルに対して 1 回だけ行い、他の読者・書き手と重ねません。途中で失敗した表は試験用データから作り直してください。更新試験は ID・点数・公開状態を変えない 5 列が対象です。
+- [public_probe.py](probes/table/public_probe.py) は前回と同じ PostgreSQL・DuckDB の索引条件と、専用索引を追加した条件を比較します。Naxus の両形式は、同じファイルから索引を使用する場合と全件を走査する場合を切り替えます。短い内部時間を測る 256 回の反復と、接続済みの状態から 1 回の結果を受け取る時間は別の試験です。予備試験は `--sizes 10000 --repeats 1 --out probes/table/out/index-smoke` を指定できます。
+- [public_report.py](probes/table/public_report.py) は 3 規模・本文ありなし・各条件の 4 回の予熱と 24 の倍数の測定を検査し、試行数、得点合計、実行順、計測時間、両形式の追加バイト数を照合してから集計します。
 
 ## 主キー索引を共通にしたファイル配置の比較
 

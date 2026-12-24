@@ -1,0 +1,16 @@
+extern "C" function nt_open(create: u64): u64;
+extern "C" function nt_column(): u64;
+extern "C" function nt_wide(): u64;
+extern "C" function nt_get(p: u64): u64;
+extern "C" function nt_put(p: u64, v: u64): void;
+extern "C" function nt_text(p: u64, id: u64, create: u64): u64;
+extern "C" function nt_close(): void;
+extern "C" function nt_sync(): void;
+extern "C" function nt_now(): u64;
+extern "C" function nt_next(): u64;
+extern "C" function nt_print(x: u64): void;
+extern "C" function nt_done(): void;
+extern "C" function nt_index(): u64;
+extern "C" function nt_score(at: u64): u64;
+extern "C" function nt_add(id: u64, score: u64): void;
+extern "C" function nt_seal(): void;

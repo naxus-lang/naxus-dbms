@@ -98,6 +98,7 @@ static size_t group_cursor;
 static int group_enabled;
 static unsigned char run[CHUNK];
 static U run_at, used;
+#include "latency.h"
 
 static void remember(U pos, U len, U limit) {
     if (!len || pos > limit || len > limit-pos) exit(2);
@@ -127,7 +128,7 @@ void bk_minimum(U bytes) {
 // payloads or leaves would leave many tiny holes between live neighbours.
 static void flush_group(void) {
     if (!group_used) return;
-    if (pwrite(fileno(sink),grouped,group_used,(off_t)group_at) != (ssize_t)group_used) exit(7);
+    DATA_IO(pwrite(fileno(sink),grouped,group_used,(off_t)group_at) != (ssize_t)group_used, 1);
     if (group_used < GROUP) {
         remember(group_at+group_used,GROUP-group_used,size);
         slack += GROUP-group_used;
@@ -150,7 +151,7 @@ static U group_write(const unsigned char *data, U reserve) {
             group_at = size;
             size += GROUP;
             added += GROUP;
-            if (fseeko(sink,(off_t)size,SEEK_SET)) exit(7);
+            DATA_IO(fseeko(sink,(off_t)size,SEEK_SET), 0);
         }
     }
     U pos = group_at + group_used;
@@ -160,7 +161,7 @@ static U group_write(const unsigned char *data, U reserve) {
 }
 
 static void flush_run(void) {
-    if (used && pwrite(fileno(sink),run,used,(off_t)run_at) != (ssize_t)used) exit(7);
+    if (used) DATA_IO(pwrite(fileno(sink),run,used,(off_t)run_at) != (ssize_t)used, 1);
     used = 0;
 }
 
@@ -188,7 +189,7 @@ static U allocate(const unsigned char *data, U reserve) {
         reclaimed += reserve;
         return pos;
     }
-    if (fwrite(data,1,reserve,sink) != reserve) exit(7);
+    DATA_IO(fwrite(data,1,reserve,sink) != reserve, 0);
     U pos = size;
     size += reserve;
     added += reserve;
@@ -220,6 +221,7 @@ static int by_position(const void *a, const void *b) {
 }
 
 static int save_extents(int fd) {
+    TRACE(lat.map_merge = nanos());
     // Merge the already sorted residual ranges with only this batch's
     // retirements. Overlap means the map or the tree was inconsistent.
     if (count > original) qsort(holes+original,count-original,sizeof(*holes),by_position);
@@ -250,7 +252,10 @@ static int save_extents(int fd) {
         at += ENTRY;
     }
     pack(p+28,4,crc32(crc32(0,p,28),p+HEAD,(uInt)(at-HEAD)));
+    TRACE(lat.map_merge = nanos()-lat.map_merge);
+    TRACE(lat.map_write = nanos());
     int err = write(fd,p,at) != (ssize_t)at;
+    TRACE(lat.map_write = nanos()-lat.map_write);
     free(p);
     head_bytes = at;
     return err;
@@ -315,7 +320,12 @@ static int snapshot(int writable) {
                 } else if (flock(store,LOCK_UN)) { close(h); return 7; }
             }
             committed = limit;
+            TRACE(lat.load_start = nanos());
             load_extents(h,b,total,writable);
+            TRACE(lat.map_time = nanos()-lat.load_start);
+            // For the diagnostic control, still load, retire and publish
+            // ranges. Only the allocation cursors skip the old free list.
+            TRACE(if (getenv("NX_LATENCY_APPEND")) cursor = group_cursor = original);
             recycling = 1;
         }
         close(h);
@@ -342,6 +352,7 @@ static int create_nodes(int legacy) {
 
 U bk_open(U mode) {
     start = nanos();
+    TRACE(lat.start_cpu = thread_cpu());
     if (mode == 3 || mode == 4) {
         int err = snapshot(0);
         if (err) return err;
@@ -377,6 +388,7 @@ U bk_open(U mode) {
     sink = fdopen(fd, "r+b");
     if (!sink || setvbuf(sink, (char *)output, _IOFBF, CHUNK)) return 7;
     MARK(opened);
+    TRACE(lat.opened = nanos());
     return 0;
 }
 
@@ -384,6 +396,7 @@ void bk_managed(void) { recycling = 1; }
 U bk_reuse(void) { return recycling; }
 U bk_size(void) { return recycling ? committed+FOOT : size; }
 U bk_resume(void) {
+    TRACE(lat.resume_start = nanos());
     // Edits continue to pread old pages while appending new ones.
     if (!sink || store < 0) return 7;
     // Only an aborted append can leave an uncommitted suffix.
@@ -394,7 +407,11 @@ U bk_resume(void) {
     if (fseeko(sink,(off_t)size,SEEK_SET)) return 7;
     // A process may have died after the last rename but before the
     // directory sync. Persist that choice before overwriting any hole.
+    TRACE(lat.dir_cpu = thread_cpu());
+    TRACE(lat.dir_start = nanos());
     if (recycling && syncfd(dir)) return 7;
+    TRACE(lat.resumed = nanos());
+    TRACE(lat.dir_cpu = thread_cpu()-lat.dir_cpu);
     MARK(resumed);
     return 0;
 }
@@ -409,7 +426,7 @@ static int publish(void) {
     if (h < 0) return 7;
     pending = 1;
     if (recycling ? save_extents(h) : write(h,b,HEAD) != HEAD) return 7;
-    if (syncfd(h) || close(h)) return 7;
+    if (HEAD_SYNC(h) || close(h)) return 7;
     head_at = nanos();
     MARK(prepared);
     boundary("head");
@@ -525,6 +542,7 @@ static void fetch(unsigned char *data, U offset, U bytes) {
     }
 }
 U bk_read(U s, U offset, U bytes) {
+    TRACE(if (lat.resumed && !lat.first_node) lat.first_node = nanos());
     if (recycling && s == 2 && offset == committed && bytes == FOOT) {
         memcpy(ptr(s,0,FOOT),footer_bytes,FOOT);
         ++reads;
@@ -537,6 +555,7 @@ U bk_read(U s, U offset, U bytes) {
 #ifdef NX_PROFILE
     U t = nanos();
 #endif
+    TRACE(lat.load_start = nanos());
     // Only read ahead after consecutive payload requests. A random
     // lookup does not need the whole window. Never exceed the snapshot.
     if (s == 36) {
@@ -552,6 +571,7 @@ U bk_read(U s, U offset, U bytes) {
         else fetch(data,offset,bytes);
         next_read = offset+bytes;
     } else fetch(data,offset,bytes);
+    TRACE(lat.reads_ns += nanos()-lat.load_start);
 #ifdef NX_PROFILE
     if (resumed) read_time += nanos()-t;
 #endif
@@ -566,6 +586,7 @@ U bk_end(U rows, U height, U leaves, U blocks) {
     if (sink) {
         if (store >= 0 && close(store)) return 7;
         ready_at = nanos();
+        TRACE(lat.before_end_cpu = thread_cpu());
         MARK(encoded);
         flush_group();
         flush_run();
@@ -574,7 +595,7 @@ U bk_end(U rows, U height, U leaves, U blocks) {
         flushed_at = nanos();
         MARK(flushed);
         boundary("written");
-        if (syncfd(fileno(sink)) || fclose(sink)) return 7;
+        if (DATA_SYNC(fileno(sink)) || fclose(sink)) return 7;
         synced_at = nanos();
         MARK(synced);
         boundary("data");
@@ -600,6 +621,7 @@ U bk_end(U rows, U height, U leaves, U blocks) {
 #define PROFILE_ARGS
 #endif
     U elapsed = nanos()-start;
+    TRACE(if (lat.first_node && recycling) trace_edit(start+elapsed));
     fprintf(stderr,"{\"reused\":%llu,\"retired\":%llu,\"free_bytes\":%llu,\"added\":%llu,"
             "\"slack\":%llu,\"pinned\":%d,\"commit_ns\":[%llu,%llu,%llu,%llu,%llu,%llu],",
             (unsigned long long)reclaimed,(unsigned long long)retired,
