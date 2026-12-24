@@ -1,0 +1,162 @@
+import { KvCopy } from './kv-copy.nx';
+import { KvSpan } from './kv-span.nx';
+import { Octet } from './octet.nx';
+import { PageRef } from './page-ref.nx';
+
+class PageIndex {
+  constructor(private codec: KvCopy) {}
+
+  number(s: string): int {
+    if (s.length() < 1) { return 0; }
+    if (s.length() > 9) { return 0; }
+    if (s.startsWith("0")) { return 0; }
+    let n = 0;
+    for (let i = 0; i < s.length(); i = i + 1) {
+      let c = s.codePointAt(i) - 48;
+      if (c < 0) { return 0; }
+      if (c > 9) { return 0; }
+      n = n * 10 + c;
+    }
+    return n;
+  }
+
+  decimal(value: int): string {
+    let digits = "0123456789";
+    let n = value;
+    let result = "";
+    for (let more = true; more; ) {
+      let digit = n % 10;
+      result = digits.substring(digit, digit + 1) + result;
+      n = n / 10;
+      more = n != 0;
+    }
+    return result;
+  }
+
+  target(n: int): boolean {
+    if (n == 4096) { return true; }
+    if (n == 8192) { return true; }
+    return n == 16384;
+  }
+
+  // A bounded rolling check for accidental changes to the test files.
+  checksum(data: List<Octet>, end: int): int {
+    let sum = 1;
+    for (let i = 0; i < end; i = i + 1) {
+      sum = (sum * 257 + int(data[i].value)) & 2147483647;
+    }
+    return sum;
+  }
+
+  compare(a: List<Octet>, x: int, n: int, b: List<Octet>, y: int, m: int): int {
+    let length = n;
+    if (m < n) { length = m; }
+    for (let i = 0; i < length; i = i + 1) {
+      let d = int(a[x + i].value) - int(b[y + i].value);
+      if (d != 0) { return d; }
+    }
+    return n - m;
+  }
+
+  sort(data: List<Octet>, rows: List<KvSpan>): void {
+    for (let i = 1; i < rows.length(); i = i + 1) {
+      let r = rows[i];
+      let j = i;
+      for (let shift = j > 0; shift; ) {
+        let prev = rows[j - 1];
+        if (this.compare(data, prev.key, prev.keySize, data, r.key, r.keySize) > 0) {
+          rows[j] = prev;
+          j = j - 1;
+          shift = j > 0;
+        } else { shift = false; }
+      }
+      rows[j] = r;
+    }
+  }
+
+  // Upper bound on the lowest keys. A new global minimum goes in the first leaf.
+  route(root: List<Octet>, pages: List<PageRef>, key: List<Octet>, p: int, n: int): int {
+    if (pages.length() == 0) { return -1; }
+    let lo = 0;
+    let hi = pages.length();
+    for (; lo < hi; ) {
+      let mid = (lo + hi) / 2;
+      let r = pages[mid];
+      if (this.compare(root, r.key, r.size, key, p, n) > 0) { hi = mid; } else { lo = mid + 1; }
+    }
+    if (lo == 0) { return 0; }
+    return lo - 1;
+  }
+
+  find(data: List<Octet>, rows: List<KvSpan>, key: List<Octet>, p: int, n: int): int {
+    let lo = 0;
+    let hi = rows.length();
+    for (; lo < hi; ) {
+      let mid = (lo + hi) / 2;
+      let r = rows[mid];
+      let c = this.compare(data, r.key, r.keySize, key, p, n);
+      if (c == 0) { return mid; }
+      if (c > 0) { hi = mid; } else { lo = mid + 1; }
+    }
+    return -1;
+  }
+
+  // Version, generation, target bytes, leaf count. Entries are followed by
+  // one checksum of the whole directory. Decode only into a fresh list.
+  parse(root: List<Octet>, generation: int, pages: List<PageRef>): int {
+    let end = root.length() - 4;
+    if (end < 16) { return 0; }
+    if (this.codec.length32(root, end) != this.checksum(root, end)) { return 0; }
+    if (this.codec.length32(root, 0) != 1) { return 0; }
+    if (this.codec.length32(root, 4) != generation) { return 0; }
+    let budget = this.codec.length32(root, 8);
+    if (this.target(budget) == false) { return 0; }
+    let count = this.codec.length32(root, 12);
+    if (count > 1024) { return 0; }
+    let p = 16;
+    for (let i = 0; i < count; i = i + 1) {
+      if (end - p < 16) { return 0; }
+      let n = this.codec.word(root, p);
+      if (n < 1) { return 0; }
+      if (n > 256) { return 0; }
+      if (n > end - p - 16) { return 0; }
+      let key = p + 2;
+      p = key + n;
+      let owner = this.codec.length32(root, p);
+      let slot = this.codec.word(root, p + 4);
+      let bytes = this.codec.length32(root, p + 6);
+      let tag = this.codec.length32(root, p + 10);
+      if (owner < 1) { return 0; }
+      if (owner > generation) { return 0; }
+      if (slot >= 1024) { return 0; }
+      if (bytes < 32) { return 0; }
+      if (bytes > 65823) { return 0; }
+      if (i > 0) {
+        let prev = pages[i - 1];
+        if (this.compare(root, prev.key, prev.size, root, key, n) >= 0) { return 0; }
+      }
+      pages.add(new PageRef { key: key, size: n, owner: owner, slot: slot, bytes: bytes, check: tag });
+      p = p + 14;
+    }
+    if (p != end) { return 0; }
+    return budget;
+  }
+
+  encode(keys: List<Octet>, pages: List<PageRef>, generation: int, budget: int, out: List<Octet>): void {
+    this.codec.put32(out, 1);
+    this.codec.put32(out, generation);
+    this.codec.put32(out, budget);
+    this.codec.put32(out, pages.length());
+    for (let i = 0; i < pages.length(); i = i + 1) {
+      let r = pages[i];
+      this.codec.put16(out, r.size);
+      for (let j = 0; j < r.size; j = j + 1) { out.add(keys[r.key + j]); }
+      this.codec.put32(out, r.owner);
+      this.codec.put16(out, r.slot);
+      this.codec.put32(out, r.bytes);
+      this.codec.put32(out, r.check);
+    }
+    let tag = this.checksum(out, out.length());
+    this.codec.put32(out, tag);
+  }
+}

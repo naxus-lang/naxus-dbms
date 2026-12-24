@@ -1,0 +1,2 @@
+// The lowest key is borrowed from the root. The page itself is immutable.
+struct PageRef { key: int; size: int; owner: int; slot: int; bytes: int; check: int; }

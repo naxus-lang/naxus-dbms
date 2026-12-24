@@ -1,4 +1,7 @@
 import { Files } from '@naxus/io/files';
+import { FileWriter } from '@naxus/io/file-writer';
+import { IoStatus } from '@naxus/io/io-status';
+import { nx_io_open_write } from '@naxus/io/io-ffi';
 import { Process } from '@naxus/process/process';
 import { KvCopy } from './kv-copy.nx';
 import { Octet } from './octet.nx';
@@ -7,9 +10,12 @@ import { UseInterceptor } from '@naxus/di/use-interceptor';
 import { FileErrors } from './file-errors.nx';
 import { KvFiles } from './kv-files.nx';
 import { KvEdit } from './kv-edit.nx';
+import { KvPages } from './kv-pages.nx';
+import { PageIndex } from './page-index.nx';
+import { PagePart } from './page-part.nx';
 
 class App {
-  constructor(private files: Files, private process: Process, private codec: KvCopy, private store: KvFiles, private editor: KvEdit, private errors: FileErrors) {}
+  constructor(private files: Files, private process: Process, private codec: KvCopy, private store: KvFiles, private editor: KvEdit, private pages: KvPages, private index: PageIndex, private status: IoStatus, private errors: FileErrors) {}
 
   // Export the actual fields, including their boundaries, independently
   // of re-encoding. Check every byte returned by the owned-value path.
@@ -68,6 +74,51 @@ class App {
     }
     let destination = "output.bin";
     let prepared = false;
+    if (command.startsWith("page-")) {
+      let pos = this.pages.keyArg(args);
+      if (pos < 0) { return 1.0; }
+      let key = new List<Octet> {};
+      if (pos > 0) {
+        if (this.store.append(args[pos], key, 256) == false) { return 2.0; }
+        if (key.length() == 0) { return 2.0; }
+        for (let i = 0; i < key.length(); i = i + 1) { buf[i] = key[i].value; }
+      }
+      let parts = new List<PagePart> {};
+      let code = this.pages.prepare(args, key, buf.slice(0, key.length()), parts, out);
+      if (code != 0) {
+        if (code == 1) { return 1.0; }
+        if (code == 2) { return 2.0; }
+        if (code == 4) { return 4.0; }
+        if (code == 5) { return 5.0; }
+        if (code == 6) { return 6.0; }
+        return 3.0;
+      }
+      if (parts.length() == 0) {
+        destination = args[args.length() - 1];
+        prepared = true;
+      } else {
+        let dir = "g" + args[2];
+        if (command == "page-init") { dir = "g" + args[1]; }
+        this.files.createDirectory(dir);
+        for (let i = 0; i < parts.length(); i = i + 1) {
+          let part = parts[i];
+          let path = dir + "/root";
+          if (part.slot >= 0) { path = dir + "/p" + this.index.decimal(part.slot); }
+          // The pinned SDK requires direct construction for a handle owned
+          // inside a loop. Follow Files.openWrite, including the open check.
+          let file = new FileWriter { handle: nx_io_open_write(path), status: this.status };
+          file.check("openWrite");
+          for (let p = 0; p < part.size; p = p + 4096) {
+            let n = part.size - p;
+            if (n > 4096) { n = 4096; }
+            for (let j = 0; j < n; j = j + 1) { buf[j] = out[part.offset + p + j].value; }
+            file.write(buf.slice(0, n));
+          }
+          file.close();
+        }
+        return 0.0;
+      }
+    }
     if (command == "edit") {
       if (args.length() < 5) { return 1.0; }
       let generation = 1;

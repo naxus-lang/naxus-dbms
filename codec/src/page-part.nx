@@ -1,0 +1,2 @@
+// Staged output. Slot -1 is the root, written after every changed leaf.
+struct PagePart { slot: int; offset: int; size: int; }

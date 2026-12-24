@@ -4,6 +4,29 @@
 
 分析用の集計では ClickHouse と DuckDB を加えて 5 製品で比較します。トランザクションと更新競合の試験は従来の 3 製品が対象です。
 
+## M29.2 の PostgreSQL 試験
+
+[公開率と配置](workloads/access.py)、[本文取得率と集計回数](workloads/body_access.py)を PostgreSQL サーバーの内部で計時します。接続ごとの一時表と `pg_temp` の関数を使います。実行前に試験用の pg が停止していることを確認し、リポジトリ直下で実行します。
+
+```sh
+(
+    set -eu
+    cd benchmarks
+    sh lab.sh ps
+    lab_compose() { docker compose --env-file out/lab.env -f docker/compose.yaml "$@"; }
+    trap 'lab_compose stop pg' EXIT
+    lab_compose up -d pg
+    for attempt in $(seq 1 45); do
+        if lab_compose exec -T pg pg_isready -U postgres -d lab >/dev/null; then break; fi
+        sleep 1
+    done
+    python3 -B -m workloads.body_access
+    python3 -B -m workloads.access
+)
+```
+
+両コマンドは `benchmarks/out/body-access.json`、`benchmarks/out/access.json` を上書きします。各コマンドに `--report` を付けると、Docker を起動せずに保存済みの結果を再集計できます。[測定条件と結果](../../naxus-docs/development/dbms/access.md)を参照してください。
+
 ## 一括実行
 
 Docker Desktop（Linux ARM64、Compose v2）と Python 3 を使います。検証環境は Apple Silicon、Docker の仮想マシンに CPU 10 個と約 7.65 GiB を割り当てた構成です。各 DB コンテナの上限は CPU 2 個と 3 GiB です。[Compose 設定](docker/compose.yaml)でイメージのダイジェストを、[クライアント](docker/client/requirements.txt)でドライバーの版を固定しています。

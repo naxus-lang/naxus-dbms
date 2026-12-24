@@ -1,0 +1,166 @@
+import { KvCopy } from './kv-copy.nx';
+import { KvEdit } from './kv-edit.nx';
+import { KvFiles } from './kv-files.nx';
+import { KvSpan } from './kv-span.nx';
+import { Octet } from './octet.nx';
+import { PageIndex } from './page-index.nx';
+import { PageRef } from './page-ref.nx';
+import { PagePart } from './page-part.nx';
+
+class KvPages {
+  constructor(private codec: KvCopy, private store: KvFiles, private editor: KvEdit, private index: PageIndex) {}
+
+  // Return the key path position, zero for a keyless command or -1 on bad syntax.
+  keyArg(args: List<string>): int {
+    let op = args[0];
+    if (args.length() == 3) {
+      if (op == "page-scan") { return 0; }
+    }
+    if (args.length() == 4) {
+      if (op == "page-init") { return 0; }
+      if (op == "page-get") { return 2; }
+      if (op == "page-delete") { return 3; }
+    }
+    if (args.length() == 5) {
+      if (op == "page-add") { return 3; }
+      if (op == "page-replace") { return 3; }
+    }
+    return -1;
+  }
+
+  leaf(root: List<Octet>, pages: List<PageRef>, at: int, budget: int, data: List<Octet>, rows: List<KvSpan>): boolean {
+    let r = pages[at];
+    let path = "g" + this.index.decimal(r.owner) + "/p" + this.index.decimal(r.slot);
+    if (this.store.append(path, data, r.bytes) == false) { return false; }
+    if (data.length() != r.bytes) { return false; }
+    if (this.index.checksum(data, data.length()) != r.check) { return false; }
+    if (this.codec.decode(1, 1, data, rows) == false) { return false; }
+    if (rows.length() == 0) { return false; }
+    if (rows.length() > 128) { return false; }
+    if (data.length() > budget) {
+      if (rows.length() != 1) { return false; }
+    }
+    if (this.index.compare(root, r.key, r.size, data, rows[0].key, rows[0].keySize) != 0) { return false; }
+    for (let i = 1; i < rows.length(); i = i + 1) {
+      let a = rows[i - 1];
+      let b = rows[i];
+      if (this.index.compare(data, a.key, a.keySize, data, b.key, b.keySize) >= 0) { return false; }
+    }
+    if (at + 1 < pages.length()) {
+      let next = pages[at + 1];
+      let last = rows[rows.length() - 1];
+      if (this.index.compare(data, last.key, last.keySize, root, next.key, next.size) >= 0) { return false; }
+    }
+    return true;
+  }
+
+  // Walk leaves in directory order, checking that every key is reachable
+  // through both binary searches. Emit a single binary COPY stream.
+  scan(root: List<Octet>, pages: List<PageRef>, budget: int, out: List<Octet>): int {
+    let start = 0;
+    for (let i = 0; i < pages.length(); i = i + 1) {
+      let data = new List<Octet> {};
+      let rows = new List<KvSpan> {};
+      if (this.leaf(root, pages, i, budget, data, rows) == false) { return 2; }
+      for (let j = 0; j < rows.length(); j = j + 1) {
+        let r = rows[j];
+        if (this.index.route(root, pages, data, r.key, r.keySize) != i) { return 3; }
+        if (this.index.find(data, rows, data, r.key, r.keySize) != j) { return 3; }
+      }
+      for (let p = start; p < data.length() - 2; p = p + 1) { out.add(data[p]); }
+      start = 19;
+    }
+    if (pages.length() == 0) {
+      let empty = new List<KvSpan> {};
+      if (this.codec.encode(1, 1, root, empty, out) == false) { return 3; }
+    } else { this.codec.put16(out, 65535); }
+    return 0;
+  }
+
+  stage(slot: int, bytes: List<Octet>, parts: List<PagePart>, out: List<Octet>): void {
+    let offset = out.length();
+    parts.add(new PagePart { slot: slot, offset: offset, size: bytes.length() });
+    for (let i = 0; i < bytes.length(); i = i + 1) { out.add(bytes[i]); }
+  }
+
+  // Only the selected leaf is repacked. An oversized value gets its own leaf.
+  pack(data: List<Octet>, rows: List<KvSpan>, version: int, owner: int, budget: int, keys: List<Octet>, pages: List<PageRef>, parts: List<PagePart>, out: List<Octet>): boolean {
+    this.index.sort(data, rows);
+    for (let i = 0; i < rows.length(); ) {
+      let group = new List<KvSpan> {};
+      let size = 21;
+      let first = rows[i];
+      for (let more = true; more; ) {
+        let r = rows[i];
+        group.add(r);
+        size = size + 10 + r.keySize + r.valueSize;
+        i = i + 1;
+        more = i < rows.length();
+        if (more) {
+          if (size + 10 + rows[i].keySize + rows[i].valueSize > budget) { more = false; }
+          if (group.length() == 128) { more = false; }
+        }
+      }
+      let encoded = new List<Octet> {};
+      if (this.codec.encode(1, version, data, group, encoded) == false) { return false; }
+      if (encoded.length() != size) { return false; }
+      let key = keys.length();
+      for (let j = 0; j < first.keySize; j = j + 1) { keys.add(data[first.key + j]); }
+      let slot = parts.length();
+      let tag = this.index.checksum(encoded, size);
+      pages.add(new PageRef { key: key, size: first.keySize, owner: owner, slot: slot, bytes: size, check: tag });
+      this.stage(slot, encoded, parts, out);
+    }
+    return true;
+  }
+
+  prepare(args: List<string>, key: List<Octet>, bytes: Slice<u8>, parts: List<PagePart>, out: List<Octet>): int {
+    let generation = this.index.number(args[1]);
+    if (generation == 0) { return 1; }
+    let op = args[0];
+    let next = generation;
+    let budget = 0;
+    let root = new List<Octet> {};
+    let old = new List<PageRef> {};
+    let pages = new List<PageRef> {};
+    let data = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    if (op == "page-init") {
+      budget = this.index.number(args[2]);
+      if (this.index.target(budget) == false) { return 1; }
+      if (this.store.restore(args[3], 1, data, rows) == false) { return 2; }
+      if (this.pack(data, rows, 1, next, budget, root, pages, parts, out) == false) { return 3; }
+    } else {
+      if (this.store.append("g" + args[1] + "/root", root, 278548) == false) { return 2; }
+      budget = this.index.parse(root, generation, old);
+      if (budget == 0) { return 2; }
+      if (op == "page-scan") { return this.scan(root, old, budget, out); }
+      let at = this.index.route(root, old, key, 0, key.length());
+      if (at >= 0) {
+        if (this.leaf(root, old, at, budget, data, rows) == false) { return 2; }
+      }
+      if (op == "page-get") {
+        let found = this.index.find(data, rows, key, 0, key.length());
+        if (found < 0) { return 4; }
+        if (this.codec.copyValue(1, data, rows, found, out) == false) { return 3; }
+        return 0;
+      }
+      next = this.index.number(args[2]);
+      if (next <= generation) { return 1; }
+      let value = new List<Octet> {};
+      if (op != "page-delete") {
+        if (this.store.append(args[4], value, 65536) == false) { return 2; }
+      }
+      let code = this.editor.change(op.substring(5, op.length()), 1, data, rows, bytes, value);
+      if (code != 0) { return code; }
+      for (let i = 0; i < at; i = i + 1) { pages.add(old[i]); }
+      if (this.pack(data, rows, 2, next, budget, root, pages, parts, out) == false) { return 3; }
+      for (let i = at + 1; i < old.length(); i = i + 1) { pages.add(old[i]); }
+    }
+    if (pages.length() > 1024) { return 6; }
+    let encoded = new List<Octet> {};
+    this.index.encode(root, pages, next, budget, encoded);
+    this.stage(-1, encoded, parts, out);
+    return 0;
+  }
+}

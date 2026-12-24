@@ -1,0 +1,57 @@
+import { Test, Expect } from '@naxus/test';
+import { Octet } from './octet.nx';
+import { PageIndex } from './page-index.nx';
+import { PageRef } from './page-ref.nx';
+import { KvSpan } from './kv-span.nx';
+
+class PageIndexTest {
+  constructor(private index: PageIndex) {}
+
+  @Test("unsigned bytes, prefix keys and exact separators route to the right leaf")
+  order() {
+    let data = new List<Octet> {};
+    data.add(new Octet { value: u8(0) });
+    data.add(new Octet { value: u8(255) });
+    data.add(new Octet { value: u8(128) });
+    let rows = new List<KvSpan> {};
+    rows.add(new KvSpan { generation: 1, key: 1, keySize: 1, value: 0, valueSize: 0 });
+    rows.add(new KvSpan { generation: 1, key: 0, keySize: 2, value: 0, valueSize: 0 });
+    rows.add(new KvSpan { generation: 1, key: 0, keySize: 1, value: 0, valueSize: 0 });
+    this.index.sort(data, rows);
+    Expect.equal(this.index.find(data, rows, data, 0, 1), 0);
+    Expect.equal(this.index.find(data, rows, data, 0, 2), 1);
+    Expect.equal(this.index.find(data, rows, data, 1, 1), 2);
+    Expect.equal(this.index.find(data, rows, data, 2, 1), -1);
+    let pages = new List<PageRef> {};
+    Expect.equal(this.index.route(data, pages, data, 0, 1), -1);
+    pages.add(new PageRef { key: 0, size: 2, owner: 1, slot: 0, bytes: 33, check: 1 });
+    pages.add(new PageRef { key: 1, size: 1, owner: 1, slot: 1, bytes: 32, check: 2 });
+    Expect.equal(this.index.route(data, pages, data, 0, 1), 0);
+    Expect.equal(this.index.route(data, pages, data, 2, 1), 0);
+    Expect.equal(this.index.route(data, pages, data, 1, 1), 1);
+  }
+
+  @Test("root is bound to its generation and requires strictly increasing separators")
+  directory() {
+    let keys = new List<Octet> {};
+    keys.add(new Octet { value: u8(7) });
+    let pages = new List<PageRef> {};
+    pages.add(new PageRef { key: 0, size: 1, owner: 4, slot: 1, bytes: 32, check: 2 });
+    let out = new List<Octet> {};
+    this.index.encode(keys, pages, 5, 8192, out);
+    Expect.equal(out.length(), 37);
+    let decoded = new List<PageRef> {};
+    Expect.equal(this.index.parse(out, 4, decoded), 0);
+    Expect.equal(this.index.parse(out, 5, decoded), 8192);
+    Expect.equal(decoded[0].owner, 4);
+    pages.add(new PageRef { key: 0, size: 1, owner: 5, slot: 0, bytes: 32, check: 3 });
+    let bad = new List<Octet> {};
+    this.index.encode(keys, pages, 5, 8192, bad);
+    let rejected = new List<PageRef> {};
+    Expect.equal(this.index.parse(bad, 5, rejected), 0);
+    Expect.equal(this.index.number("../1"), 0);
+    Expect.equal(this.index.number("01"), 0);
+    Expect.equal(this.index.number("999999999"), 999999999);
+    Expect.equal(this.index.number("1000000000"), 0);
+  }
+}

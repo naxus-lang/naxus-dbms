@@ -1,6 +1,6 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.1.4 までにバイナリのキーと値の追加・取得・上書き・削除、別ファイルへの新規保存、別プロセスからの再読込を実装しました。障害復旧とサーバーは未実装です。
+Naxus 製 DBMS の開発用リポジトリです。M29.2 で主キー索引を使った 1 件取得と、変更した領域だけを新しい世代に保存する処理を試作しました。M29.1 の全件保存と再読込も引き続き使えます。障害復旧とサーバーは未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
@@ -169,6 +169,68 @@ python3 -B codec/measure_edits.py --report
 
 `codec/out/edits-compare.csv`、`edits-timing.csv`、`edits-rss.csv` は測定時に上書きします。末尾の 2 コマンドは既存結果を再集計します。
 
+## M29.2 部分更新と主キー索引
+
+キー順に並べた行のまとまりを「葉」と呼び、各葉の最小キーとファイルの位置を[索引](codec/src/page-index.nx)に保存します。[部分更新](codec/src/kv-pages.nx)では、対象の葉を新しい世代に書き出してから索引を保存します。変更のない葉は以前の世代を参照します。1 世代だけを別ディレクトリに移すと、参照先が失われる場合があります。
+
+[Native の検証結果](../naxus-docs/development/dbms/storage.md)と[PostgreSQL の索引選択・本文配置](../naxus-docs/development/dbms/access.md)を参照してください。固定 SDK、macOS arm64、Python 3.9 以降でリポジトリ直下から実行します。
+
+```sh
+python3 -B codec/check.py .work/sdk
+python3 -B codec/check_pages.py .work/sdk
+python3 -B codec/measure_pages.py
+python3 -B codec/measure_pages.py --report
+```
+
+[試験](codec/check_pages.py)は一時ディレクトリを使って Debug・Release で実行します。PostgreSQL とのファイル交換を含める場合は M29.1.2 の Compose 手順の最後を `python3 -B ../codec/check_pages.py ../.work/sdk --postgres` に替えます。停止後に[計測](codec/measure_pages.py)を行います。Release で全件保存と 3 種類の保存単位を測り、`codec/out/pages.json` に上書きします。`--report` は再集計だけを実行します。
+
+### ページの操作
+
+世代は 1〜999999999 の整数を先頭の 0 なしで指定します。`g1` などの新規ディレクトリをカレントディレクトリに作成します。キー・値はファイルのパスです。
+
+| コマンド | 動作 |
+|---|---|
+| `page-init 新世代 目標バイト数 COPYファイル` | M29.1 の保存ファイルをキー順に並べ、4,096・8,192・16,384 のいずれかを目標に分割します。 |
+| `page-get 世代 キー 出力先` | 索引と該当する葉を読み、値を新規ファイルに保存します。 |
+| `page-scan 世代 出力先` | 全葉を順に読み、全キーの索引位置を検査しながら 2 列のバイナリ COPY を新規出力します。 |
+| `page-add 旧世代 新世代 キー 値` | 不在キーを追加します。 |
+| `page-replace 旧世代 新世代 キー 値` | 既存キーの値を変更します。 |
+| `page-delete 旧世代 新世代 キー` | 既存キーを削除します。 |
+
+新世代は旧世代より大きい番号を指定します。終了値は成功 0、引数エラー 1、不正入力 2、内部検算失敗 3、不在 4、重複 5、葉数の超過 6、入出力失敗 7 です。保存に失敗した世代にはファイルが残る場合があります。終了値を確認し、再試行には未使用の番号を使います。自動的な最新世代の選択、不要ファイルの回収、永続化の同期は行いません。
+
+1 葉は最大 128 件、1 世代は最大 1,024 葉です。目標を超える 1 行は単独で保存します。キーと値の上限は M29.1 と同じです。`page-init` には M29.1 の 256 件、1 MiB の制限があります。追加によってこれを超えた `page-scan` 出力は PostgreSQL に取り込めますが、`page-init` の入力範囲を超えます。
+
+### 部分更新と旧世代の確認
+
+```sh
+(
+    set -eu
+    exe="$PWD/codec/out/release/kv-copy"
+    work=$(mktemp -d)
+    printf '%s\n' "$work"
+    cd "$work"
+    printf a > ka
+    printf b > kb
+    printf z > updated
+    dd if=/dev/zero of=body bs=3000 count=1 2>/dev/null
+    "$exe" save initial ka body kb body
+    "$exe" page-init 1 4096 initial
+    "$exe" page-replace 1 2 kb updated
+    "$exe" page-get 2 kb latest
+    cmp updated latest
+    "$exe" page-get 2 ka shared
+    cmp body shared
+    "$exe" page-scan 1 old
+    cmp initial old
+    "$exe" page-delete 2 3 ka
+    "$exe" page-add 3 4 ka body
+    "$exe" page-scan 4 restored
+    "$exe" save expected ka body kb updated
+    cmp expected restored
+)
+```
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
@@ -304,4 +366,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.2 では [M29.1.4 の全件再保存](../naxus-docs/development/dbms/kv-edits.md)を基準に、部分更新の書き込み量と索引検索・全件走査の一致を調べます。保存形式と索引の候補は[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。強制終了時の復旧と耐久性は M29.3 で検証します。
+M29.3 では、正常終了後の再読込を確認した [M29.2 の部分更新](../naxus-docs/development/dbms/storage.md)を基に、単一書き手の確定条件と強制終了後の復旧を検証します。
