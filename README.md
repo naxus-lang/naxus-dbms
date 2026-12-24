@@ -1,6 +1,6 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.2 で主キー索引を使った 1 件取得と、変更した領域だけを新しい世代に保存する処理を試作しました。M29.1 の全件保存と再読込も引き続き使えます。障害復旧とサーバーは未実装です。
+Naxus 製 DBMS の開発用リポジトリです。M29.3 で単一書き手の一括確定とプロセス強制終了後の復旧を試作しました。M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。サーバーと複数クライアントの並行実行は未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
@@ -231,6 +231,66 @@ python3 -B codec/measure_pages.py --report
 )
 ```
 
+## M29.3 単一書き手のトランザクションと復旧
+
+[更新処理](transactions/src/main.nx)は M29.2 の葉と索引を再利用します。[公開世代の検査](transactions/src/snapshot.nx)と[同期・排他用の C コード](transactions/sync.c)を組み合わせ、最後に `CURRENT` を 1 回置き換えます。[検証結果と障害モデル](../naxus-docs/development/dbms/recovery.md)を参照してください。対象はプロセスの強制終了と指定した入出力エラーです。電源断時の永続性は未確認です。
+
+### ビルドと試験
+
+macOS arm64、Xcode Command Line Tools、Python 3.9 以降と固定 SDK でリポジトリ直下から実行します。[ビルド](transactions/build.py)は一時ディレクトリに M29.2 のソースと M29.3 の CLI を集めてリンクします。`--faults` を付けると一時コピーした SDK で試験専用版も作ります。元の SDK と通常版に障害注入は入りません。
+
+```sh
+python3 -B transactions/build.py .work/sdk --faults
+python3 -B transactions/check_tx.py
+python3 -B transactions/measure.py
+python3 -B transactions/measure.py --report
+```
+
+- [復旧試験](transactions/check_tx.py)は専用の一時ディレクトリで Debug と Release を検査します。試験プロセスだけを強制終了させます。停止位置は `transactions/out/recovery.json` に記録します。
+- [計測](transactions/measure.py)は通常の Release 版で 8 件の個別確定と一括確定、復旧を測ります。別走行で同期回数を数えます。`transactions/out/timing.json` に出力し、`--report` で再集計します。
+- [PostgreSQL 19 との照合](transactions/check_postgres.py)は Docker を使います。比較基盤と同じダイジェストの `postgres:19` がローカルにある状態で `python3 -B transactions/check_postgres.py` を実行します。外部ネットワークと既存の DB を使わず、新規コンテナを 6 回強制終了・再起動し、終了時に専用の匿名ボリュームごと削除します。結果は `transactions/out/postgres.json` に保存します。
+
+### 一括確定の例
+
+上のビルドと M29.1.2 のビルド後に実行します。DB 専用の空ディレクトリを用意し、キー、値、入出力ファイルは外に置きます。
+
+```sh
+(
+    set -eu
+    copy="$PWD/codec/out/release/kv-copy"
+    tx="$PWD/transactions/out/release/kv-tx"
+    work=$(mktemp -d)
+    printf '%s\n' "$work"
+    mkdir "$work/db"
+    cd "$work/db"
+    printf a > ../a
+    printf b > ../b
+    printf c > ../c
+    printf old > ../old
+    printf new > ../new
+    "$copy" save ../initial ../a ../old ../b ../old
+    "$tx" init 4096 ../initial
+    "$tx" apply 1 replace ../a ../new delete ../b add ../c ../old
+    test "$("$tx" recover)" = 4
+    "$tx" scan ../result
+    "$copy" save ../expected ../a ../new ../c ../old
+    cmp ../expected ../result
+)
+```
+
+| コマンド | 動作 |
+|---|---|
+| `init 目標バイト数 COPYファイル` | 空ディレクトリ限定で世代 1 を作ります。M29.2 の入力制限と 3 通りのサイズを引き継ぎます。 |
+| `apply 期待世代 操作...` | 現在の世代が一致する場合に限り、1 件以上の `add キー 値`、`replace キー 値`、`delete キー` を順に実行します。不在や重複があれば全体の公開を取りやめます。 |
+| `recover` | `CURRENT`、対象の索引、全参照先の葉を検査し、DB ディレクトリを再同期して世代番号を表示します。 |
+| `scan 出力先` | 公開中の全行を主キー順のバイナリ COPY で新規出力します。 |
+
+`init` と `apply` は確定した世代番号を出力します。成功は終了値 0 で確認します。世代は操作ごとに進み、未公開のファイルが残ると番号が飛びます。前の番号から予測せず、返された番号を次の期待世代に使います。
+
+- 終了値 1〜7 は M29.2 と共通です。2 は公開済みのデータ破損、6 は世代番号の枯渇も含みます。9 は排他取得失敗、10 は期待世代の不一致または空でない場所への初期化です。
+- 終了値 8 または強制終了で確定の成否が分からないときは `recover` と `scan` で確認します。失敗した初期化で `CURRENT` が作られていない場合は、内容を保全し、別の空ディレクトリでやり直します。
+- `g*` と `pending.*` の残存ファイルは自動回収しません。途中世代が確定後も必要な葉を持ちます。DB 内で `page-*` コマンドを併用したり、個別の世代を削除したりしないでください。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
@@ -366,4 +426,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.3 では、正常終了後の再読込を確認した [M29.2 の部分更新](../naxus-docs/development/dbms/storage.md)を基に、単一書き手の確定条件と強制終了後の復旧を検証します。
+M29.4 では、[M29.3 の確定と復旧](../naxus-docs/development/dbms/recovery.md)を前提に、読み手が参照中の世代の保護と、複数の書き手が競合した場合の動作を検証します。

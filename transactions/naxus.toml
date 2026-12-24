@@ -1,0 +1,4 @@
+name = "kv-tx"
+version = "0.1.0"
+type = "application"
+target = "native"

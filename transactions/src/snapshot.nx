@@ -1,0 +1,56 @@
+import { KvCopy } from './kv-copy.nx';
+import { KvFiles } from './kv-files.nx';
+import { KvPages } from './kv-pages.nx';
+import { KvSpan } from './kv-span.nx';
+import { Octet } from './octet.nx';
+import { PageIndex } from './page-index.nx';
+import { PageRef } from './page-ref.nx';
+import { tx_point } from './tx-ffi.nx';
+
+class Snapshot {
+  constructor(private codec: KvCopy, private store: KvFiles, private index: PageIndex, private pages: KvPages) {}
+
+  // NXTX, version, generation, root byte count, root tag, marker tag.
+  encode(generation: int, size: int, tag: int, marker: List<Octet>): void {
+    this.codec.put32(marker, 1314411608);
+    this.codec.put32(marker, 1);
+    this.codec.put32(marker, generation);
+    this.codec.put32(marker, size);
+    this.codec.put32(marker, tag);
+    let check = this.index.checksum(marker, marker.length());
+    this.codec.put32(marker, check);
+  }
+
+  // Never use directory order or the largest number to infer a commit.
+  // A new invocation must verify even the leaves inherited from older roots.
+  verify(marker: List<Octet>, exportRows: boolean, out: List<Octet>): int {
+    if (marker.length() != 24) { return 0; }
+    if (this.codec.length32(marker, 0) != 1314411608) { return 0; }
+    if (this.codec.length32(marker, 4) != 1) { return 0; }
+    if (this.codec.length32(marker, 20) != this.index.checksum(marker, 20)) { return 0; }
+    let generation = this.codec.length32(marker, 8);
+    if (generation < 1) { return 0; }
+    if (generation > 999999999) { return 0; }
+    let dir = "g" + this.index.decimal(generation);
+    tx_point("marker");
+    let root = new List<Octet> {};
+    if (this.store.append(dir + "/root", root, 278548) == false) { return 0; }
+    if (this.codec.length32(marker, 12) != root.length()) { return 0; }
+    let refs = new List<PageRef> {};
+    let budget = this.index.parse(root, generation, refs);
+    if (budget == 0) { return 0; }
+    if (this.codec.length32(marker, 16) != this.codec.length32(root, root.length() - 4)) { return 0; }
+    tx_point("root");
+    if (exportRows) {
+      if (this.pages.scan(root, refs, budget, out) != 0) { return 0; }
+    } else {
+      for (let i = 0; i < refs.length(); i = i + 1) {
+        let data = new List<Octet> {};
+        let rows = new List<KvSpan> {};
+        if (this.pages.leaf(root, refs, i, budget, data, rows) == false) { return 0; }
+        tx_point("leaf");
+      }
+    }
+    return generation;
+  }
+}

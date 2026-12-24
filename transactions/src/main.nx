@@ -1,0 +1,177 @@
+import { Files } from '@naxus/io/files';
+import { FileWriter } from '@naxus/io/file-writer';
+import { IoStatus } from '@naxus/io/io-status';
+import { nx_io_open_write } from '@naxus/io/io-ffi';
+import { Process } from '@naxus/process/process';
+import { UseInterceptor } from '@naxus/di/use-interceptor';
+import { FileErrors } from './file-errors.nx';
+import { KvCopy } from './kv-copy.nx';
+import { KvFiles } from './kv-files.nx';
+import { KvPages } from './kv-pages.nx';
+import { Octet } from './octet.nx';
+import { PageIndex } from './page-index.nx';
+import { PagePart } from './page-part.nx';
+import { Snapshot } from './snapshot.nx';
+import { tx_lock, tx_exists, tx_sync, tx_publish, tx_point } from './tx-ffi.nx';
+
+class App {
+  constructor(private files: Files, private process: Process, private codec: KvCopy, private store: KvFiles, private pages: KvPages, private index: PageIndex, private snapshot: Snapshot, private status: IoStatus, private errors: FileErrors) {}
+
+  // Fresh names also after an interrupted write. Never recycle an orphan.
+  unused(current: int): int {
+    for (let i = current + 1; i <= 999999999; i = i + 1) {
+      let dir = int(tx_exists(CInt(i), CInt(-2)));
+      if (dir < 0) { return -1; }
+      if (dir == 0) {
+        let temp = int(tx_exists(CInt(i), CInt(-3)));
+        if (temp < 0) { return -1; }
+        if (temp == 0) { return i; }
+      }
+    }
+    return 0;
+  }
+
+  @UseInterceptor(FileErrors)
+  run() {
+    let args = this.process.args();
+    if (args.length() < 1) { return 1.0; }
+    let command = args[0];
+    let init = false;
+    let scan = false;
+    if (command == "init") { init = true; }
+    if (command == "scan") { scan = true; }
+    let empty = 0;
+    if (init) {
+      if (args.length() != 3) { return 1.0; }
+      empty = 1;
+    } else {
+      if (command == "recover") {
+        if (args.length() != 1) { return 1.0; }
+      } else {
+        if (scan) {
+          if (args.length() != 2) { return 1.0; }
+        } else {
+          if (command != "apply") { return 1.0; }
+          if (args.length() < 4) { return 1.0; }
+          if (this.index.number(args[1]) == 0) { return 1.0; }
+        }
+      }
+    }
+    let lock = int(tx_lock(CInt(empty)));
+    if (lock != 0) { return double(lock); }
+    let buf = new Array<u8, 4096> {};
+    let result = new List<Octet> {};
+    let current = 0;
+    if (init == false) {
+      let saved = new List<Octet> {};
+      if (this.store.append("CURRENT", saved, 24) == false) { return 2.0; }
+      current = this.snapshot.verify(saved, scan, result);
+      if (current == 0) { return 2.0; }
+      // The previous writer might have stopped after rename but before sync.
+      if (int(tx_sync(CInt(0), CInt(-2))) != 0) { return 8.0; }
+      if (command == "recover") {
+        console.log(current);
+        return 0.0;
+      }
+      if (scan == false) {
+        if (this.index.number(args[1]) != current) { return 10.0; }
+      }
+    }
+
+    let destination = args[1];
+    let p = 2;
+    for (; p < args.length(); ) {
+      let next = this.unused(current);
+      if (next < 0) { return 7.0; }
+      if (next == 0) { return 6.0; }
+      let number = this.index.decimal(next);
+      let op = new List<string> {};
+      let key = new List<Octet> {};
+      if (init) {
+        op.add("page-init");
+        op.add(number);
+        op.add(args[1]);
+        op.add(args[2]);
+        p = p + 1;
+      } else {
+        let width = 0;
+        if (args[p] == "add") { width = 3; }
+        if (args[p] == "replace") { width = 3; }
+        if (args[p] == "delete") { width = 2; }
+        if (width == 0) { return 1.0; }
+        if (width > args.length() - p) { return 1.0; }
+        op.add("page-" + args[p]);
+        op.add(this.index.decimal(current));
+        op.add(number);
+        op.add(args[p + 1]);
+        if (width == 3) { op.add(args[p + 2]); }
+        if (this.store.append(args[p + 1], key, 256) == false) { return 2.0; }
+        if (key.length() == 0) { return 2.0; }
+        for (let i = 0; i < key.length(); i = i + 1) { buf[i] = key[i].value; }
+        p = p + width;
+      }
+      let parts = new List<PagePart> {};
+      let out = new List<Octet> {};
+      let code = this.pages.prepare(op, key, buf.slice(0, key.length()), parts, out);
+      if (code != 0) { return double(code); }
+      if (parts.length() == 0) { return 3.0; }
+      let dir = "g" + number;
+      this.files.createDirectory(dir);
+      tx_point("mkdir");
+      for (let i = 0; i < parts.length(); i = i + 1) {
+        let part = parts[i];
+        let path = dir + "/root";
+        if (part.slot >= 0) { path = dir + "/p" + this.index.decimal(part.slot); }
+        let file = new FileWriter { handle: nx_io_open_write(path), status: this.status };
+        file.check("openWrite");
+        tx_point("created");
+        for (let offset = 0; offset < part.size; offset = offset + 4096) {
+          let n = part.size - offset;
+          if (n > 4096) { n = 4096; }
+          for (let j = 0; j < n; j = j + 1) { buf[j] = out[part.offset + offset + j].value; }
+          file.write(buf.slice(0, n));
+          tx_point("chunk");
+        }
+        let sync = int(tx_sync(CInt(next), CInt(part.slot)));
+        file.close();
+        if (sync != 0) { return 7.0; }
+        tx_point("closed");
+      }
+      if (int(tx_sync(CInt(next), CInt(-2))) != 0) { return 7.0; }
+      current = next;
+      if (p == args.length()) {
+        let root = parts[parts.length() - 1];
+        if (root.slot != -1) { return 3.0; }
+        this.snapshot.encode(current, root.size, this.codec.length32(out, out.length() - 4), result);
+        let scratch = new List<Octet> {};
+        if (this.snapshot.verify(result, false, scratch) != current) { return 2.0; }
+        destination = "pending." + number;
+      }
+    }
+
+    // Both scan and the temporary marker use exclusive creation.
+    let writer = this.files.openWrite(destination);
+    tx_point("created");
+    for (let offset = 0; offset < result.length(); offset = offset + 4096) {
+      let n = result.length() - offset;
+      if (n > 4096) { n = 4096; }
+      for (let j = 0; j < n; j = j + 1) { buf[j] = result[offset + j].value; }
+      writer.write(buf.slice(0, n));
+      tx_point("chunk");
+    }
+    let status = 0;
+    if (scan == false) { status = int(tx_sync(CInt(current), CInt(-3))); }
+    writer.close();
+    if (scan) { return 0.0; }
+    if (status != 0) { return 7.0; }
+    tx_point("closed");
+    if (int(tx_sync(CInt(0), CInt(-2))) != 0) { return 7.0; }
+    let publish = int(tx_publish(CInt(current)));
+    if (publish == -2) { return 8.0; }
+    if (publish != 0) { return 7.0; }
+    if (int(tx_sync(CInt(0), CInt(-2))) != 0) { return 8.0; }
+    tx_point("before-ack");
+    console.log(current);
+    return 0.0;
+  }
+}
