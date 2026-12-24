@@ -1,0 +1,87 @@
+import { Test, Expect } from '@naxus/test';
+import { KvEdit } from './kv-edit.nx';
+import { KvCopy } from './kv-copy.nx';
+import { KvSpan } from './kv-span.nx';
+import { Octet } from './octet.nx';
+
+class KvEditTest {
+  constructor(private editor: KvEdit, private codec: KvCopy) {}
+
+  @Test("a refused edit keeps the old generation and owned bytes survive a replacement")
+  lifetime() {
+    let data = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    let key = [u8(254)];
+    let value = new List<Octet> {};
+    value.add(new Octet { value: u8(255) });
+    let empty = new List<Octet> {};
+    Expect.equal(this.editor.change("add", 1, data, rows, key.slice(0, 1), value), 0);
+    let saved = new List<KvSpan> {};
+    saved.add(rows[0]);
+    let copy = new List<Octet> {};
+    Expect.equal(this.codec.copyValue(2, data, rows, 0, copy), true);
+    Expect.equal(this.editor.change("add", 2, data, rows, key.slice(0, 1), empty), 5);
+    Expect.equal(this.editor.change("delete", 1, data, rows, key.slice(0, 1), empty), 3);
+    Expect.equal(this.editor.change("replace", 2, data, rows, key.slice(0, 0), empty), 2);
+    Expect.equal(data.length(), 2);
+    Expect.equal(rows[0].generation, 2);
+    Expect.equal(this.editor.change("replace", 2, data, rows, key.slice(0, 1), empty), 0);
+    Expect.equal(this.codec.find(3, data, saved, key.slice(0, 1)), -1);
+    Expect.equal(this.codec.find(3, data, rows, key.slice(0, 1)), 0);
+    Expect.equal(rows[0].valueSize, 0);
+    Expect.equal(this.editor.change("delete", 3, data, rows, key.slice(0, 1), empty), 0);
+    Expect.equal(this.editor.change("delete", 4, data, rows, key.slice(0, 1), empty), 4);
+    Expect.equal(this.editor.change("replace", 4, data, rows, key.slice(0, 1), value), 4);
+    Expect.equal(rows.length(), 0);
+    Expect.equal(int(copy[0].value), 255);
+  }
+
+  @Test("repeated overwrites reclaim obsolete bytes and retain unrelated keys")
+  reclaim() {
+    let data = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    let keys = [u8(0), u8(1)];
+    let value = new List<Octet> {};
+    let empty = new List<Octet> {};
+    for (let i = 0; i < 65536; i = i + 1) { value.add(new Octet { value: u8(42) }); }
+    Expect.equal(this.editor.change("add", 1, data, rows, keys.slice(0, 1), value), 0);
+    Expect.equal(this.editor.change("add", 2, data, rows, keys.slice(1, 2), empty), 0);
+    let reclaims = 0;
+    for (let i = 0; i < 70; i = i + 1) {
+      if (i % 2 == 0) { value.pop(); } else { value.add(new Octet { value: u8(42) }); }
+      let previous = data.length();
+      value[0] = new Octet { value: u8(i) };
+      Expect.equal(this.editor.change("replace", i + 3, data, rows, keys.slice(0, 1), value), 0);
+      if (data.length() < previous) { reclaims = reclaims + 1; }
+      Expect.equal(data.length() <= 2097152, true);
+      Expect.equal(this.codec.find(i + 4, data, rows, keys.slice(1, 2)), 1);
+      Expect.equal(int(data[rows[0].value].value), i);
+    }
+    Expect.equal(reclaims, 2);
+    value.add(new Octet { value: u8(9) });
+    Expect.equal(this.editor.change("replace", 73, data, rows, keys.slice(0, 1), value), 2);
+    Expect.equal(rows[0].generation, 73);
+    Expect.equal(rows[0].valueSize, 65536);
+    Expect.equal(int(data[rows[0].value].value), 69);
+  }
+
+  @Test("equal-size overwrites reuse the working bytes and invalidate the original span")
+  reuse() {
+    let data = new List<Octet> {};
+    let rows = new List<KvSpan> {};
+    let value = new List<Octet> {};
+    let key = [u8(1)];
+    value.add(new Octet { value: u8(9) });
+    Expect.equal(this.editor.change("add", 1, data, rows, key.slice(0, 1), value), 0);
+    let saved = new List<KvSpan> {};
+    saved.add(rows[0]);
+    let owned = new List<Octet> {};
+    Expect.equal(this.codec.copyValue(2, data, rows, 0, owned), true);
+    value[0] = new Octet { value: u8(10) };
+    Expect.equal(this.editor.change("replace", 2, data, rows, key.slice(0, 1), value), 0);
+    Expect.equal(data.length(), 2);
+    Expect.equal(this.codec.find(3, data, saved, key.slice(0, 1)), -1);
+    Expect.equal(int(owned[0].value), 9);
+    Expect.equal(int(data[rows[0].value].value), 10);
+  }
+}

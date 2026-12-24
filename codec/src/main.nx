@@ -6,9 +6,10 @@ import { KvSpan } from './kv-span.nx';
 import { UseInterceptor } from '@naxus/di/use-interceptor';
 import { FileErrors } from './file-errors.nx';
 import { KvFiles } from './kv-files.nx';
+import { KvEdit } from './kv-edit.nx';
 
 class App {
-  constructor(private files: Files, private process: Process, private codec: KvCopy, private store: KvFiles, private errors: FileErrors) {}
+  constructor(private files: Files, private process: Process, private codec: KvCopy, private store: KvFiles, private editor: KvEdit, private errors: FileErrors) {}
 
   // Export the actual fields, including their boundaries, independently
   // of re-encoding. Check every byte returned by the owned-value path.
@@ -66,6 +67,58 @@ class App {
       return 0.0;
     }
     let destination = "output.bin";
+    let prepared = false;
+    if (command == "edit") {
+      if (args.length() < 5) { return 1.0; }
+      let generation = 1;
+      if (this.store.restore(args[1], generation, data, rows) == false) { return 2.0; }
+      for (let p = 3; p < args.length(); ) {
+        let op = args[p];
+        let width = 0;
+        if (op == "add") { width = 3; }
+        if (op == "replace") { width = 3; }
+        if (op == "delete") { width = 2; }
+        if (op == "get") { width = 2; }
+        if (width == 0) { return 1.0; }
+        if (width > args.length() - p) { return 1.0; }
+        let key = new List<Octet> {};
+        if (this.store.append(args[p + 1], key, 256) == false) { return 2.0; }
+        if (key.length() == 0) { return 2.0; }
+        for (let i = 0; i < key.length(); i = i + 1) { buf[i] = key[i].value; }
+        let value = new List<Octet> {};
+        if (op == "get") {
+          let index = this.codec.find(generation, data, rows, buf.slice(0, key.length()));
+          if (index < 0) {
+            console.log("missing");
+          } else {
+            if (this.codec.copyValue(generation, data, rows, index, value) == false) { return 3.0; }
+            console.log("found");
+            console.log(value.length());
+            for (let j = 0; j < value.length(); j = j + 1) { console.log(int(value[j].value)); }
+          }
+        } else {
+          if (width == 3) {
+            if (this.store.append(args[p + 2], value, 65536) == false) { return 2.0; }
+          }
+          let code = this.editor.change(op, generation, data, rows, buf.slice(0, key.length()), value);
+          if (code == 0) {
+            generation = generation + 1;
+            console.log(op);
+          } else {
+            if (code == 4) { console.log("missing"); }
+            if (code == 5) { console.log("exists"); }
+            if (code == 6) { console.log("limit"); }
+            if (code == 2) { return 2.0; }
+            if (code < 4) { return 3.0; }
+            if (code > 6) { return 3.0; }
+          }
+        }
+        p = p + width;
+      }
+      if (this.codec.encode(1, generation, data, rows, out) == false) { return 3.0; }
+      destination = args[2];
+      prepared = true;
+    }
     let first = 0;
     if (command == "encode") { first = 1; }
     if (command == "save") {
@@ -74,12 +127,14 @@ class App {
       first = 2;
       destination = args[1];
     }
-    if (first != 0) {
+    if (first > 0) {
       if (this.store.prepare(args, first, out) == false) {
         if (out.length() != 0) { return 3.0; }
         return 2.0;
       }
-    } else {
+      prepared = true;
+    }
+    if (prepared == false) {
       let source = "input.bin";
       if (command == "load") {
         if (args.length() != 3) { return 1.0; }
@@ -133,7 +188,7 @@ class App {
         if (this.codec.encode(1, 1, data, rows, out) == false) { return 3.0; }
       }
     }
-    // openWrite creates exclusively. No success or row lengths before close.
+    // openWrite creates exclusively. Only success after close permits use of the new file.
     let writer = this.files.openWrite(destination);
     for (let p = 0; p < out.length(); p = p + 4096) {
       let n = out.length() - p;

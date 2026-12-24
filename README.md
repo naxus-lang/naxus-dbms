@@ -1,6 +1,6 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.1.3 でバイナリのキーと値を新しいファイルに保存し、別プロセスから全件または指定したキーの値を読み戻せるようになりました。更新・削除、障害復旧、サーバーは未実装です。
+Naxus 製 DBMS の開発用リポジトリです。M29.1.4 までにバイナリのキーと値の追加・取得・上書き・削除、別ファイルへの新規保存、別プロセスからの再読込を実装しました。障害復旧とサーバーは未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
@@ -101,6 +101,73 @@ python3 -B codec/measure_files.py --report
 | `get 保存元 キーファイル 出力先` | 指定したキーの値だけを新規ファイルに書き出します。空値なら 0 バイトのファイルができます。不在なら出力ファイルを作りません。 |
 
 終了値は成功 0、引数エラー 1、不正な入力 2、内部検算の失敗 3、キー不在 4、入出力エラー 7 です。入出力エラーでは操作名とパスを標準出力に記録します。既存ファイルには上書きしません。途中失敗時には新規ファイルの一部または全部が残る場合があります。呼び出し側は終了値を確認し、失敗時には別の新規パスに再試行してください。正常終了後の再読込を対象とし、電源断時の永続性は保証していません。
+
+## M29.1.4 更新と削除
+
+[更新処理](codec/src/kv-edit.nx)は読み込んだデータをメモリで編集し、操作列の最後に全件を別の新規ファイルに保存します。元ファイルは保持されます。[検証結果と PostgreSQL との比較](../naxus-docs/development/dbms/kv-edits.md)に上限付近の結果と、1 件の変更で書き直す量をまとめました。
+
+リポジトリ直下から前節と同じ macOS arm64 と SDK で実行します。最初のコマンドは [Native 単体試験](codec/src/kv-edit.test.nx)を含みます。次の[操作列の試験](codec/check_edits.py)は Debug・Release それぞれで参照モデルと照合し、試験用にコピーした SDK で途中失敗も再現します。PostgreSQL とも照合する場合は M29.1.2 の Compose 手順の最後の Python コマンドを `python3 -B ../codec/check_edits.py ../.work/sdk --postgres` に替えます。
+
+```sh
+python3 -B codec/check.py .work/sdk
+python3 -B codec/check_edits.py .work/sdk
+```
+
+### 操作の指定
+
+`kv-copy edit 保存元 新規保存先 操作...` に 1 操作以上を指定します。キーと値はどちらもファイルのパスです。以下の操作を左から順に実行します。
+
+| 操作 | 結果 |
+|---|---|
+| `add キー 値` | 末尾に追加し `add` を出力します。既存キーなら `exists` です。 |
+| `replace キー 値` | 順序を保って上書きし `replace` を出力します。不在なら `missing` です。 |
+| `delete キー` | 1 件削除して `delete` を出力します。不在なら `missing` です。 |
+| `get キー` | その時点の値を取得し、検算用に `found`、長さ、各バイトの 10 進値を 1 行ずつ出力します。空値は `found` と `0`、不在は `missing` です。 |
+
+`exists`、`missing`、件数または保存サイズ超過の `limit` では状態を変えず、次の操作に進みます。変更が 0 件でも最後に新規保存します。空キーや個別の長さ超過は終了値 2、引数不備は 1 で停止し、保存先を作りません。**操作ごとの標準出力はメモリ上の結果です。保存成功は終了値 0 で確認します。** 入出力エラーは終了値 7 で、書き込みや close の失敗時は新規ファイルが残る場合があります。
+
+### 旧ファイルと編集後のファイルを確認する例
+
+```sh
+(
+    set -eu
+    exe="$PWD/codec/out/release/kv-copy"
+    work=$(mktemp -d)
+    printf '%s\n' "$work"
+    cd "$work"
+    printf '\001' > k1
+    printf '\002' > k2
+    printf '\003' > k3
+    printf '\000\377' > original
+    printf '\376' > updated
+    : > empty
+    "$exe" save A k1 original k2 empty
+    "$exe" edit A B get k2 get k3 replace k1 updated delete k2 add k3 empty
+    "$exe" get B k1 value
+    cmp updated value
+    "$exe" get B k3 blank
+    cmp empty blank
+    if "$exe" get B k2 missing; then exit 1; else test "$?" -eq 4; fi
+    test ! -e missing
+    "$exe" get A k1 previous
+    cmp original previous
+    "$exe" get A k2 kept
+    cmp empty kept
+)
+```
+
+### 1 件の変更と再保存の測定
+
+[測定処理](codec/measure_edits.py)は Release で、1 バイトの値の追加・上書き・削除を別々に実行します。PostgreSQL の試験を停止してから計測します。`--compare` は一時ディレクトリで同じ長さの値も追記する版を作り、通常版と同じ SDK でビルドします。両方で同じ 1 MiB の入力と出力を検算します。
+
+```sh
+python3 -B codec/measure_edits.py --compare .work/sdk
+python3 -B codec/measure_edits.py
+python3 -B codec/measure_edits.py --compare-report
+python3 -B codec/measure_edits.py --report
+```
+
+`codec/out/edits-compare.csv`、`edits-timing.csv`、`edits-rss.csv` は測定時に上書きします。末尾の 2 コマンドは既存結果を再集計します。
 
 ## DBMS 性能比較基盤
 
@@ -237,4 +304,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.1.4 では追加・上書き・削除の結果を別の新規ファイルに保存し、再起動後の全件と旧ファイルの内容を検証します。保存形式と索引の候補は[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。強制終了時の復旧と耐久性は M29.3 で検証します。
+M29.2 では [M29.1.4 の全件再保存](../naxus-docs/development/dbms/kv-edits.md)を基準に、部分更新の書き込み量と索引検索・全件走査の一致を調べます。保存形式と索引の候補は[比較結果と推奨範囲](../naxus-docs/development/dbms/decisions.md)を参照してください。強制終了時の復旧と耐久性は M29.3 で検証します。

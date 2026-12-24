@@ -1,0 +1,94 @@
+import { KvCopy } from './kv-copy.nx';
+import { KvSpan } from './kv-span.nx';
+import { Octet } from './octet.nx';
+
+// Only spans in rows are live. The private working copy comes from
+// decode, so all nonempty fields are disjoint. The source file is immutable.
+class KvEdit {
+  constructor(private codec: KvCopy) {}
+
+  // Bound accumulated obsolete bytes, even for repeated large rewrites.
+  compact(generation: int, data: List<Octet>, rows: List<KvSpan>): boolean {
+    let wire = new List<Octet> {};
+    if (this.codec.encode(1, generation, data, rows, wire) == false) { return false; }
+    if (this.codec.decode(1, generation, wire, rows) == false) { return false; }
+    for (; data.length() > 0; ) { data.pop(); }
+    for (let i = 0; i < wire.length(); i = i + 1) { data.add(wire[i]); }
+    return true;
+  }
+
+  // The input is a decoded generation or the result of a previous change.
+  // 0 advances the generation by one. Every refusal preserves it.
+  change(op: string, generation: int, data: List<Octet>, rows: List<KvSpan>, key: Slice<u8>, value: List<Octet>): int {
+    if (key.length() < 1) { return 2; }
+    if (key.length() > 256) { return 2; }
+    let length = value.length();
+    if (length > 65536) { return 2; }
+    if (op == "delete") {
+      if (length != 0) { return 2; }
+    } else {
+      if (op != "add") {
+        if (op != "replace") { return 2; }
+      }
+    }
+    if (generation < 1) { return 3; }
+    if (generation == 9223372036854775807) { return 3; }
+    if (rows.length() > 256) { return 3; }
+    let size = 21;
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      if (this.codec.valid(data.length(), generation, rows[i]) == false) { return 3; }
+      size = size + 10 + rows[i].keySize + rows[i].valueSize;
+    }
+    if (size > 1048576) { return 3; }
+    let index = this.codec.find(generation, data, rows, key);
+    let extra = length;
+    let reuse = false;
+    if (op == "add") {
+      if (index >= 0) { return 5; }
+      if (rows.length() == 256) { return 6; }
+      extra = extra + key.length();
+      size = size + 10 + extra;
+    } else {
+      if (index < 0) { return 4; }
+      size = size - rows[index].valueSize + extra;
+      if (op == "delete") { size = size - 10 - key.length(); }
+      if (op == "replace") {
+        if (length == rows[index].valueSize) {
+          // A single byte appended to a full input could grow the entire list.
+          reuse = true;
+          extra = 0;
+        }
+      }
+    }
+    if (size > 1048576) { return 6; }
+    if (data.length() + extra > 2097152) {
+      if (this.compact(generation, data, rows) == false) { return 3; }
+    }
+
+    if (op == "delete") {
+      for (let j = index + 1; j < rows.length(); j = j + 1) { rows[j - 1] = rows[j]; }
+      rows.pop();
+    } else {
+      let start = data.length();
+      if (op == "add") {
+        for (let i = 0; i < key.length(); i = i + 1) { data.add(new Octet { value: key[i] }); }
+      } else {
+        start = rows[index].key;
+      }
+      let offset = data.length();
+      if (reuse) {
+        offset = rows[index].value;
+        for (let i = 0; i < length; i = i + 1) { data[offset + i] = value[i]; }
+      } else {
+        for (let i = 0; i < length; i = i + 1) { data.add(value[i]); }
+      }
+      let row = new KvSpan { generation: generation, key: start, keySize: key.length(), value: offset, valueSize: length };
+      if (op == "add") { rows.add(row); } else { rows[index] = row; }
+    }
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      let r = rows[i];
+      rows[i] = new KvSpan { generation: generation + 1, key: r.key, keySize: r.keySize, value: r.value, valueSize: r.valueSize };
+    }
+    return 0;
+  }
+}
