@@ -12,6 +12,8 @@ from check_snapshots import encode, test_binary, MIXED
 
 POINTS = ("log-half", "log-sync", "log-apply", "pages-written", "pages-sync",
           "pages-rename", "pages-dir", "log-reset")
+DETAILS = ("starts","cut","pending","concurrent","pressure","wait_ns","max_wait_ns",
+           "data_pages","index_pages","tail_bytes","begin","end")
 STATS = ("seq", "replayed", "wal_bytes", "dirty", "peak", "checkpoints", "image_bytes", "flush_ns")
 
 
@@ -37,10 +39,14 @@ class Client:
         return ns, values, start
 
     def edit(self, changes):
-        return self.call("1 " + encode(changes).decode().strip())[0]
+        ns, _, self.edit_start = self.call("1 " + encode(changes).decode().strip())
+        return ns
 
     def stats(self):
         return dict(zip(STATS, self.call(8)[1], strict=True))
+
+    def details(self):
+        return dict(zip(DETAILS,self.call(28)[1],strict=True))
 
     def verify(self, state, public, complete=None):
         keys = sorted(state) if complete is None else list(range(1, complete+1))
@@ -79,6 +85,112 @@ def fixture(exe, root, n, column):
     sp.run([exe, "index"], cwd=root, check=True)
 
 
+def verify_ranges(c,n,state):
+    # Both ends of a page, fully covered and partial pages, final row.
+    for seed in (0,1,24,25,1023,1024,1025,n-1000):
+        ids = range(seed+1,seed+1001)
+        values = [state.get(i,(0,i%97)) for i in ids]
+        eq(c.call(seed*10+4)[1],[sum(v for p,v in values if p != 2)])
+
+
+def overlap_faults(exe, root, column):
+    # The test worker is gated until the main thread receives JOIN. A
+    # post-cut commit and read must be acknowledged before any fault fires.
+    points = ("pages-written","pool-sync","pages-sync","pages-rename","pages-dir",
+              "tail-sync","tail-rename","log-reset")
+    for point in points:
+        path = root/f"overlap-{column}-{point}"
+        fixture(exe,path,4097,column)
+        with client(exe,path) as c:
+            c.edit([(2,1,51),(1025,0,9)])
+            c.call(3)
+            c.call(6)
+        env = dict(os.environ,NT_HOLD="1",NT_KILL=point)
+        with sp.Popen([exe,"wal"],cwd=path,text=True,stdin=sp.PIPE,stdout=sp.PIPE,env=env) as proc:
+            c = Client(proc)
+            c.edit([(2,0,4),(1024,1,55),(4097,1,12)])
+            c.call(3)
+            c.edit([(2,1,0),(1025,2,0),(4097,1,25)])
+            c.edit([(1024,1,7),(2000,2,0)])
+            state = {2:(1,0),1024:(1,7),1025:(2,0),2000:(2,0),4097:(1,25)}
+            public = {2,1000,1024,3000,4000,4097}
+            c.verify(state,public,4097)
+            verify_ranges(c,4097,state)
+            eq(c.details()["concurrent"],2)
+            print(6,file=proc.stdin,flush=True)
+            eq(proc.wait(timeout=10),-signal.SIGKILL)
+        with client(exe,path) as c:
+            eq(c.initial["seq"],4)
+            eq(c.initial["replayed"],3 if point in points[:3] else 2)
+            c.verify(state,public,4097)
+            verify_ranges(c,4097,state)
+            c.edit([(3,1,34)])
+            c.call(3)
+            c.call(6)
+        with client(exe,path) as c:
+            eq(c.initial["seq"],5)
+            c.verify({**state,3:(1,34)},public|{3},4097)
+    return len(points)
+
+
+def incremental(exe,root,column):
+    path = root/f"partial-{column}"
+    fixture(exe,path,4097,column)
+    state = {}
+    with client(exe,path) as c:
+        verify_ranges(c,4097,state)
+        for changes, data_pages, index_pages in (
+            ([(1,0,1),(1024,1,0),(1025,2,0),(4097,1,75)],3,1),
+            ([(1,0,3)],1,0), ([(1,0,3)],0,0), ([(4097,1,41)],1,1)):
+            before = c.details()
+            c.edit(changes)
+            state.update({i:(p,s) for i,p,s in changes})
+            verify_ranges(c,4097,state)
+            c.call(3)
+            verify_ranges(c,4097,state)
+            c.call(6)
+            after = c.details()
+            eq(after["data_pages"]-before["data_pages"],data_pages)
+            eq(after["index_pages"]-before["index_pages"],index_pages)
+            verify_ranges(c,4097,state)
+        c.verify(state,{1000,1024,2000,3000,4000,4097},4097)
+    # A new edit reaps a finished manual worker. The caller must still be
+    # able to collect the result, even after another automatic checkpoint.
+    other = root/f"late-join-{column}"
+    fixture(exe,other,65000,column)
+    with client(exe,other,32) as c:
+        c.edit([(1,1,8)])
+        c.call(3)
+        for _ in range(100000):
+            if c.call(12)[1][1]:
+                break
+        else:
+            raise TimeoutError("checkpoint did not complete")
+        c.edit([(k*1024+1,1,10) for k in range(32)])
+        c.edit([(40000,2,0)])
+        eq(c.stats()["checkpoints"],2)
+        _,(start,stop,size),_ = c.call(6)
+        eq(start <= stop,True)
+        eq(size,44+8*(64+1)+2*4096)
+        eq(c.stats()["wal_bytes"],416)
+        c.call(3)
+        c.call(6)
+    state2 = {1+k*1024:(1,10) for k in range(32)}
+    state2[40000]=(2,0)
+    with client(exe,other,32) as c:
+        c.verify(state2,(set(range(1000,65001,1000))|set(state2))-{40000},65000)
+    # The manifest points to a live slot. Corruption there must fail closed.
+    import struct
+    ref = struct.unpack_from("<I",(path/"table.pages").read_bytes(),40)[0]
+    with (path/"table.pool").open("r+b") as f:
+        pos = (ref-1)*4096
+        f.seek(pos)
+        bad = f.read(1)[0]^1
+        f.seek(pos)
+        f.write(bytes([bad]))
+    run(exe,path,b"",2)
+
+
 def cases(exe, root, faults):
     tests = 0
     for col in (False, True):
@@ -112,7 +224,9 @@ def cases(exe, root, faults):
             eq((path/"table.bin").read_bytes() == original, True)
             tests += 1
         if faults:
+            tests += overlap_faults(exe,root,col)
             continue
+        incremental(exe,root,col)
         # A valid empty index must remain distinguishable from a missing one.
         path = root/f"empty-{col}"
         fixture(exe, path, n, col)

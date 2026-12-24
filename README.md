@@ -586,7 +586,7 @@ python3.12 -m venv .work/layout312
 .work/layout312/bin/python -B probes/table/report.py probes/table/out/series1 > probes/table/out/table-layout.csv
 ```
 
-- [check.py](probes/table/check.py) は Debug と Release の両方で全件検査、キーの境界、繰り返し更新、再読込、破損時の拒否を確認します。ファイル内の固定長データと整列済みキーを [C の入出力層](probes/table/io.c)でメモリにマップします。位置計算、検索、集計、更新は Native Naxus で行います。
+- [check.py](probes/table/check.py) は Debug と Release の両方で全件検査、キーの境界、繰り返し更新、再読込、破損時の拒否を確認します。ファイル内の固定長データと整列済みキーを [C の入出力層](probes/table/io.c)でメモリにマップします。基本試験の位置計算、検索、集計、更新は Native Naxus で行います。後述の WAL 改善版では範囲内の点数合計を C 側でまとめて処理します。
 - [compare.py](probes/table/compare.py) は 10 万・100 万・1,000 万件の各条件で実行順を交替し、予熱を含む全計測を CSV、実行計画と容量を JSON に保存します。予備試験には `--sizes 10000 --repeats 1 --out probes/table/out/smoke` を使えます。
 - [report.py](probes/table/report.py) は 3 規模、本文の有無、4 者で試行番号・入力・実行順の偏りを検査します。予熱 2 回を除き、8 の倍数の測定を集計します。更新の対象ページ数はファイル位置から計算した値です。
 - Naxus の更新は一時表の直接上書きと同期までです。複数行の原子性や障害時の復旧は提供しません。SQL の計画作成や結果の変換も含まないため、既存 DB との数値は参考値です。
@@ -625,22 +625,26 @@ python3.12 -m venv .work/layout312
 - [check_snapshots.py](probes/table/check_snapshots.py) は専用ビルドで 6 工程に強制終了を注入し、保持中の読み手・再読込・再更新を検査します。[mutation_probe.py](probes/table/mutation_probe.py) は通常ビルドで 32 件の変更を一括確定し、公開切替、点数の更新、削除を各 120 回測ります。短い試験には `--sizes 100000 --rounds 2 --out probes/table/out/mutation-smoke` を指定できます。[report_changes.py](probes/table/report_changes.py) は標準の 3 規模と試行数の結果を検査して集計します。
 - [publication_cost.py](probes/table/publication_cost.py) は別の計測用ビルドで、3 規模で通常測定と同じ順序・同じ対象に対して Naxus の変更処理を再実行します。予熱 2 巡と測定 24 巡の結果から、試行別に `out/phase-samples-件数.csv`、各工程の平均を `out/phase-cost.csv` に出力します。
 
-### WAL 先行同期と変更ページの書き戻し
+### WAL 先行同期と変更ページの並行書き戻し
 
-[固定長表の WAL 比較](../naxus-docs/development/dbms/table-wal.md)では、同じ部分索引付きの表で読み取りを比較し、32 件ずつ更新します。前節と同じ macOS の開発 SDK、仮想環境、ローカル PostgreSQL を使用します。強制終了用と通常計測用はそれぞれ一時ディレクトリでビルドします。
+[比較結果](../naxus-docs/development/dbms/background-checkpoint.md)と[保存・再開手順の設計](../naxus-docs/adr/dbms/0016-background-checkpoint.md)を参照してください。前節と同じ macOS の SDK・仮想環境・ローカル PostgreSQL を使います。[初版](../naxus-docs/development/dbms/table-wal.md)の比較用にコミット `53ba8db` がローカル履歴に必要です。スクリプトはこの版のソースを `git show` で一時ディレクトリに取り出し、同じ SDK でビルドします。
 
 ```sh
 .work/layout312/bin/python -B probes/table/check_wal.py .work/sdk
 .work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk
-.work/layout312/bin/python -B probes/table/report_wal.py times probes/table/out/wal > probes/table/out/wal-times.csv
-.work/layout312/bin/python -B probes/table/report_wal.py costs probes/table/out/wal > probes/table/out/wal-costs.csv
+.work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk --reverse --out probes/table/out/background-reverse
+.work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk --current-only --out probes/table/out/background-current
+.work/layout312/bin/python -B probes/table/report_wal.py times probes/table/out/background > probes/table/out/background-times.csv
+.work/layout312/bin/python -B probes/table/report_wal.py costs probes/table/out/background > probes/table/out/background-costs.csv
+.work/layout312/bin/python -B probes/table/report_wal.py events probes/table/out/background > probes/table/out/background-events.csv
+.work/layout312/bin/python -B probes/table/checkpoint_pressure.py .work/sdk
 .work/layout312/bin/python -B probes/table/reopen_wal.py .work/sdk
 ```
 
-- [試験サーバー](probes/table/src/main.nx)の `wal` は、専用ディレクトリで作った未編集の部分索引付き表だけに使います。試験中はディレクトリを占有します。[ファイル処理](probes/table/wal.h)は元表を変更せず、同じ場所に `table.wal` と `table.pages` を保持し、書き戻し時に `.pages.next` を使います。元表単独のコピーには変更が含まれません。WAL を開始したディレクトリには旧コマンドを使えません。
-- [check_wal.py](probes/table/check_wal.py) が取引入力、集計、全件検査、再起動、破損、バッファの上限、書き戻しを含む 8 工程での強制終了を確認します。変更ページは標準で 4,096 枚です。上限の試験では `NT_FRAMES=32` に下げます。未反映ログがある表は同じ上限で開きます。
-- [wal_probe.py](probes/table/wal_probe.py) は、PostgreSQL の一時クラスタと行・列の表を各規模で作成し、試行別の CSV と集計照合・実行計画・復旧情報の JSON を出力します。動作確認には `--sizes 100000 --rounds 3 --out probes/table/out/wal-smoke` を指定します。[report_wal.py](probes/table/report_wal.py) は標準の 3 規模、更新各 120 回の結果を検査して集計します。
-- [reopen_wal.py](probes/table/reopen_wal.py) は 1,000 万件の表に同じ更新を再現し、書き戻し前後で各 16 回開きます。
+- [試験サーバー](probes/table/src/main.nx)の `wal` は専用ディレクトリで作成した未編集の部分索引付き表を占有します。[WAL](probes/table/wal.h)と[書き戻し](probes/table/checkpoint.h)は `table.wal`、`table.pages`、`table.pool` を元表と同じ場所に保持します。作業用に `.pages.next` と `.wal.next` を使用します。元表単独のコピーには変更が含まれません。旧版の保存済みページとの互換性はなく、旧版の検証には当時のバイナリを使います。
+- 4 KiB の変更ページは既定で 4,096 枚、次の変更で 3,072 枚を超える前に書き戻しを開始します。試験用の `NT_FRAMES` で上限を変えられます。ログが残った表は同じ上限で開いてください。範囲の二分探索は Naxus、ページごとの点数読取と加算は C の `nt_span` が担当します。
+- [check_wal.py](probes/table/check_wal.py) は同じ ID の再更新、書き戻し中の停止、ページの破損、変更分の出力量、ページ境界を検査します。[checkpoint_pressure.py](probes/table/checkpoint_pressure.py) は上限を 96 枚に下げた連続更新、[reopen_wal.py](probes/table/reopen_wal.py) は 1,000 万件で書き戻し前後各 16 回の起動を確認します。
+- [wal_probe.py](probes/table/wal_probe.py) は一時クラスタと行・列の新旧 4 表を作り、試行ごとの CSV と実行計画・検算・書き戻し情報の JSON を出力します。動作確認は `--sizes 100000 --rounds 3 --out probes/table/out/background-smoke` を指定します。[report_wal.py](probes/table/report_wal.py) は 3 規模で各操作 120 回の検査と集計を行います。順番を反転した回は `probes/table/out/background-reverse`、旧版の表を外して現行版と PostgreSQL だけで比較した回は `probes/table/out/background-current` を入力にして集計します。
 
 ## 主キー索引を共通にしたファイル配置の比較
 

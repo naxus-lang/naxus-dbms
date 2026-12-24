@@ -1,5 +1,5 @@
 import { Process } from '@naxus/process/process';
-import { nt_open, nt_column, nt_wide, nt_get, nt_put, nt_text, nt_close, nt_sync, nt_now, nt_next, nt_print, nt_done, nt_index, nt_score, nt_add, nt_seal, nt_begin, nt_id, nt_changed, nt_field, nt_publish, nt_owner, nt_boot, nt_replay, nt_batch, nt_change, nt_overlay, nt_commit, nt_flush, nt_join, nt_flushed, nt_stats, nt_shutdown } from './io.nx';
+import { nt_open, nt_column, nt_wide, nt_get, nt_put, nt_text, nt_close, nt_sync, nt_now, nt_next, nt_print, nt_done, nt_index, nt_score, nt_add, nt_seal, nt_begin, nt_id, nt_changed, nt_field, nt_publish, nt_owner, nt_boot, nt_replay, nt_batch, nt_change, nt_overlay, nt_commit, nt_flush, nt_join, nt_span, nt_drain, nt_details, nt_flushed, nt_stats, nt_shutdown } from './io.nx';
 
 class App {
   constructor(private process: Process) {}
@@ -187,11 +187,7 @@ class App {
       let start = this.lower(n, n * width, first);
       let end = this.lower(n, n * width, first + 1000);
       if (end - start != 1000) { return -1; }
-      for (let r = start; r < end; r = r + 1) {
-        let delta = int(nt_overlay(u64(r)));
-        if (delta < 512) { total = total + this.points(r * step, pitch, delta); }
-      }
-      return total;
+      return int(nt_span(u64(start), u64(end)));
     }
     if (task != 5) { return -1; }
     for (let j = 0; j < 1024; j = j + 1) {
@@ -232,7 +228,10 @@ class App {
       if (task == 7) {
         if (this.audit(n, step, pitch) == false) { return false; }
       }
-      if (task == 8) { nt_stats(); }
+      if (task == 8) {
+        if (command == 18) { nt_drain(); }
+        if (command == 28) { nt_details(); } else { nt_stats(); }
+      }
       if (task == 9) {
         let amount = int(nt_field());
         if (amount > n) { return false; }

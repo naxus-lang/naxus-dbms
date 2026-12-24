@@ -31,3 +31,6 @@ extern "C" function nt_join(): void;
 extern "C" function nt_stats(): void;
 extern "C" function nt_shutdown(): void;
 extern "C" function nt_flushed(): u64;
+extern "C" function nt_span(first: u64, end: u64): u64;
+extern "C" function nt_details(): void;
+extern "C" function nt_drain(): void;
