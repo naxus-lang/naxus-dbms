@@ -77,6 +77,12 @@ def prepare(db, name):
             f"(SELECT k,v FROM kv WHERE {cond} ORDER BY k OFFSET 0) t ORDER BY q.id,t.k")
 
 
+def stored_bytes(root):
+    head = root/"tree.nxb"
+    nodes, = root.glob("nodes.*")
+    return head.stat().st_size + nodes.stat().st_size
+
+
 def trial(db, n, engine, run):
     root = db.root
     output = root/"output"
@@ -102,7 +108,7 @@ def trial(db, n, engine, run):
     else:
         result["load"] = native(root, "load", output)
         output.unlink()
-        result["bytes"] = (root/"tree.nxb").stat().st_size
+        result["bytes"] = stored_bytes(root)
         if result["load"]["rows"] != n or result["bytes"] != result["load"]["bytes"]:
             raise ValueError(result)
     print(n, run, engine, "load ms", result["load"]["ns"]/1e6, "bytes", result["bytes"], flush=True)
@@ -129,11 +135,15 @@ def trial(db, n, engine, run):
     more = extra.read_bytes()
     if pg:
         result["append"] = db.timed(f"BEGIN; COPY kv FROM '{extra}' (FORMAT binary); COMMIT;")
+        result["after_bytes"] = int(db.sql("SELECT pg_total_relation_size('kv')"))
         db.ctl("-m", "fast", "restart")
         db.sql(f"COPY (SELECT k,v FROM kv ORDER BY k) TO '{output}' (FORMAT binary)")
     else:
         result["append"] = native(root, "append", output)
-        native(root, "scan", output)
+        result["after_bytes"] = stored_bytes(root)
+        after = native(root, "scan", output)
+        if after["bytes"] != result["after_bytes"] or after["rows"] != n+1000:
+            raise ValueError(after)
     with src.open("r+b") as f:
         f.seek(-2, 2)
         f.write(more[len(HEADER):])
@@ -149,6 +159,8 @@ def trial(db, n, engine, run):
         db.sql("DROP TABLE kv, point, span")
     else:
         (root/"tree.nxb").unlink()
+        nodes, = root.glob("nodes.*")
+        nodes.unlink()
     return result
 
 

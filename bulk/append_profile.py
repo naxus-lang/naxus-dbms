@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from build import build, ROOT
 from compare import SIZES, rows, identical
 
-PHASES = ["open", "clone", "resume", "encode", "flush", "file_sync", "publish"]
+PHASES = ["open", "resume", "encode", "flush", "file_sync", "head_sync",
+          "dir_before", "rename", "dir_after"]
 
 
 def profile(sdk):
@@ -50,6 +51,8 @@ def profile(sdk):
                 identical(src, root/"dump")
                 (root/"dump").unlink()
                 (root/"tree.nxb").unlink()
+                for store in root.glob("nodes.*"):
+                    store.unlink()
                 print(n, "median ms", dict(zip(PHASES, (round(statistics.median(xs)/1e6, 4)
                                                           for xs in zip(*samples)))),
                       "total", statistics.median(map(sum, samples))/1e6, flush=True)

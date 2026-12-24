@@ -1,5 +1,5 @@
 import { Buffers } from './buffers.nx';
-import { bk_read, bk_size, bk_out, bk_end, bk_take, bk_trim } from './io-ffi.nx';
+import { bk_read, bk_size, bk_out, bk_end, bk_take } from './io-ffi.nx';
 
 class TreeReader {
   constructor(private buf: Buffers) {}
@@ -157,12 +157,10 @@ class TreeReader {
     totals[16] = this.buf.get(2, 40, 8) - top - 1;
     if (totals[16] < totals[0]) { return -1; }
     let parent = 0;
-    let cut = int(bk_size()) - 52;
     for (let h = top; h >= 0; h = h - 1) {
       let s = h + 3;
       let n = this.node(h, offset, len, parent);
       if (n < 0) { return -1; }
-      if (offset == cut - len) { cut = offset; }
       let end = this.buf.get(s, 12, 4);
       let last = 0;
       for (let i = 0; i < n; i = i + 1) {
@@ -189,7 +187,6 @@ class TreeReader {
       }
       this.buf.move(s, 70000, s, end, counts[h] * 4);
     }
-    if (int(bk_trim(u64(cut))) != 0) { return -1; }
     return rows;
   }
 

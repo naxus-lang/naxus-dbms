@@ -1,6 +1,6 @@
 extern "C" function bk_open(mode: u64): u64;
 extern "C" function bk_end(rows: u64, height: u64, leaves: u64, blocks: u64): u64;
-extern "C" function bk_trim(offset: u64): u64;
+extern "C" function bk_resume(): u64;
 extern "C" function bk_size(): u64;
 extern "C" function bk_need(n: u64): u64;
 extern "C" function bk_take(n: u64): void;

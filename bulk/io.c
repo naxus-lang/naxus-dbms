@@ -27,69 +27,187 @@ static U nanos(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) exit(7);
     return (U)t.tv_sec*1000000000 + t.tv_nsec;
 }
-// Compile these timestamps only into the separate diagnostic executable.
+// tree.nxb is an atomically replaced 32-byte descriptor. It selects a
+// data file and an immutable prefix. No writer modifies a committed byte.
+enum { HEAD = 32 };
+static char nodes[32], previous[32];
+static U token, head_bytes;
+static int new_nodes, appending;
+
 #ifdef NX_PROFILE
-static U before_clone, cloned, resumed, encoded, flushed, synced;
+static U opened, resumed, encoded, flushed, synced, prepared, presync, switched;
 #define MARK(name) (name = nanos())
 #else
 #define MARK(name) ((void)0)
 #endif
+#ifdef NX_FAULTS
+#include <signal.h>
+static void boundary(const char *name) {
+    const char *point = getenv("NX_BULK_KILL");
+    if (point && !strcmp(point,name)) kill(getpid(), SIGKILL);
+}
+#else
+#define boundary(name) ((void)0)
+#endif
 
 static void discard(void) {
     if (pending) unlink(temp);
+    if (new_nodes) unlink(nodes);
 }
 static int syncfd(int fd) {
     int r;
     do r = fsync(fd); while (r < 0 && errno == EINTR);
     return r;
 }
+static U unpack(const unsigned char *p, int n) {
+    U v = 0;
+    while (n--) v = (v<<8) | *p++;
+    return v;
+}
+static void pack(unsigned char *p, int n, U v) {
+    while (n) { p[--n] = (unsigned char)v; v >>= 8; }
+}
+static void data_name(void) {
+    snprintf(nodes, sizeof(nodes), "nodes.%016llx", (unsigned long long)token);
+}
+
+// Pin both the file descriptor and its committed length. Replacement may
+// unlink an old name between opens. Retry only if the descriptor changed.
+static int snapshot(int writable) {
+    for (;;) {
+        int h = open("tree.nxb", O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        if (h < 0) return 7;
+        struct stat st;
+        if (fstat(h, &st) || !S_ISREG(st.st_mode)) { close(h); return 7; }
+        unsigned char b[HEAD];
+        if (pread(h,b,HEAD,0) != HEAD) { close(h); return 2; }
+        if (st.st_size >= 72 && !memcmp(b,"NXP1",4)) {
+            // Original single-file snapshot, read as-is. Only its first
+            // append needs a private clone to migrate to the new layout.
+            store = h;
+            size = st.st_size;
+            return 0;
+        }
+        U limit = unpack(b+12,8);
+        if (st.st_size != HEAD || memcmp(b,"NXH1",4) ||
+            unpack(b+28,4) != crc32(0,b,28) || limit < 72 ||
+            limit > INT64_MAX || unpack(b+20,8) != ~limit) {
+            close(h);
+            return 2;
+        }
+        token = unpack(b+4,8);
+        data_name();
+        store = open(nodes, (writable ? O_RDWR : O_RDONLY)|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        if (store < 0) {
+            int code = errno == ENOENT ? 2 : 7;
+            struct stat current;
+            int retry = !lstat("tree.nxb",&current) && current.st_ino != st.st_ino;
+            close(h);
+            if (retry) continue;
+            return code;
+        }
+        close(h);
+        if (fstat(store,&st) || !S_ISREG(st.st_mode)) return 7;
+        if ((U)st.st_size < limit) return 2;
+        size = limit;
+        head_bytes = HEAD;
+        return 0;
+    }
+}
+
+static int create_nodes(int legacy) {
+    arc4random_buf(&token, sizeof(token));
+    data_name();
+    if (legacy) {
+        if (fclonefileat(store,dir,nodes,0)) return -1;
+        new_nodes = 1;
+        return open(nodes, O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+    }
+    int fd = open(nodes,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    if (fd >= 0) new_nodes = 1;
+    return fd;
+}
+
 U bk_open(U mode) {
     start = nanos();
-    if (mode == 1 || mode == 2 || mode == 5) {
-        dir = open(".", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-        if (dir < 0) return 7;
-        if (flock(dir, LOCK_EX|LOCK_NB)) return errno == EWOULDBLOCK ? 9 : 7;
-        struct stat st;
-        if (lstat("tree.nxb", &st) == 0) {
-            if (mode == 1 || !S_ISREG(st.st_mode)) return 10;
-        } else if (errno != ENOENT || mode != 1) return 7;
-        if (atexit(discard)) return 7;
-        int fd = mkstemp(temp);
-        if (fd < 0) return 7;
-        pending = 1;
-        if (mode == 5) {
-            // Clone the pinned version into a private inode before trimming
-            // its right edge. Do not fall back to an unmeasured full copy.
-            store = open("tree.nxb", O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-            if (store < 0 || fstat(store, &st) || !S_ISREG(st.st_mode)) return 7;
-            size = st.st_size;
-            if (close(fd) || unlink(temp)) return 7;
-            pending = 0;
-            MARK(before_clone);
-            if (fclonefileat(store, dir, temp, 0)) return 7;
-            MARK(cloned);
-            pending = 1;
-            fd = open(temp, O_WRONLY|O_NOFOLLOW|O_CLOEXEC);
-            if (fd < 0) return 7;
-        }
-        sink = fdopen(fd, "wb");
-        if (!sink || setvbuf(sink, (char *)output, _IOFBF, CHUNK)) return 7;
-    } else {
-        struct stat st;
-        store = open("tree.nxb", O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-        if (store < 0 || fstat(store, &st) || !S_ISREG(st.st_mode)) return 7;
-        size = st.st_size;
+    if (mode == 3 || mode == 4) {
+        int err = snapshot(0);
+        if (err) return err;
         if (setvbuf(stdout, (char *)output, _IOFBF, CHUNK)) return 7;
+        return 0;
     }
+    dir = open(".", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (dir < 0) return 7;
+    if (flock(dir, LOCK_EX|LOCK_NB)) return errno == EWOULDBLOCK ? 9 : 7;
+    struct stat st;
+    if (lstat("tree.nxb", &st) == 0) {
+        if (mode == 1 || !S_ISREG(st.st_mode)) return 10;
+    } else if (errno != ENOENT || mode != 1) return 7;
+    if (atexit(discard)) return 7;
+    appending = mode == 5;
+    int fd;
+    if (appending) {
+        int err = snapshot(1);
+        if (err) return err;
+        fd = head_bytes ? dup(store) : create_nodes(1);
+    } else {
+        if (mode == 2) {
+            // A full replacement can also recover a damaged snapshot.
+            if (!snapshot(0) && head_bytes) strcpy(previous, nodes);
+            if (store >= 0) close(store);
+            store = -1;
+            size = 0;
+        }
+        fd = create_nodes(0);
+    }
+    if (fd < 0) return 7;
+    sink = fdopen(fd, "r+b");
+    if (!sink || setvbuf(sink, (char *)output, _IOFBF, CHUNK)) return 7;
+    MARK(opened);
     return 0;
 }
+
 U bk_size(void) { return size; }
-U bk_trim(U at) {
-    if (!sink || store < 0 || at > size) return 7;
-    if (close(store) || ftruncate(fileno(sink), (off_t)at) || fseeko(sink, (off_t)at, SEEK_SET)) return 7;
+U bk_resume(void) {
+    if (!sink || store < 0 || close(store)) return 7;
     store = -1;
-    size = at;
+    // Only an aborted append can leave an uncommitted suffix.
+    int fd = fileno(sink);
+    struct stat st;
+    if (fstat(fd,&st) || (U)st.st_size < size) return 7;
+    if ((U)st.st_size > size && ftruncate(fd,(off_t)size)) return 7;
+    if (fseeko(sink,(off_t)size,SEEK_SET)) return 7;
     MARK(resumed);
+    return 0;
+}
+
+static int publish(void) {
+    unsigned char b[HEAD] = {'N','X','H','1'};
+    pack(b+4,8,token);
+    pack(b+12,8,size);
+    pack(b+20,8,~size);
+    pack(b+28,4,crc32(0,b,28));
+    int h = mkstemp(temp);
+    if (h < 0) return 7;
+    pending = 1;
+    if (write(h,b,HEAD) != HEAD || syncfd(h) || close(h)) return 7;
+    MARK(prepared);
+    boundary("head");
+    if (syncfd(dir)) return 7;
+    MARK(presync);
+    boundary("ready");
+    if (rename(temp,"tree.nxb")) {
+        if (errno != EIO) return 7;
+        new_nodes = 0;  // Rename outcome unknown. Never discard possible live data.
+        return 8;
+    }
+    new_nodes = pending = 0;
+    head_bytes = HEAD;
+    MARK(switched);
+    boundary("renamed");
+    if (syncfd(dir)) return 8;
+    boundary("published");
+    if (previous[0]) unlink(previous); // old readers already hold their own fd
     return 0;
 }
 
@@ -170,28 +288,29 @@ U bk_end(U rows, U height, U leaves, U blocks) {
         MARK(encoded);
         if (fflush(sink)) return 7;
         MARK(flushed);
+        boundary("written");
         if (syncfd(fileno(sink)) || fclose(sink)) return 7;
         MARK(synced);
-        if (syncfd(dir)) return 7;
-        if (rename(temp,"tree.nxb")) return errno == EIO ? 8 : 7;
-        pending = 0;
-        if (syncfd(dir)) return 8;
+        boundary("data");
+        int err = publish();
+        if (err) return err;
     } else if (fflush(stdout) || close(store)) return 7;
 #ifdef NX_PROFILE
-    if (cloned) {
+    if (appending) {
         U published = nanos();
-        U parts[] = {before_clone-start, cloned-before_clone, resumed-cloned,
-                     encoded-resumed, flushed-encoded, synced-flushed, published-synced};
+        U parts[] = {opened-start, resumed-opened, encoded-resumed,
+                     flushed-encoded, synced-flushed, prepared-synced,
+                     presync-prepared, switched-presync, published-switched};
         for (size_t i = 0; i < sizeof(parts)/sizeof(*parts); i++)
             fprintf(stderr, "%s%llu", i ? "," : "[", (unsigned long long)parts[i]);
         fputs("]\n", stderr);
     }
 #endif
     fprintf(stderr,"{\"ns\":%llu,\"rows\":%llu,\"levels\":%llu,\"leaves\":%llu,"
-            "\"blocks\":%llu,\"bytes\":%llu,\"reads\":%llu,\"read_bytes\":%llu}\n",
+            "\"blocks\":%llu,\"bytes\":%llu,\"head_bytes\":%llu,\"reads\":%llu,\"read_bytes\":%llu}\n",
             (unsigned long long)(nanos()-start), (unsigned long long)rows,
             (unsigned long long)height, (unsigned long long)leaves,
-            (unsigned long long)blocks, (unsigned long long)size,
+            (unsigned long long)blocks, (unsigned long long)(size+head_bytes), (unsigned long long)head_bytes,
             (unsigned long long)reads, (unsigned long long)transferred);
     return 0;
 }

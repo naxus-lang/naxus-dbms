@@ -39,8 +39,10 @@ def validate(records):
                         raise ValueError(x)
                     if op != "append" and x["bytes"] != r["bytes"]:
                         raise ValueError(x)
-                    if op == "scan" and (x["reads"] != x["blocks"]+1 or x["read_bytes"] != r["bytes"]):
+                    if op == "scan" and (x["reads"] != x["blocks"]+1 or x["read_bytes"] + x["head_bytes"] != r["bytes"]):
                         raise ValueError(x)
+                    if x["head_bytes"] != 32 or r["after_bytes"] != r["append"]["bytes"]:
+                        raise ValueError("invalid published length")
                     if op == "append" and x["reads"] != r["load"]["levels"]+1:
                         raise ValueError(x)
                 elif op in ("scan", "point", "span") and "kv_pkey" not in r[op+"_plan"]:
@@ -55,13 +57,13 @@ def export(records):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["rows", "run", "engine"]+[op+"_ms" for op in OPS]+
                     [op+"_wall_ms" for op in OPS]+["bytes", "levels", "leaves", "nodes",
-                    "pg_index_bytes", "pg_wal_bytes", "pg_checkpoint_ms", "pg_analyze_ms"])
+                    "pg_index_bytes", "pg_wal_bytes", "pg_checkpoint_ms", "pg_analyze_ms", "after_bytes"])
     for row in records:
         writer.writerow([row["n"], row["run"], row["engine"]]+
                         [ms(row, op, clock) for clock in ("ns", "wall_ns") for op in OPS]+
                         [row["bytes"]]+[row["load"].get(k) for k in ("levels", "leaves", "blocks")]+
                         [row.get("index"), row.get("wal")]+
-                        [ms(row, op) if op in row else None for op in ("checkpoint", "analyze")])
+                        [ms(row, op) if op in row else None for op in ("checkpoint", "analyze")]+[row["after_bytes"]])
 
 
 def summary(records):

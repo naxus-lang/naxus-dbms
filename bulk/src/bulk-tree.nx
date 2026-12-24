@@ -1,6 +1,6 @@
 import { TreeReader } from './tree-reader.nx';
 import { Buffers } from './buffers.nx';
-import { bk_write, bk_take, bk_end } from './io-ffi.nx';
+import { bk_write, bk_take, bk_end, bk_resume } from './io-ffi.nx';
 
 // Bottom-up construction. Each level holds only its current page.
 // Offsets are staged above the payload and compacted when sealing a node.
@@ -65,6 +65,7 @@ class BulkTree {
     if (append) {
       rows = this.reader.resume(counts, ends, totals);
       if (rows < 0) { return 2.0; }
+      if (int(bk_resume()) != 0) { return 7.0; }
     }
     let size = this.buf.frame();
     for (; size > 0; ) {

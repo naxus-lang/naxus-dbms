@@ -7,14 +7,16 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parent
 
 
-def build(sdk, project=ROOT, profile=False):
+def build(sdk, project=ROOT, profile=False, faults=False, source=ROOT):
     nx = sdk.resolve()/"bin/naxus"
     system = Path(sp.check_output(["xcrun", "--show-sdk-path"], text=True).strip())
     with TemporaryDirectory() as tmp:
         obj = Path(tmp)/"io.o"
         defines = ["-DNX_PROFILE"] if profile else []
+        if faults:
+            defines.append("-DNX_FAULTS")
         sp.run(["cc", *defines, "-std=c11", "-D_DARWIN_C_SOURCE", "-O3", "-Wall", "-Wextra",
-                "-Werror", "-c", ROOT/"io.c", "-o", obj], check=True)
+                "-Werror", "-c", source/"io.c", "-o", obj], check=True)
         sp.run([nx, "check"], cwd=project, check=True)
         for flags in ((["--release"],) if profile else ([], ["--release"])):
             sp.run([nx, "build", *flags, "--link", obj, "--link", system/"usr/lib/libz.tbd"], cwd=project, check=True)

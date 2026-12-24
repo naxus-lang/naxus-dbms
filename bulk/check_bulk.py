@@ -15,7 +15,7 @@ from check import EMPTY, KNOWN, fixtures, malformed, pack, require
 
 
 def check(exe, root):
-    tree = root/"tree.nxb"
+    head = root/"tree.nxb"
 
     def run(mode, data=b"", code=0, expected=None):
         p = sp.run([exe, mode], input=data, cwd=root, capture_output=True, timeout=30)
@@ -38,7 +38,7 @@ def check(exe, root):
     run("select", pack([(b"b", b"a")]), 2)
     run("select", pack([(b"a", b"b"*257)]), 2)
     run("append", KNOWN, 5)
-    # Fail after writing many leaves into the clone. Never publish a partial batch.
+    # Fail after writing many leaves beyond the published end. Never publish a partial batch.
     batch = [(bytes([i]), bytes(2048)) for i in range(3, 161)]
     run("append", pack(batch + batch[-1:]), 5)
     run("append", pack(batch)[:-1], 2)
@@ -94,6 +94,15 @@ def check(exe, root):
     point = run("select", pack([(keys[-1], keys[-1])]), expected=pack(values[-1:]))
     require(point["reads"] == point["levels"]+1, point)
 
+    raw = head.read_bytes()
+    require(len(raw) == 32 and raw[:4] == b"NXH1", raw[:4])
+    tree = root/("nodes." + raw[4:12].hex())
+    require(tree.stat().st_size == int.from_bytes(raw[12:20],"big"), "length")
+    for damaged in (raw[:-1], raw+b"!", raw[:5]+bytes([raw[5] ^ 1])+raw[6:]):
+        head.write_bytes(damaged)
+        run("scan", code=2)
+        run("append", EMPTY, 2)
+    head.write_bytes(raw)
     old = tree.read_bytes()
     for index in (0, len(old)//2, len(old)-53, len(old)-1):
         with tree.open("r+b") as f:
@@ -129,12 +138,25 @@ def check(exe, root):
     run("scan", code=2)
     tree.write_bytes(old)
 
+    # A reader must stay on the previous root even as the same inode grows.
+    with sp.Popen([exe, "scan"], cwd=root, stdout=sp.PIPE, stderr=sp.PIPE) as pinned:
+        try:
+            prefix = pinned.stdout.read(64)
+            appended = [(b"\xff"*256, b"value")]
+            run("append", pack(appended))
+            require(tree.read_bytes().startswith(old), "changed a committed byte")
+            require(prefix+pinned.stdout.read() == data and pinned.wait(timeout=10) == 0, "append pin")
+            run("scan", expected=pack(values+appended))
+        finally:
+            if pinned.poll() is None:
+                pinned.kill()
+    run("replace", data)
     with sp.Popen([exe, "replace"], cwd=root, stdin=sp.PIPE, stderr=sp.PIPE) as writer:
         try:
             writer.stdin.write(data[:1024*1024])
             writer.stdin.flush()
             for _ in range(200):
-                if list(root.glob(".bulk.*")):
+                if len(list(root.glob("nodes.*"))) > 1:
                     break
                 time.sleep(.005)
             run("append", EMPTY, 9)
