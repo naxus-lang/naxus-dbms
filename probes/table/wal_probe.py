@@ -213,7 +213,7 @@ def edits(rows, pg, clients, n, rounds):
     return state, public, meta
 
 
-def measure(exe, prior, n, rounds, out, reverse):
+def measure(exe, prior, n, rounds, out, reverse, trace=False):
     print("start", n, flush=True)
     rows = []
     native = NATIVE if prior else LAYOUTS
@@ -289,6 +289,9 @@ def measure(exe, prior, n, rounds, out, reverse):
             meta["vacuum_ns"] = db.timed("vacuum (analyze) articles")["ns"]
             meta["vacuum_plan"] = plan()
             reads(rows,pg,clients,"vacuum",n,state,public,rounds)
+        if trace:
+            for name in LAYOUTS:
+                (out/f"{n}-{name}.trace").write_bytes((root/name/"trace.csv").read_bytes())
         eq(pg("select 1"), "1")
         # Preserve per-statement server time separately from local replies.
         logged = re.findall(r"duration:\s*([\d.]+) ms\s+statement: execute (public|span|points)\d+;",
@@ -310,6 +313,7 @@ if __name__ == "__main__":
     p.add_argument("sdk",type=Path)
     p.add_argument("--sizes",type=int,nargs="+",default=SIZES)
     p.add_argument("--rounds",type=int,default=120)
+    p.add_argument("--trace", action="store_true")
     p.add_argument("--reverse",action="store_true")
     p.add_argument("--current-only",action="store_true")
     p.add_argument("--out",type=Path,default=ROOT/"out/background")
@@ -318,6 +322,6 @@ if __name__ == "__main__":
         p.error("choose 1..120 rounds and standard sizes")
     a.out.mkdir(parents=True,exist_ok=True)
     baseline = nullcontext(None) if a.current_only else previous_binary(a.sdk)
-    with test_binary(a.sdk,False) as build, baseline as prior:
+    with test_binary(a.sdk,False,trace=a.trace) as build, baseline as prior:
         for size in a.sizes:
-            measure(build/"release/table-probe",prior,size,a.rounds,a.out,a.reverse)
+            measure(build/"release/table-probe",prior,size,a.rounds,a.out,a.reverse,a.trace)

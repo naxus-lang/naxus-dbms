@@ -482,6 +482,34 @@ python3 -B bulk/latency_history.py
 
 専用の一時クラスタを使用します。macOS の `disk0` 全体の読み書きも計時の外で取得します。並行書込の条件では、一時ファイルに 32 MiB を 50 回書いて毎回同期します。[全順序の追試](bulk/latency_history.py)は、SDK を指定すると 10 万件から全 54 系列を測定し、省略すると集計のみ行います。実測値と集計は `bulk/out/latency-*` に保存します。通常の比較やビルドを並行させないでください。
 
+### 多段索引の WAL と並行書き戻し
+
+[比較結果と再実行手順](../naxus-docs/development/dbms/tree-wal.md)・[設計案](../naxus-docs/adr/dbms/0017-tree-wal.md)
+
+`kv-bulk wal` は専用の `load-split` 形式の表を 1 プロセスで占有します。実験用ディレクトリに限って使用してください。初回起動後の `wal.d`、`tree.nxb` と `nodes.*` は一組です。`wal.d` の存在する表を従来の CLI で開くと 9 を返します。自動回収形式、同時書き込み、電源断、実装版をまたぐ再生は検証範囲外です。
+
+- 標準入力に 1 バイトの数値で命令を渡します。3 は全件、4 は範囲検索、6・7・8 は挿入・更新・削除、9 は書き戻し完了待ちです。4 と 6〜8 は作業ディレクトリの `batch` に通常のバイナリ COPY を用意し、完了まで変更しません。EOF で開始済みの作業を待って終了します。残りの確定取引は再起動時に再生します。
+- 起動・命令完了・書き戻し結果を標準エラーの JSON 行で返します。命令への応答は `mode` で識別します。検索結果は標準出力のバイナリ COPY です。途中エラーでは終了コードと正常応答の有無を確認し、未完の検索出力は破棄します。
+- [Naxus の処理](bulk/src/main.nx)は通常更新と復旧の両方で同じキー検査、木の更新、分割を実行します。[ファイル処理](bulk/tree-wal.h)は取引の入力を同期し、変更した本文とノードを 2 世代で保持します。追記またはログが 32 MiB に達した世代を保存します。各追記領域の上限は 128 MiB です。
+
+```sh
+py=.work/layout312/bin/python
+mkdir -p bulk/out/reports
+"$py" -B bulk/build.py .work/sdk
+"$py" -B bulk/check_tree_wal.py .work/sdk
+"$py" -B bulk/compare_tree_wal.py
+"$py" -B bulk/burst_tree_wal.py
+"$py" -B bulk/report_tree_wal.py bulk/out bulk/out/reports
+"$py" -B bulk/tree_pg_control.py bulk/out/reports
+"$py" -B bulk/trace_flush.py .work/sdk
+"$py" -B bulk/trace_flush.py --report bulk/out/reports
+"$py" -B bulk/burst_tree_wal.py --warm-index --sizes 10000000
+"$py" -B bulk/report_prefetch.py bulk/out bulk/out/reports
+"$py" -B bulk/tree_wal_control.py bulk/out/reports
+```
+
+[3 方式の比較](bulk/compare_tree_wal.py)は規模ごとに異なる順序で 2 巡し、取引ごとに全変更キーを読み返します。[連続試験](bulk/burst_tree_wal.py)は途中の検算を除いて WAL 版だけを測り、再起動後に全行を検査します。[集計](bulk/report_tree_wal.py)は両方の 3 規模が必要です。追加の `--warm-index` は、初期の索引領域を先に読み、[先読み時間を含む比較](bulk/report_prefetch.py)に使います。[PostgreSQL 単独の対照試験](bulk/tree_pg_control.py)は 1,000 万件の 2 巡の設定を比較時の JSON と照合します。[WAL 単独の対照試験](bulk/tree_wal_control.py)も同じく変更のたびに対象キーを検算します。[自動回収版の診断](bulk/trace_flush.py)は最後の書き込みを 4 工程に分けて `bulk/out/flush.csv` に出力します。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
@@ -626,6 +654,8 @@ python3.12 -m venv .work/layout312
 - [publication_cost.py](probes/table/publication_cost.py) は別の計測用ビルドで、3 規模で通常測定と同じ順序・同じ対象に対して Naxus の変更処理を再実行します。予熱 2 巡と測定 24 巡の結果から、試行別に `out/phase-samples-件数.csv`、各工程の平均を `out/phase-cost.csv` に出力します。
 
 ### WAL 先行同期と変更ページの並行書き戻し
+
+[固定長表の遅延診断](../naxus-docs/development/dbms/tree-wal.md#固定長表の更新と復旧)には `wal_probe.py --trace` を使用します。[診断用の時計](probes/table/trace.h)はこのビルドだけに含まれます。診断用の `NT_TOUCH=1` で、入力の検査前に対象の ID・点数・公開状態を読みます。先読みも取引の計測区間に入ります。[集計](probes/table/report_trace.py)は各工程と再起動時の内訳を別々の CSV に出力します。
 
 [比較結果](../naxus-docs/development/dbms/background-checkpoint.md)と[保存・再開手順の設計](../naxus-docs/adr/dbms/0016-background-checkpoint.md)を参照してください。前節と同じ macOS の SDK・仮想環境・ローカル PostgreSQL を使います。[初版](../naxus-docs/development/dbms/table-wal.md)の比較用にコミット `53ba8db` がローカル履歴に必要です。スクリプトはこの版のソースを `git show` で一時ディレクトリに取り出し、同じ SDK でビルドします。
 

@@ -22,11 +22,13 @@ def eq(actual, expected):
         raise ValueError((actual, expected))
 
 
-def build(sdk, project=ROOT, faults=False, profile=False):
+def build(sdk, project=ROOT, faults=False, profile=False, trace=False):
     nx = sdk.resolve()/"bin/naxus"
     with TemporaryDirectory() as d:
         obj = Path(d)/"io.o"
         defines = ["-DNX_TABLE_FAULTS"] if faults else []
+        if trace:
+            defines.append("-DNX_TABLE_TRACE")
         if profile:
             defines.append("-DNX_TABLE_PROFILE")
         sp.run(["cc", *defines, "-std=c11", "-D_DARWIN_C_SOURCE", "-O3", "-Wall", "-Wextra",

@@ -2,13 +2,29 @@ import { Process } from '@naxus/process/process';
 import { EditTree } from './edit-tree.nx';
 import { BulkTree } from './bulk-tree.nx';
 import { TreeReader } from './tree-reader.nx';
-import { bk_open } from './io-ffi.nx';
+import { bk_open, bk_wal_open, bk_wal_next } from './io-ffi.nx';
 
 class App {
   constructor(private process: Process, private tree: BulkTree, private reader: TreeReader, private edits: EditTree) {}
+  // Both redo and foreground mutations take the same validated tree path.
+  serve(): double {
+    let status = int(bk_wal_open());
+    if (status != 0) { return double(status); }
+    let mode = int(bk_wal_next());
+    for (; mode > 0; ) {
+      let code = 0.0;
+      if (mode >= 6) { code = this.edits.apply(mode); }
+      else { code = this.reader.read(mode); }
+      if (code != 0.0) { return code; }
+      mode = int(bk_wal_next());
+    }
+    return 0.0;
+  }
+
   run() {
     let args = this.process.args();
     if (args.length() != 1) { return 1.0; }
+    if (args[0] == "wal") { return this.serve(); }
     let mode = 0;
     if (args[0] == "load-reuse") { return this.tree.createSplit(11); }
     if (args[0] == "replace-reuse") { return this.tree.createSplit(12); }

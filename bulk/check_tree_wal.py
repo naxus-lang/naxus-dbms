@@ -1,0 +1,121 @@
+"""Crash, corruption and differential checks of the persistent multilevel index."""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess as sp
+import sys
+from tempfile import TemporaryDirectory
+
+from build import ROOT, build
+from check_bulk import pack, require
+
+KILLS = ("wal-half", "wal-sync", "wal-written", "wal-data", "head", "ready",
+         "renamed", "published", "wal-reset")
+
+
+def key(i):
+    return i.to_bytes(8,"big")
+
+
+def verify(exe, root):
+    model = {key(i*2): b"x" for i in range(20000)}
+    def run(commands, code=0, rows=None, kill=None, command="wal"):
+        if rows is not None:
+            (root/"batch").write_bytes(pack(rows))
+        env = os.environ.copy()
+        if kill:
+            env["NX_BULK_KILL"] = kill
+            code = -signal.SIGKILL
+        p = sp.run([exe,command], input=bytes(commands), cwd=root, env=env,
+                   capture_output=True, timeout=30)
+        require(p.returncode == code, (commands, code, p.returncode, p.stderr[:500]))
+        return p
+    def scan(cmd=(3,)):
+        p = run(cmd)
+        require(p.stdout == pack(sorted(model.items())), ("scan", cmd))
+        return [json.loads(s) for s in p.stderr.splitlines() if b'"mode":3,' in s][0]
+
+    # Starting the WAL on legacy or reclaiming formats must fail closed.
+    for cmd in ("load","replace-reuse"):
+        run(pack([]),command=cmd)
+        run([],2)
+        require(not (root/"wal.d").exists(), "unsupported tree converted")
+    run(pack(sorted(model.items())), command="replace-split")
+    require(scan()["levels"] == 3, "height")
+    for command in ("update","replace","scan","select","append"):
+        run([], 9, command=command)
+    for i, point in enumerate(KILLS):
+        rows = [(key(i*2+1), b"y"*512)]
+        run([6,9], rows=rows, kill=point)
+        if point != "wal-half":
+            model.update(rows)
+        scan()
+        scan([9,3])
+    for code, mode, rows in [(5,6,[(key(1),b""),(key(2),b"x")]),
+                             (11,7,[(key(0),b"x"),(key(50001),b"y")]),
+                             (11,8,[(key(0),b""),(key(50001),b"")])]:
+        run([mode], code, rows)
+        scan()
+    # The second acknowledged transaction depends on a still-frozen root.
+    (root/"batch").write_bytes(pack([(key(100),b"first")]))
+    with sp.Popen([exe,"wal"],cwd=root,stdin=sp.PIPE,stderr=sp.PIPE,stdout=sp.DEVNULL,
+                  env=dict(os.environ,NX_BULK_HOLD="1")) as p:
+        try:
+            require("ready" in json.loads(p.stderr.readline()), "startup")
+            run([],9)
+            for value in (b"first",b"second"):
+                (root/"batch").write_bytes(pack([(key(100),value)]))
+                p.stdin.write(bytes([7]))
+                p.stdin.flush()
+                require(json.loads(p.stderr.readline())["mode"]==7, "ack")
+        finally:
+            p.kill()
+    model[key(100)] = b"second"
+    scan()
+    scan([9,3])
+    selection = run([4], rows=[(key(100),key(500))])
+    require(selection.stdout == pack(sorted((k,v) for k,v in model.items()
+                                             if key(100)<=k<=key(500))), "range")
+    run([8],rows=[(key(2),b""),(key(100),b"")])
+    del model[key(2)], model[key(100)]
+    scan()
+    log = next(x for x in (root/"wal.d").iterdir() if x.stat().st_size)
+    saved = log.read_bytes()
+    for pos in (0,32,47,49,-1):
+        damaged = bytearray(saved)
+        damaged[pos] ^= 1
+        log.write_bytes(damaged)
+        run([],2)
+    # Loss of a later record must preserve earlier complete transactions.
+    log.write_bytes(saved + b"NWL")
+    scan()
+    require(log.read_bytes()==saved,"torn header")
+    run([7],rows=[(key(400),b"z"*65536)])
+    model[key(400)] = b"z"*65536
+    scan()
+    second = log.read_bytes()[len(saved):]
+    require(second[:4]==b"NWL1","second record")
+    for corrupted in (second, saved+saved, second+saved):
+        log.write_bytes(corrupted)
+        run([],2)
+    log.write_bytes(saved+second)
+    scan([9,3])
+    scan()
+
+
+def main(sdk):
+    with TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        shutil.copyfile(ROOT/"naxus.toml",project/"naxus.toml")
+        shutil.copytree(ROOT/"src",project/"src")
+        build(sdk, project=project, faults=True)
+        for profile in ("debug","release"):
+            with TemporaryDirectory(dir=project) as path:
+                verify(project/"out"/profile/"kv-bulk", Path(path))
+            print(profile, "WAL kill x9, two-segment loss of process, conflicts, CRC, range, scans OK")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

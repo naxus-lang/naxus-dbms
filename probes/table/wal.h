@@ -54,6 +54,9 @@ static void write_all(int dest, const void *p, size_t len) {
 }
 
 void nt_owner(void) {
+#ifdef NX_TABLE_TRACE
+    boot_start = ticks();
+#endif
     owner = open(".", O_RDONLY | O_DIRECTORY);
     if (owner < 0 || flock(owner, LOCK_EX | LOCK_NB)) fail("wal owner");
 }
@@ -92,11 +95,17 @@ U nt_replay(void) {
         log_size = replay_at;
     }
     replaying = 0;
+#ifdef NX_TABLE_TRACE
+    replay_end = ticks();
+#endif
     return 0;
 }
 
 U nt_batch(void) {
     if (owner < 0) return nt_field();
+#ifdef NX_TABLE_TRACE
+    tracing();
+#endif
     if (!replaying) {
         memset(&tx, 0, sizeof tx);
         tx.length = nt_field();
@@ -113,6 +122,21 @@ U nt_batch(void) {
         }
     }
     input_at = 0;
+#ifdef NX_TABLE_TRACE
+    active->seq = tx.seq;
+    active->replay = replaying;
+    active->input = ticks();
+    if (getenv("NT_TOUCH")) {
+        U step = meta[2] ? 1 : 8 + meta[3]*(TEXT/4);
+        U pitch = meta[2] ? meta[1] : 1;
+        for (U i=0; i<tx.length; ++i) {
+            U r = tx.changes[i].id-1;
+            if (r >= meta[1]) fail("trace row");
+            for (U j=0; j<3; ++j) (void)((volatile uint32_t *)data)[r*step+j*pitch];
+        }
+    }
+    active->warm = ticks();
+#endif
     return tx.length;
 }
 
@@ -136,6 +160,9 @@ U nt_overlay(U r) {
 // Called only after the Naxus merge has validated every key. The low byte
 // stores score+1, the remaining bits hold the new state including tombstones.
 void nt_commit(void) {
+#ifdef NX_TABLE_TRACE
+    active->validated = ticks();
+#endif
     if (input_at != tx.length*3) fail("incomplete transaction");
     U needed = 0, distinct = 0, last_page = slots;
     for (U i = 0; i < tx.length; ++i) {
@@ -163,6 +190,9 @@ void nt_commit(void) {
         }
         if (flushing && !worker_done()) ++concurrent;
         tx.check = digest(&tx, offsetof(Record, check));
+#ifdef NX_TABLE_TRACE
+        active->prepared = ticks();
+#endif
 #ifdef NX_TABLE_FAULTS
         write_all(log_fd, &tx, sizeof tx/2);
         fault("log-half");
@@ -171,7 +201,13 @@ void nt_commit(void) {
         write_all(log_fd, &tx, sizeof tx);
 #endif
         log_size += sizeof tx;
+#ifdef NX_TABLE_TRACE
+        active->appended = ticks();
+#endif
         if (fsync(log_fd)) fail("sync log");
+#ifdef NX_TABLE_TRACE
+        active->synced = ticks();
+#endif
         fault("log-sync");
     } else ++replayed;
     for (U i = 0; i < tx.length; ++i) {
@@ -204,6 +240,9 @@ void nt_commit(void) {
     used = 0;
     seq = tx.seq;
     if (!replaying) fault("log-apply");
+#ifdef NX_TABLE_TRACE
+    finish_trace();
+#endif
 }
 
 // Sum one run at a time. Unmodified pages need no per-row overlay lookup.
@@ -237,6 +276,9 @@ U nt_span(U first, U end) {
 
 void nt_shutdown(void) {
     nt_drain();
+#ifdef NX_TABLE_TRACE
+    dump_trace();
+#endif
     free(frames);
     free(arena);
     free(available);

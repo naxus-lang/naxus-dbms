@@ -102,6 +102,9 @@ void nt_seal(void) {
 }
 
 #include "publish.h"
+#ifdef NX_TABLE_TRACE
+    #include "trace.h"
+#endif
 U nt_now(void);
 void nt_print(U x);
 #include "wal.h"
@@ -143,6 +146,21 @@ U nt_wide(void) { return meta[3]; }
 
 U nt_get(U p) {
     if (p >= words) fail("read");
+#ifdef NX_TABLE_TRACE
+    if (active) {
+        U a = ticks();
+        U value = ((volatile uint32_t *)data)[p];
+        U ns = ticks()-a;
+        if (p >= words-meta[1]) {
+            active->keys += ns;
+            if (ns > active->max_key) active->max_key = ns;
+        } else {
+            active->rows += ns;
+            if (ns > active->max_row) active->max_row = ns;
+        }
+        return value;
+    }
+#endif
 #ifdef NX_TABLE_PROFILE
     if (directory >= 0) {
         U start = nt_now();

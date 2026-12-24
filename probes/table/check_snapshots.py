@@ -18,13 +18,13 @@ MIXED = [(1, 1, 0), (17, 1, 7), (1000, 0, 8), (2000, 1, 62), (3000, 2, 0), (4097
 
 
 @contextmanager
-def test_binary(sdk, faults, profile=False):
+def test_binary(sdk, faults, profile=False, trace=False):
     with TemporaryDirectory() as tmp:
         project = Path(tmp)
-        for f in ("naxus.toml", "io.c", "publish.h", "wal.h", "checkpoint.h"):
+        for f in ("naxus.toml", "io.c", "publish.h", "wal.h", "checkpoint.h", "trace.h"):
             shutil.copy(ROOT/f, project/f)
         shutil.copytree(ROOT/"src", project/"src")
-        build(sdk, project, faults, profile)
+        build(sdk, project, faults, profile, trace)
         yield project/"out"
 
 

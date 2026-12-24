@@ -4,6 +4,7 @@ static struct {
     U start_cpu, load_start, map_time, opened, resume_start, dir_start, resumed;
     U first_node, reads_ns, body_io, index_io, pwrites, before_end_cpu;
     U data_start, data_end, data_cpu, head_begin, head_end, head_cpu;
+    U group_end, run_end, buffer_end;
     U dir_cpu, map_write, map_merge;
 } lat;
 
@@ -58,6 +59,10 @@ static void trace_edit(U end) {
     FIELD(index_io, lat.index_io);
     FIELD(index_other, other);
     FIELD(flush, flushed_at-ready_at);
+    FIELD(last_group, lat.group_end-ready_at);
+    FIELD(last_run, lat.run_end-lat.group_end);
+    FIELD(fflush, lat.buffer_end-lat.run_end);
+    FIELD(resize, flushed_at-lat.buffer_end);
     FIELD(data_sync, data_sync);
     FIELD(data_close, synced_at-flushed_at-data_sync);
     FIELD(free_merge, lat.map_merge);

@@ -112,9 +112,15 @@ void nt_boot(void) {
     available = allocate(limit*sizeof *available);
     for (U k = 0; k < limit; ++k) available[free_count++] = &arena[k];
     open_pages();
+#ifdef NX_TABLE_TRACE
+    pages_end = ticks();
+#endif
     log_fd = open("table.wal", O_RDWR | O_APPEND | O_NOFOLLOW | (live->head.magic ? 0 : O_CREAT), 0600);
     if (log_fd < 0 || fstat(log_fd,&st) || !S_ISREG(st.st_mode) || fsync(owner)) fail("wal open");
     log_size = st.st_size;
+#ifdef NX_TABLE_TRACE
+    log_open = ticks();
+#endif
 }
 
 static int scratch(const char *path) {

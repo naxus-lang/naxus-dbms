@@ -350,10 +350,17 @@ static int create_nodes(int legacy) {
     return fd;
 }
 
+// A WAL tree can have a newer root than the last on-disk checkpoint.
+static int has_log(void) {
+    struct stat st;
+    return !lstat("wal.d",&st) || errno != ENOENT;
+}
+
 U bk_open(U mode) {
     start = nanos();
     TRACE(lat.start_cpu = thread_cpu());
     if (mode == 3 || mode == 4) {
+        if (has_log()) return 9;
         int err = snapshot(0);
         if (err) return err;
         if (setvbuf(stdout, (char *)output, _IOFBF, CHUNK)) return 7;
@@ -363,6 +370,7 @@ U bk_open(U mode) {
     if (dir < 0) return 7;
     if (flock(dir, LOCK_EX|LOCK_NB)) return errno == EWOULDBLOCK ? 9 : 7;
     struct stat st;
+    if (has_log()) return 9;
     if (lstat("tree.nxb", &st) == 0) {
         if (mode == 1 || !S_ISREG(st.st_mode)) return 10;
     } else if (errno != ENOENT || mode != 1) return 7;
@@ -395,7 +403,9 @@ U bk_open(U mode) {
 void bk_managed(void) { recycling = 1; }
 U bk_reuse(void) { return recycling; }
 U bk_size(void) { return recycling ? committed+FOOT : size; }
+static int wal_enabled;
 U bk_resume(void) {
+    if (wal_enabled) return 0;
     TRACE(lat.resume_start = nanos());
     // Edits continue to pread old pages while appending new ones.
     if (!sink || store < 0) return 7;
@@ -416,12 +426,13 @@ U bk_resume(void) {
     return 0;
 }
 
-static int publish(void) {
+static int publish(U limit) {
     unsigned char b[HEAD] = {'N','X','H','1'};
     pack(b+4,8,token);
-    pack(b+12,8,size);
-    pack(b+20,8,~size);
+    pack(b+12,8,limit);
+    pack(b+20,8,~limit);
     pack(b+28,4,crc32(0,b,28));
+    memcpy(temp, ".bulk.XXXXXX", sizeof temp);
     int h = mkstemp(temp);
     if (h < 0) return 7;
     pending = 1;
@@ -451,6 +462,8 @@ static int publish(void) {
     return 0;
 }
 
+#include "tree-wal.h"
+
 U bk_need(U n) {
     if (n > CAP) exit(2);
     if (end-begin < n) {
@@ -458,7 +471,7 @@ U bk_need(U n) {
         end -= begin;
         begin = 0;
         while (end < n) {
-            ssize_t k = read(input_fd, input+end, CHUNK);
+            ssize_t k = wal_enabled ? wal_input(input+end) : read(input_fd, input+end, CHUNK);
             if (k < 0 && errno == EINTR) continue;
             if (k < 0) exit(7);
             if (!k) break;
@@ -525,6 +538,7 @@ U bk_extent(U s, U bytes, U reserve, U together) {
         return size;
     }
     if (reserve > bytes) memset(ptr(s,bytes,reserve-bytes),0,reserve-bytes);
+    if (wal_enabled) return wal_stage(data,reserve);
     U pos = together && group_enabled ? group_write(data,reserve) : allocate(data,reserve);
 #ifdef NX_PROFILE
     write_time += nanos()-t;
@@ -533,6 +547,8 @@ U bk_extent(U s, U bytes, U reserve, U together) {
 }
 U bk_write(U s, U bytes) { return bk_extent(s,bytes,bytes,0); }
 static void fetch(unsigned char *data, U offset, U bytes) {
+    if (wal_enabled) bytes = wal_overlay(data,offset,bytes);
+    U t = wal_enabled && bytes ? wal_clock() : 0;
     for (U p=0; p<bytes;) {
         ssize_t n = pread(store, data+p, bytes-p, (off_t)(offset+p));
         if (n < 0 && errno == EINTR) continue;
@@ -540,6 +556,7 @@ static void fetch(unsigned char *data, U offset, U bytes) {
         if (!n) exit(2);
         p += n;
     }
+    if (t) wal_read_time(wal_clock()-t);
 }
 U bk_read(U s, U offset, U bytes) {
     TRACE(if (lat.resumed && !lat.first_node) lat.first_node = nanos());
@@ -583,14 +600,18 @@ void bk_out(U s, U at, U n) {
     if (fwrite(ptr(s,at,n),1,n,stdout) != n) exit(7);
 }
 U bk_end(U rows, U height, U leaves, U blocks) {
+    if (wal_enabled) return wal_end(rows,height);
     if (sink) {
         if (store >= 0 && close(store)) return 7;
         ready_at = nanos();
         TRACE(lat.before_end_cpu = thread_cpu());
         MARK(encoded);
         flush_group();
+        TRACE(lat.group_end = nanos());
         flush_run();
+        TRACE(lat.run_end = nanos());
         if (fflush(sink)) return 7;
+        TRACE(lat.buffer_end = nanos());
         if (group_enabled && ftruncate(fileno(sink),(off_t)size)) return 7;
         flushed_at = nanos();
         MARK(flushed);
@@ -599,7 +620,7 @@ U bk_end(U rows, U height, U leaves, U blocks) {
         synced_at = nanos();
         MARK(synced);
         boundary("data");
-        int err = publish();
+        int err = publish(size);
         if (err) return err;
     } else if (fflush(stdout) || close(store)) return 7;
 #ifdef NX_PROFILE
