@@ -1,4 +1,5 @@
 """Crash only a new, isolated PostgreSQL container. No connection to the lab."""
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -112,9 +113,12 @@ def run(cid, old, new):
     return dict(settings=settings.decode().splitlines(), cycles=3, kills=6, bytes=[len(old), len(new)])
 
 
-def main():
-    old, new = native()
-    image = json.loads(docker("image", "inspect", "postgres:19").stdout)[0]
+@contextmanager
+def isolated():
+    inspected = docker("image", "inspect", DIGEST, check=False)
+    if inspected.returncode != 0:
+        inspected = docker("image", "inspect", "postgres:19")
+    image = json.loads(inspected.stdout)[0]
     require(DIGEST == image["Id"] or "postgres@"+DIGEST in image["RepoDigests"], "expected pinned lab image")
     # No host ports, bind mounts, external networks, names or shared volumes.
     env = dict(os.environ, POSTGRES_PASSWORD=secrets.token_hex(24))
@@ -123,11 +127,17 @@ def main():
                            image["Id"]], env=env, timeout=60).decode().strip()
     require(re.fullmatch("[0-9a-f]{64}", cid), "expected fresh container ID")
     try:
-        result = run(cid, old, new)
-        (ROOT/"out/postgres.json").write_text(json.dumps(dict(image=DIGEST, **result), indent=2)+"\n")
+        yield cid
     finally:
         docker("rm", "-fv", cid)
         print("isolated container and anonymous volume removed")
+
+
+def main():
+    old, new = native()
+    with isolated() as cid:
+        result = run(cid, old, new)
+        (ROOT/"out/postgres.json").write_text(json.dumps(dict(image=DIGEST, **result), indent=2)+"\n")
 
 
 if __name__ == "__main__":

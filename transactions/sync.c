@@ -1,5 +1,5 @@
-// One invocation owns the store directory until process exit. Only generated
-// relative names cross this boundary. The SDK owns the actual data writes.
+// Locks are on the stable store directory, never on the replaced CURRENT.
+// Only generated relative names cross this boundary. The SDK owns data I/O.
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +20,12 @@ static int event(const char *name, const char *path) {
     ++count;
     fprintf(stderr, "@%d %s %s\n", count, name, path);
     fflush(stderr);
+    static int paused;
+    const char *pause_at = getenv("TX_PAUSE");
+    if (!paused && pause_at && !strcmp(pause_at, name)) {
+        paused = 1;
+        raise(SIGSTOP);
+    }
     const char *stop = getenv("TX_KILL");
     if (stop && atoi(stop) == count) raise(SIGKILL);
     const char *fail = getenv("TX_FAIL");
@@ -47,7 +53,18 @@ static void filename(char path[48], int generation, int slot) {
     else snprintf(path, 48, "g%d/p%d", generation, slot);
 }
 
+// A process runs one command. Reservations explicitly release the lock.
+// Publication and error paths hold it to process exit.
+static int owner = -1;
+
+int tx_unlock(void) {
+    int fd = owner;
+    owner = -1;
+    return close(fd) == 0 ? 0 : 7;
+}
+
 int tx_lock(int empty) {
+    if (owner >= 0) return 7;
     int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return 7;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -55,7 +72,7 @@ int tx_lock(int empty) {
         close(fd);
         return status;
     }
-    // fd stays open across every subsequent step, including error handling.
+    owner = fd;
     event("locked", ".");
     if (!empty) return 0;
     DIR *dir = opendir(".");

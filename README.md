@@ -1,6 +1,6 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。M29.3 で単一書き手の一括確定とプロセス強制終了後の復旧を試作しました。M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。サーバーと複数クライアントの並行実行は未実装です。
+Naxus 製 DBMS の開発用リポジトリです。M29.4 で、同じ保存先を開く複数のプロセスから、読み取り中の世代の維持、複数の書き手の競合、1 行の条件付き更新を検証しました。M29.3 の確定と復旧、M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。サーバーは未実装です。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
@@ -291,6 +291,66 @@ python3 -B transactions/measure.py --report
 - 終了値 8 または強制終了で確定の成否が分からないときは `recover` と `scan` で確認します。失敗した初期化で `CURRENT` が作られていない場合は、内容を保全し、別の空ディレクトリでやり直します。
 - `g*` と `pending.*` の残存ファイルは自動回収しません。途中世代が確定後も必要な葉を持ちます。DB 内で `page-*` コマンドを併用したり、個別の世代を削除したりしないでください。
 
+## M29.4 並行読込と更新競合
+
+[M29.4 の検証結果と PostgreSQL との比較](../naxus-docs/development/dbms/concurrency.md)に、読み取りの分離、更新の前提、再試行の回数と費用をまとめています。既存の `apply`、`scan`、`recover` は引き続きコマンド全体を排他制御します。新しいコマンドは同じ `kv-tx` に含まれます。
+
+| コマンド | 動作 |
+|---|---|
+| `view 操作...` | 開始時に `CURRENT` を一度だけ読み、同じ世代で `scan 出力先` と `get キー 出力先` を 1 回以上実行します。成功時に読み取った世代番号を表示します。 |
+| `commit 期待世代 操作...` | `apply` と同じ更新を、ほかの書き手と並行して準備します。世代ディレクトリの予約時と、公開直前の照合から最終同期まで排他ロックを取得します。 |
+| `replace-if キー 期待値 新しい値` | 排他ロックを取得して、現在の値が期待値とバイト単位で一致する場合だけ 1 行を置き換えます。ほかのキーの変更や、値が変化して元に戻った履歴は検出しません。 |
+
+キー・値・期待値にはファイルのパスを指定します。DB の外に置き、コマンド完了まで内容を固定します。`view` の各出力先は新規パスを指定します。途中失敗時は先に作成された出力も破棄してください。更新は終了値 0 で成功し、公開した世代番号を表示します。
+
+- 読み取りと更新の判断を対応させるには、同じ `view` で必要な全項目を取得し、そこで得た世代を `apply` または `commit` に指定します。他の行の状態に依存する更新に `replace-if` は使えません。
+- 終了値 9 はロック競合、10 は世代または期待値の不一致です。更新を再試行する場合は読み取りからやり直し、更新内容を再計算します。終了値 8 や応答がなかった場合は、先に復旧して結果を確認してください。
+- `view` は更新時のロックを取得しません。読み取り中のファイルは旧世代を残すことで維持します。失敗した書き手が残したファイルも含め、自動回収は未実装です。
+
+### 実行順を制御した試験と負荷測定
+
+M29.3 と同じ環境でリポジトリ直下から実行します。PostgreSQL の試験だけ Docker が必要です。比較基盤と同じローカルイメージを使い、使い捨てコンテナに 3 接続します。試験終了時にコンテナと専用の匿名ボリュームを削除します。
+
+```sh
+python3 -B transactions/build.py .work/sdk --faults
+python3 -B transactions/check_tx.py
+python3 -B transactions/check_concurrency.py
+python3 -B transactions/check_concurrency_pg.py
+python3 -B transactions/measure_concurrency.py
+python3 -B transactions/measure_concurrency.py --report
+```
+
+[並行試験](transactions/check_concurrency.py)は試験専用版を指定位置で一時停止し、別プロセスの完了を確認して再開します。[PostgreSQL 試験](transactions/check_concurrency_pg.py)は 3 つの分離レベルで読み取り、更新、削除を検証します。[負荷測定](transactions/measure_concurrency.py)は通常の Release 版で実行し、すべての読取結果と成功した更新の履歴を照合します。出力先は `transactions/out/` の `concurrency.json`、`concurrency-pg.json`、`concurrency-load.json` です。`--report` は保存した履歴を再検査して集計します。
+
+### 古い世代での更新を拒否する例
+
+M29.1.2 と M29.4 のビルド後に実行します。
+
+```sh
+(
+    set -eu
+    copy="$PWD/codec/out/release/kv-copy"
+    tx="$PWD/transactions/out/release/kv-tx"
+    work=$(mktemp -d)
+    printf '%s\n' "$work"
+    mkdir "$work/db"
+    cd "$work/db"
+    printf a > ../a
+    printf b > ../b
+    printf old > ../old
+    printf new > ../new
+    "$copy" save ../initial ../a ../old ../b ../old
+    "$tx" init 4096 ../initial
+    gen=$("$tx" view get ../a ../before-a get ../b ../before-b)
+    "$tx" commit "$gen" replace ../a ../new
+    if "$tx" commit "$gen" replace ../b ../new; then exit 1; else test "$?" -eq 10; fi
+    "$tx" replace-if ../b ../before-b ../new
+    "$tx" view scan ../result
+    "$copy" save ../expected ../a ../new ../b ../new
+    cmp ../expected ../result
+)
+```
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
@@ -426,4 +486,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.4 では、[M29.3 の確定と復旧](../naxus-docs/development/dbms/recovery.md)を前提に、読み手が参照中の世代の保護と、複数の書き手が競合した場合の動作を検証します。
+M29.5 では、[M29.4 の並行実行](../naxus-docs/development/dbms/concurrency.md)を踏まえ、記事のデータ型・制約、登録、条件検索、並べ替え、更新、削除と実行計画を検証します。

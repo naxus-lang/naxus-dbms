@@ -2,6 +2,7 @@
 // coordinates for generated names. A slot of -1 is root, -2 directory,
 // -3 pending marker. Generation 0 identifies the store directory.
 extern "C" function tx_lock(empty: CInt): CInt;
+extern "C" function tx_unlock(): CInt;
 extern "C" function tx_exists(generation: CInt, slot: CInt): CInt;
 extern "C" function tx_sync(generation: CInt, slot: CInt): CInt;
 extern "C" function tx_publish(generation: CInt): CInt;
