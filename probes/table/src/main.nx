@@ -1,5 +1,5 @@
 import { Process } from '@naxus/process/process';
-import { nt_open, nt_column, nt_wide, nt_get, nt_put, nt_text, nt_close, nt_sync, nt_now, nt_next, nt_print, nt_done, nt_index, nt_score, nt_add, nt_seal, nt_begin, nt_id, nt_changed, nt_field, nt_publish } from './io.nx';
+import { nt_open, nt_column, nt_wide, nt_get, nt_put, nt_text, nt_close, nt_sync, nt_now, nt_next, nt_print, nt_done, nt_index, nt_score, nt_add, nt_seal, nt_begin, nt_id, nt_changed, nt_field, nt_publish, nt_owner, nt_boot, nt_replay, nt_batch, nt_change, nt_overlay, nt_commit, nt_flush, nt_join, nt_flushed, nt_stats, nt_shutdown } from './io.nx';
 
 class App {
   constructor(private process: Process) {}
@@ -87,17 +87,17 @@ class App {
 
   // Ordered, distinct replacements. State 2 tombstones the logical row.
   // Merge the changed keys into the old covering index in a single pass.
-  edit(n: int, width: int, step: int, pitch: int): boolean {
-    let length = int(nt_field());
+  edit(n: int, width: int, step: int, pitch: int, wal: boolean): boolean {
+    let length = int(nt_batch());
     if (length < 1) { return false; }
     if (length > 4096) { return false; }
     let count = int(nt_index()) - 1;
     let cursor = 0;
     let prev = 0;
     for (let k = 0; k < length; k = k + 1) {
-      let id = int(nt_field());
-      let state = int(nt_field());
-      let score = int(nt_field());
+      let id = int(nt_change());
+      let state = int(nt_change());
+      let score = int(nt_change());
       if (id <= prev) { return false; }
       if (state > 2) { return false; }
       if (score >= 97) { return false; }
@@ -108,7 +108,12 @@ class App {
       if (r >= n) { return false; }
       let p = r * step;
       if (int(nt_get(u64(p))) != id) { return false; }
-      let old = int(nt_get(u64(p + 2 * pitch)));
+      let delta = 0;
+      if (wal) {
+        if (r + 1 != id) { return false; }
+        delta = int(nt_overlay(u64(r)));
+      }
+      let old = this.flag(p, pitch, delta);
       if (old > 1) { return false; }
       if (count >= 0) {
         let copying = cursor < count;
@@ -123,19 +128,140 @@ class App {
         if (cursor < count) { found = int(nt_id(u64(cursor))) == id; }
         if (found) {
           if (old != 1) { return false; }
-          if (int(nt_score(u64(cursor))) != int(nt_get(u64(p + pitch)))) { return false; }
+          if (int(nt_score(u64(cursor))) != this.points(p, pitch, delta)) { return false; }
           cursor = cursor + 1;
         } else { if (old == 1) { return false; } }
         if (state == 1) { nt_add(u64(id), u64(score)); }
       }
-      nt_put(u64(p + pitch), u64(score));
-      nt_put(u64(p + 2 * pitch), u64(state));
+      if (wal == false) {
+        nt_put(u64(p + pitch), u64(score));
+        nt_put(u64(p + 2 * pitch), u64(state));
+      }
       prev = id;
     }
     for (; cursor < count; cursor = cursor + 1) {
       nt_add(nt_id(u64(cursor)), nt_score(u64(cursor)));
     }
-    nt_publish();
+    if (wal) { nt_commit(); } else { nt_publish(); }
+    return true;
+  }
+
+  flag(p: int, pitch: int, delta: int): int {
+    if (delta > 0) { return delta >> 8; }
+    return int(nt_get(u64(p + 2 * pitch)));
+  }
+
+  points(p: int, pitch: int, delta: int): int {
+    if (delta > 0) { return delta % 256 - 1; }
+    return int(nt_get(u64(p + pitch)));
+  }
+
+  // Independent full scan also validates every ID and score of the index.
+  audit(n: int, step: int, pitch: int): boolean {
+    let cursor = 0;
+    let total = 0;
+    let deleted = 0;
+    for (let r = 0; r < n; r = r + 1) {
+      let delta = int(nt_overlay(u64(r)));
+      let state = this.flag(r * step, pitch, delta);
+      if (state == 2) { deleted = deleted + 1; }
+      if (state == 1) {
+        let score = this.points(r * step, pitch, delta);
+        if (int(nt_id(u64(cursor))) != r + 1) { return false; }
+        if (int(nt_score(u64(cursor))) != score) { return false; }
+        total = total + score;
+        cursor = cursor + 1;
+      }
+    }
+    nt_print(u64(deleted));
+    nt_print(u64(cursor));
+    nt_print(u64(total));
+    return cursor + 1 == int(nt_index());
+  }
+
+  walRead(task: int, seed: int, n: int, width: int, step: int, pitch: int): int {
+    if (task == 2) { return this.publicSum(n, step, pitch, false); }
+    let total = 0;
+    if (task == 4) {
+      let first = seed % (n - 999) + 1;
+      let start = this.lower(n, n * width, first);
+      let end = this.lower(n, n * width, first + 1000);
+      if (end - start != 1000) { return -1; }
+      for (let r = start; r < end; r = r + 1) {
+        let delta = int(nt_overlay(u64(r)));
+        if (delta < 512) { total = total + this.points(r * step, pitch, delta); }
+      }
+      return total;
+    }
+    if (task != 5) { return -1; }
+    for (let j = 0; j < 1024; j = j + 1) {
+      let key = (seed + j * 7919) % n + 1;
+      let r = this.lower(n, n * width, key);
+      if (r >= n) { return -1; }
+      let p = r * step;
+      if (int(nt_get(u64(p))) != key) { return -1; }
+      let delta = int(nt_overlay(u64(r)));
+      let state = this.flag(p, pitch, delta);
+      if (state != 2) {
+        total = total + key + this.points(p, pitch, delta) + state;
+        for (let c = 3; c < 8; c = c + 1) {
+          total = total + int(nt_get(u64(p + c * pitch)));
+        }
+      }
+    }
+    return total;
+  }
+
+  serve(n: int, width: int, step: int, pitch: int, begun: int): boolean {
+    nt_boot();
+    for (; int(nt_replay()) == 1; ) {
+      if (this.edit(n, width, step, pitch, true) == false) { return false; }
+    }
+    nt_print(u64(int(nt_now()) - begun));
+    nt_stats();
+    nt_done();
+    let command = int(nt_next());
+    for (; command > 0; ) {
+      let task = command % 10;
+      let start = int(nt_now());
+      if (task == 1) {
+        if (this.edit(n, width, step, pitch, true) == false) { return false; }
+      }
+      if (task == 3) { nt_flush(); }
+      if (task == 6) { nt_join(); }
+      if (task == 7) {
+        if (this.audit(n, step, pitch) == false) { return false; }
+      }
+      if (task == 8) { nt_stats(); }
+      if (task == 9) {
+        let amount = int(nt_field());
+        if (amount > n) { return false; }
+        for (let i = 0; i < amount; i = i + 1) {
+          let row = int(nt_field());
+          if (row < 1) { return false; }
+          if (row > n) { return false; }
+          let delta = int(nt_overlay(u64(row - 1)));
+          nt_print(u64(this.flag((row - 1) * step, pitch, delta)));
+          nt_print(u64(this.points((row - 1) * step, pitch, delta)));
+        }
+      }
+      if (task == 0) { return false; }
+      let reading = task / 2 == 2;
+      if (task == 2) { reading = true; }
+      let result = 0;
+      if (reading) {
+        result = this.walRead(task, command / 10, n, width, step, pitch);
+        if (result < 0) { return false; }
+      }
+      let stop = int(nt_now());
+      nt_print(u64(stop - start));
+      if (reading) { nt_print(u64(result)); }
+      if (command == 12) { nt_print(nt_flushed()); }
+      nt_print(u64(start));
+      nt_done();
+      command = int(nt_next());
+    }
+    nt_shutdown();
     return true;
   }
 
@@ -210,7 +336,7 @@ class App {
     if (make == 0) {
       if (args[0] != "open") {
         if (args[0] != "check") {
-          if (args[0] != "index") { if (args[0] != "edit") { return 1.0; } }
+          if (args[0] != "index") { if (args[0] != "edit") { if (args[0] != "wal") { return 1.0; } } }
         }
       }
     }
@@ -219,13 +345,22 @@ class App {
       begun = int(nt_now());
       nt_begin();
     }
+    if (args[0] == "wal") {
+      begun = int(nt_now());
+      nt_owner();
+    }
     let n = int(nt_open(u64(make)));
     let width = 8 + int(nt_wide()) * 128;
     let step = width;
     let pitch = 1;
     if (int(nt_column()) == 1) { step = 1; pitch = n; }
+    if (args[0] == "wal") {
+      if (this.serve(n, width, step, pitch, begun) == false) { return 8.0; }
+      nt_close();
+      return 0.0;
+    }
     if (args[0] == "edit") {
-      if (this.edit(n, width, step, pitch) == false) { return 6.0; }
+      if (this.edit(n, width, step, pitch, false) == false) { return 6.0; }
       nt_print(u64(int(nt_now()) - begun));
       nt_done();
       return 0.0;

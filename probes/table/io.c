@@ -1,5 +1,5 @@
 // File and clock adapter for the fixed-width table experiment. Private test
-// directory, one process per file. Only the edit command publishes a snapshot.
+// directory, one process per file. The wal command owns a separate log and page image.
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -102,10 +102,15 @@ void nt_seal(void) {
 }
 
 #include "publish.h"
+U nt_now(void);
+void nt_print(U x);
+#include "wal.h"
 
 U nt_open(U create) {
-    fd = open(directory < 0 ? "table.bin" : staging, O_RDWR | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600);
-    if (fd < 0) fail("open");
+    fd = open(directory < 0 ? "table.bin" : staging, (owner < 0 ? O_RDWR : O_RDONLY) | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600);
+    if (fd < 0 || flock(fd, (owner < 0 ? LOCK_SH : LOCK_EX) | LOCK_NB)) fail("open");
+    if (owner < 0 && (!access("table.wal", F_OK) || !access("table.pages", F_OK)))
+        fail("use wal mode");
     if (create) {
         meta[0] = magic;
         meta[1] = option("NT_COUNT", 10000000);
@@ -122,7 +127,7 @@ U nt_open(U create) {
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (U)st.st_size < size ||
         (U)st.st_size > size + sizeof(Footer) + meta[1] * sizeof(Entry)) fail("length");
     mapped = (U)st.st_size;
-    base = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    base = mmap(NULL, mapped, PROT_READ | (owner < 0 ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) fail("mmap");
     data = (uint32_t *)((char *)base + HEADER);
     if (create) memcpy(base, meta, sizeof meta);

@@ -74,14 +74,16 @@ def verify_sql(db, duck, state, public, n):
                 row = fields(i)
                 row[1],row[2] = score,flag
                 want.append(tuple(row+["x"*504+f"{i:08}"]))
-        eq(duck.execute(q).fetchall(), want)
+        if duck is not None:
+            eq(duck.execute(q).fetchall(), want)
         pg = [r.split("|") for r in db.sql(q).splitlines()]
         eq([tuple([*map(int, r[:8]),r[8]]) for r in pg], want)
     q = "select count(*),sum(published),sum(published*score) from articles"
     want = (n-sum(v[0]==2 for v in state.values()), len(public),
             sum(state.get(i, (1, i%97))[1] for i in public))
     eq(db.sql(q), "|".join(map(str,want)))
-    eq(duck.execute(q).fetchone(), want)
+    if duck is not None:
+        eq(duck.execute(q).fetchone(), want)
 
 
 def measure(exe, n, rounds, out):

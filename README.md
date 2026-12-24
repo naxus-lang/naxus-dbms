@@ -625,6 +625,23 @@ python3.12 -m venv .work/layout312
 - [check_snapshots.py](probes/table/check_snapshots.py) は専用ビルドで 6 工程に強制終了を注入し、保持中の読み手・再読込・再更新を検査します。[mutation_probe.py](probes/table/mutation_probe.py) は通常ビルドで 32 件の変更を一括確定し、公開切替、点数の更新、削除を各 120 回測ります。短い試験には `--sizes 100000 --rounds 2 --out probes/table/out/mutation-smoke` を指定できます。[report_changes.py](probes/table/report_changes.py) は標準の 3 規模と試行数の結果を検査して集計します。
 - [publication_cost.py](probes/table/publication_cost.py) は別の計測用ビルドで、3 規模で通常測定と同じ順序・同じ対象に対して Naxus の変更処理を再実行します。予熱 2 巡と測定 24 巡の結果から、試行別に `out/phase-samples-件数.csv`、各工程の平均を `out/phase-cost.csv` に出力します。
 
+### WAL 先行同期と変更ページの書き戻し
+
+[固定長表の WAL 比較](../naxus-docs/development/dbms/table-wal.md)では、同じ部分索引付きの表で読み取りを比較し、32 件ずつ更新します。前節と同じ macOS の開発 SDK、仮想環境、ローカル PostgreSQL を使用します。強制終了用と通常計測用はそれぞれ一時ディレクトリでビルドします。
+
+```sh
+.work/layout312/bin/python -B probes/table/check_wal.py .work/sdk
+.work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk
+.work/layout312/bin/python -B probes/table/report_wal.py times probes/table/out/wal > probes/table/out/wal-times.csv
+.work/layout312/bin/python -B probes/table/report_wal.py costs probes/table/out/wal > probes/table/out/wal-costs.csv
+.work/layout312/bin/python -B probes/table/reopen_wal.py .work/sdk
+```
+
+- [試験サーバー](probes/table/src/main.nx)の `wal` は、専用ディレクトリで作った未編集の部分索引付き表だけに使います。試験中はディレクトリを占有します。[ファイル処理](probes/table/wal.h)は元表を変更せず、同じ場所に `table.wal` と `table.pages` を保持し、書き戻し時に `.pages.next` を使います。元表単独のコピーには変更が含まれません。WAL を開始したディレクトリには旧コマンドを使えません。
+- [check_wal.py](probes/table/check_wal.py) が取引入力、集計、全件検査、再起動、破損、バッファの上限、書き戻しを含む 8 工程での強制終了を確認します。変更ページは標準で 4,096 枚です。上限の試験では `NT_FRAMES=32` に下げます。未反映ログがある表は同じ上限で開きます。
+- [wal_probe.py](probes/table/wal_probe.py) は、PostgreSQL の一時クラスタと行・列の表を各規模で作成し、試行別の CSV と集計照合・実行計画・復旧情報の JSON を出力します。動作確認には `--sizes 100000 --rounds 3 --out probes/table/out/wal-smoke` を指定します。[report_wal.py](probes/table/report_wal.py) は標準の 3 規模、更新各 120 回の結果を検査して集計します。
+- [reopen_wal.py](probes/table/reopen_wal.py) は 1,000 万件の表に同じ更新を再現し、書き戻し前後で各 16 回開きます。
+
 ## 主キー索引を共通にしたファイル配置の比較
 
 次の順で実行します。最後の試験は最初の試験でビルドした Release バイナリを使用します。
