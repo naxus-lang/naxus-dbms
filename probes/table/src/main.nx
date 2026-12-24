@@ -1,5 +1,5 @@
 import { Process } from '@naxus/process/process';
-import { nt_open, nt_column, nt_wide, nt_get, nt_put, nt_text, nt_close, nt_sync, nt_now, nt_next, nt_print, nt_done, nt_index, nt_score, nt_add, nt_seal } from './io.nx';
+import { nt_open, nt_column, nt_wide, nt_get, nt_put, nt_text, nt_close, nt_sync, nt_now, nt_next, nt_print, nt_done, nt_index, nt_score, nt_add, nt_seal, nt_begin, nt_id, nt_changed, nt_field, nt_publish } from './io.nx';
 
 class App {
   constructor(private process: Process) {}
@@ -85,6 +85,60 @@ class App {
     return total;
   }
 
+  // Ordered, distinct replacements. State 2 tombstones the logical row.
+  // Merge the changed keys into the old covering index in a single pass.
+  edit(n: int, width: int, step: int, pitch: int): boolean {
+    let length = int(nt_field());
+    if (length < 1) { return false; }
+    if (length > 4096) { return false; }
+    let count = int(nt_index()) - 1;
+    let cursor = 0;
+    let prev = 0;
+    for (let k = 0; k < length; k = k + 1) {
+      let id = int(nt_field());
+      let state = int(nt_field());
+      let score = int(nt_field());
+      if (id <= prev) { return false; }
+      if (state > 2) { return false; }
+      if (score >= 97) { return false; }
+      if (state == 2) {
+        if (score != 0) { return false; }
+      }
+      let r = this.lower(n, n * width, id);
+      if (r >= n) { return false; }
+      let p = r * step;
+      if (int(nt_get(u64(p))) != id) { return false; }
+      let old = int(nt_get(u64(p + 2 * pitch)));
+      if (old > 1) { return false; }
+      if (count >= 0) {
+        let copying = cursor < count;
+        for (; copying; ) {
+          if (int(nt_id(u64(cursor))) < id) {
+            nt_add(nt_id(u64(cursor)), nt_score(u64(cursor)));
+            cursor = cursor + 1;
+            copying = cursor < count;
+          } else { copying = false; }
+        }
+        let found = false;
+        if (cursor < count) { found = int(nt_id(u64(cursor))) == id; }
+        if (found) {
+          if (old != 1) { return false; }
+          if (int(nt_score(u64(cursor))) != int(nt_get(u64(p + pitch)))) { return false; }
+          cursor = cursor + 1;
+        } else { if (old == 1) { return false; } }
+        if (state == 1) { nt_add(u64(id), u64(score)); }
+      }
+      nt_put(u64(p + pitch), u64(score));
+      nt_put(u64(p + 2 * pitch), u64(state));
+      prev = id;
+    }
+    for (; cursor < count; cursor = cursor + 1) {
+      nt_add(nt_id(u64(cursor)), nt_score(u64(cursor)));
+    }
+    nt_publish();
+    return true;
+  }
+
   // Return scalar results directly. Group output is ordered by score.
   query(task: int, seed: int, n: int, width: int, step: int, pitch: int, groups: List<int>): int {
     let total = 0;
@@ -156,15 +210,26 @@ class App {
     if (make == 0) {
       if (args[0] != "open") {
         if (args[0] != "check") {
-          if (args[0] != "index") { return 1.0; }
+          if (args[0] != "index") { if (args[0] != "edit") { return 1.0; } }
         }
       }
+    }
+    let begun = 0;
+    if (args[0] == "edit") {
+      begun = int(nt_now());
+      nt_begin();
     }
     let n = int(nt_open(u64(make)));
     let width = 8 + int(nt_wide()) * 128;
     let step = width;
     let pitch = 1;
     if (int(nt_column()) == 1) { step = 1; pitch = n; }
+    if (args[0] == "edit") {
+      if (this.edit(n, width, step, pitch) == false) { return 6.0; }
+      nt_print(u64(int(nt_now()) - begun));
+      nt_done();
+      return 0.0;
+    }
     if (args[0] == "index") {
       if (int(nt_index()) != 0) { return 5.0; }
       this.buildPublic(n, step, pitch);
@@ -181,11 +246,16 @@ class App {
     } else {
       let groups = new List<int> {};
       for (let j = 0; j < 291; j = j + 1) { groups.add(0); }
+      let snapshot = int(nt_changed()) == 1;
       let command = int(nt_next());
       for (; command > 0; ) {
         let task = command % 10;
         if (task < 1) { return 2.0; }
         if (task > 8) { return 2.0; }
+        // Other fixture tasks assume every original key is present.
+        if (snapshot) {
+          if (task != 2) { if (task < 7) { return 7.0; } }
+        }
         let seed = command / 10;
         let start = int(nt_now());
         let result = this.query(task, seed, n, width, step, pitch, groups);

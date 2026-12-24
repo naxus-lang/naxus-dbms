@@ -25,12 +25,15 @@ EXPRS = ["id", "id % 97", "case when id % 1000=0 then 1 else 0 end",
          *(f"(id * {c*17+1} + {c}) % 100003" for c in range(3, 8))]
 
 
-def setup(sql, engine, n, wide):
+def setup(sql, engine, n, wide, published=None):
+    exprs = EXPRS.copy()
+    if published is not None:
+        exprs[2] = published
     cols = [x+" integer not null" for x in NAMES]
     if wide:
         cols.append("body varchar not null")
     sql("create table articles (" + ",".join(cols) + ")")
-    values = ",".join(EXPRS + ([BODY] if wide else []))
+    values = ",".join(exprs + ([BODY] if wide else []))
     sql(f"insert into articles select {values} from "
         f"(select cast(i as integer) id from generate_series(1,{n}) s(i)) a")
     sql("alter table articles add primary key(id)")
@@ -41,7 +44,7 @@ def setup(sql, engine, n, wide):
     else:
         sql("analyze articles")
         sql("checkpoint")
-    checks = [f"{name} <> ({expr})" for name, expr in zip(NAMES[1:], EXPRS[1:])]
+    checks = [f"{name} <> ({expr})" for name, expr in zip(NAMES[1:], exprs[1:])]
     if wide:
         checks.append(f"body <> ({BODY})")
     checks.append(f"id < 1 or id > {n}")

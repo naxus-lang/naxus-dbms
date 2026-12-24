@@ -1,5 +1,5 @@
 // File and clock adapter for the fixed-width table experiment. Private test
-// directory, one process per file. No WAL, atomic commit or crash recovery.
+// directory, one process per file. Only the edit command publishes a snapshot.
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -25,7 +25,7 @@ static uint32_t meta[4];
 typedef struct { uint32_t id, score; } Entry;
 typedef struct { uint32_t magic, count, check, version; } Footer;
 static const uint32_t index_magic = 0x5849504e;
-static U mapped, count, capacity;
+static U mapped, count, used, capacity;
 static Entry *building;
 static const Entry *entries;
 
@@ -74,30 +74,37 @@ U nt_score(U at) {
 }
 
 void nt_add(U id, U score) {
-    if (entries || count >= meta[1] || !id || id > UINT32_MAX || score > UINT32_MAX ||
-        (count && id <= building[count - 1].id)) fail("index entry");
-    if (count == capacity) {
+    if (used >= meta[1] || !id || id > UINT32_MAX || score > UINT32_MAX ||
+        (used && id <= building[used - 1].id)) fail("index entry");
+    if (used == capacity) {
         capacity = capacity ? capacity * 2 : 128;
         Entry *next = realloc(building, capacity * sizeof *next);
         if (!next) fail("index allocation");
         building = next;
     }
-    building[count++] = (Entry){(uint32_t)id, (uint32_t)score};
+    building[used++] = (Entry){(uint32_t)id, (uint32_t)score};
 }
 
-void nt_seal(void) {
-    if (entries) fail("index already present");
-    Footer footer = { index_magic, (uint32_t)count, checksum(building, count), 1 };
-    ssize_t bytes = (ssize_t)(count * sizeof(Entry));
+static void write_index(void) {
+    Footer footer = { index_magic, (uint32_t)used, checksum(building, used), 1 };
+    ssize_t bytes = (ssize_t)(used * sizeof(Entry));
     if ((bytes && pwrite(fd, building, bytes, size) != bytes) ||
         pwrite(fd, &footer, sizeof footer, size + bytes) != sizeof footer ||
-        fsync(fd)) fail("write index");
+        ftruncate(fd, size + bytes + sizeof footer)) fail("write index");
     free(building);
     building = NULL;
 }
 
+void nt_seal(void) {
+    if (entries) fail("index already present");
+    write_index();
+    if (fsync(fd)) fail("sync index");
+}
+
+#include "publish.h"
+
 U nt_open(U create) {
-    fd = open("table.bin", O_RDWR | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600);
+    fd = open(directory < 0 ? "table.bin" : staging, O_RDWR | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600);
     if (fd < 0) fail("open");
     if (create) {
         meta[0] = magic;
@@ -120,6 +127,9 @@ U nt_open(U create) {
     data = (uint32_t *)((char *)base + HEADER);
     if (create) memcpy(base, meta, sizeof meta);
     open_index();
+#ifdef NX_TABLE_PROFILE
+    if (directory >= 0) fault("mapped");
+#endif
     return meta[1];
 }
 
@@ -128,12 +138,31 @@ U nt_wide(void) { return meta[3]; }
 
 U nt_get(U p) {
     if (p >= words) fail("read");
+#ifdef NX_TABLE_PROFILE
+    if (directory >= 0) {
+        U start = nt_now();
+        U value = ((volatile uint32_t *)data)[p];
+        get_ns += nt_now() - start;
+        return value;
+    }
+#endif
     return data[p];
 }
 
 void nt_put(U p, U v) {
     if (p >= words || v > UINT32_MAX) fail("write");
-    data[p] = (uint32_t)v;
+    uint32_t word = (uint32_t)v;
+    if (directory >= 0) {
+#ifdef NX_TABLE_PROFILE
+        U start = nt_now();
+#endif
+        if (pwrite(fd, &word, sizeof word, HEADER + p * 4) != sizeof word) fail("patch");
+#ifdef NX_TABLE_PROFILE
+        patch_ns += nt_now() - start;
+#endif
+    } else {
+        data[p] = word;
+    }
 }
 
 U nt_text(U p, U id, U create) {

@@ -14,3 +14,8 @@ extern "C" function nt_index(): u64;
 extern "C" function nt_score(at: u64): u64;
 extern "C" function nt_add(id: u64, score: u64): void;
 extern "C" function nt_seal(): void;
+extern "C" function nt_begin(): void;
+extern "C" function nt_id(at: u64): u64;
+extern "C" function nt_changed(): u64;
+extern "C" function nt_field(): u64;
+extern "C" function nt_publish(): void;

@@ -22,15 +22,18 @@ def eq(actual, expected):
         raise ValueError((actual, expected))
 
 
-def build(sdk):
+def build(sdk, project=ROOT, faults=False, profile=False):
     nx = sdk.resolve()/"bin/naxus"
     with TemporaryDirectory() as d:
         obj = Path(d)/"io.o"
-        sp.run(["cc", "-std=c11", "-D_DARWIN_C_SOURCE", "-O3", "-Wall", "-Wextra",
-                "-Werror", "-c", ROOT/"io.c", "-o", obj], check=True)
-        sp.run([nx, "check"], cwd=ROOT, check=True)
+        defines = ["-DNX_TABLE_FAULTS"] if faults else []
+        if profile:
+            defines.append("-DNX_TABLE_PROFILE")
+        sp.run(["cc", *defines, "-std=c11", "-D_DARWIN_C_SOURCE", "-O3", "-Wall", "-Wextra",
+                "-Werror", "-c", project/"io.c", "-o", obj], check=True)
+        sp.run([nx, "check"], cwd=project, check=True)
         for flags in ([], ["--release"]):
-            sp.run([nx, "build", *flags, "--link", obj], cwd=ROOT, check=True)
+            sp.run([nx, "build", *flags, "--link", obj], cwd=project, check=True)
 
 
 def fields(i, delta=0):

@@ -605,6 +605,26 @@ python3.12 -m venv .work/layout312
 - [public_probe.py](probes/table/public_probe.py) は前回と同じ PostgreSQL・DuckDB の索引条件と、専用索引を追加した条件を比較します。Naxus の両形式は、同じファイルから索引を使用する場合と全件を走査する場合を切り替えます。短い内部時間を測る 256 回の反復と、接続済みの状態から 1 回の結果を受け取る時間は別の試験です。予備試験は `--sizes 10000 --repeats 1 --out probes/table/out/index-smoke` を指定できます。
 - [public_report.py](probes/table/public_report.py) は 3 規模・本文ありなし・各条件の 4 回の予熱と 24 の倍数の測定を検査し、試行数、得点合計、実行順、計測時間、両形式の追加バイト数を照合してから集計します。
 
+### 公開率ごとの集計と、表・索引の同時確定
+
+[公開率と更新の追試](../naxus-docs/development/dbms/public-changes.md)の手順です。前節と同じ SDK・仮想環境・PostgreSQL を使います。ファイルの複製は macOS の APFS を前提にしています。計測は順に実行してください。
+
+```sh
+.work/layout312/bin/python -B probes/table/check.py .work/sdk
+.work/layout312/bin/python -B probes/table/check_snapshots.py .work/sdk
+.work/layout312/bin/python -B probes/table/selectivity.py
+.work/layout312/bin/python -B probes/table/report_changes.py rates probes/table/out/selectivity > probes/table/out/selectivity.csv
+.work/layout312/bin/python -B probes/table/mutation_probe.py .work/sdk
+.work/layout312/bin/python -B probes/table/report_changes.py edits probes/table/out/mutations > probes/table/out/mutations.csv
+.work/layout312/bin/python -B probes/table/publication_cost.py .work/sdk
+```
+
+- [selectivity.py](probes/table/selectivity.py) は本文 512 B の表を使い、同じ巡で公開記事の全件走査と部分索引、PostgreSQL と DuckDB を比較します。公開率ごとに測定前にテストデータを作り直し、全索引項目を独立に検査します。0.1% は 1 回の集計と 256 回の反復も測ります。短い試験には `--sizes 10000 --rates 1 900 --rounds 2 --out probes/table/out/rates-smoke` を指定できます。
+- [変更処理](probes/table/src/main.nx)の `edit` は、作成済みの専用表に対してのみ使います。標準入力は件数（1〜4,096 件）、その後に ID、状態、点数を空白区切りで並べ、最後に入力を閉じます。ID は昇順・重複不可、状態は 0 が非公開、1 が公開、2 が論理削除です。点数は 0〜96 で、削除時は 0 です。削除済みの行は再編集できません。
+- [ファイルの確定処理](probes/table/publish.h)は同じ試験ディレクトリの `.table-staging` を作業用に予約し、前回の未確定ファイルを次の書き込み時に破棄します。通常の `index` や 5 列の直接更新と同時に実行しません。変更後の表は公開記事の集計と再編集のみを対象とし、全行の存在を仮定する従来の読込処理や直接更新は拒否します。
+- [check_snapshots.py](probes/table/check_snapshots.py) は専用ビルドで 6 工程に強制終了を注入し、保持中の読み手・再読込・再更新を検査します。[mutation_probe.py](probes/table/mutation_probe.py) は通常ビルドで 32 件の変更を一括確定し、公開切替、点数の更新、削除を各 120 回測ります。短い試験には `--sizes 100000 --rounds 2 --out probes/table/out/mutation-smoke` を指定できます。[report_changes.py](probes/table/report_changes.py) は標準の 3 規模と試行数の結果を検査して集計します。
+- [publication_cost.py](probes/table/publication_cost.py) は別の計測用ビルドで、3 規模で通常測定と同じ順序・同じ対象に対して Naxus の変更処理を再実行します。予熱 2 巡と測定 24 巡の結果から、試行別に `out/phase-samples-件数.csv`、各工程の平均を `out/phase-cost.csv` に出力します。
+
 ## 主キー索引を共通にしたファイル配置の比較
 
 次の順で実行します。最後の試験は最初の試験でビルドした Release バイナリを使用します。
