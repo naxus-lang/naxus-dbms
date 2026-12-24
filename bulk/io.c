@@ -35,8 +35,8 @@ static U nanos(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) exit(7);
     return (U)t.tv_sec*1000000000 + t.tv_nsec;
 }
-// tree.nxb is an atomically replaced 32-byte descriptor. It selects a
-// data file and an immutable prefix. No writer modifies a committed byte.
+// The first 32 bytes of tree.nxb identify a data file and committed length.
+// NXH2 also publishes a root and the reusable parts of the committed prefix.
 enum { HEAD = 32 };
 static char nodes[32], previous[32];
 static U token, head_bytes;
@@ -80,6 +80,182 @@ static void data_name(void) {
     snprintf(nodes, sizeof(nodes), "nodes.%016llx", (unsigned long long)token);
 }
 
+// The last committed free map is sorted. Retirements are separate so an
+// operation can never overwrite something reachable from its starting root.
+enum { FOOT=52, ENTRY=16, PREFIX=HEAD+FOOT, MAX_EXTENT=66048 };
+static int recycling, pinned;
+static U committed, reclaimed, retired, free_bytes, added;
+static U ready_at, flushed_at, synced_at, head_at, before_at, renamed_at, done_at;
+static unsigned char footer_bytes[FOOT];
+struct extent { U pos, len; };
+static struct extent *holes;
+static size_t count, capacity, original, cursor;
+static U minimum = 32768;
+enum { GROUP = 65536 };
+static unsigned char grouped[GROUP];
+static U group_at, group_used, slack;
+static size_t group_cursor;
+static int group_enabled;
+static unsigned char run[CHUNK];
+static U run_at, used;
+
+static void remember(U pos, U len, U limit) {
+    if (!len || pos > limit || len > limit-pos) exit(2);
+    if (count == capacity) {
+        if (capacity >= (1u<<26)) exit(6);
+        capacity = capacity ? 2*capacity : 256;
+        struct extent *next = realloc(holes, capacity*sizeof(*holes));
+        if (!next) exit(7);
+        holes = next;
+    }
+    holes[count++] = (struct extent){pos,len};
+    free_bytes += len;
+    if (free_bytes > size && free_bytes > committed) exit(2);
+}
+
+void bk_retire(U pos, U len) {
+    if (!recycling) return;
+    remember(pos,len,committed);
+    retired += len;
+}
+void bk_minimum(U bytes) {
+    minimum = bytes;
+    group_enabled = minimum > 1;
+}
+
+// Pack frequently replaced branches together. Mixing their lifetimes with
+// payloads or leaves would leave many tiny holes between live neighbours.
+static void flush_group(void) {
+    if (!group_used) return;
+    if (pwrite(fileno(sink),grouped,group_used,(off_t)group_at) != (ssize_t)group_used) exit(7);
+    if (group_used < GROUP) {
+        remember(group_at+group_used,GROUP-group_used,size);
+        slack += GROUP-group_used;
+    }
+    group_used = 0;
+}
+static U group_write(const unsigned char *data, U reserve) {
+    if (reserve > GROUP) exit(2);
+    if (group_used+reserve > GROUP) flush_group();
+    if (!group_used) {
+        while (group_cursor < original && holes[group_cursor].len < GROUP) group_cursor++;
+        if (!pinned && group_cursor < original) {
+            struct extent *e = &holes[group_cursor];
+            group_at = e->pos;
+            e->pos += GROUP;
+            e->len -= GROUP;
+            free_bytes -= GROUP;
+            reclaimed += GROUP;
+        } else {
+            group_at = size;
+            size += GROUP;
+            added += GROUP;
+            if (fseeko(sink,(off_t)size,SEEK_SET)) exit(7);
+        }
+    }
+    U pos = group_at + group_used;
+    memcpy(grouped+group_used,data,reserve);
+    group_used += reserve;
+    return pos;
+}
+
+static void flush_run(void) {
+    if (used && pwrite(fileno(sink),run,used,(off_t)run_at) != (ssize_t)used) exit(7);
+    used = 0;
+}
+
+// Only start a new run if enough free space is contiguous. A short
+// remainder can still be filled while the same run is open.
+static U allocate(const unsigned char *data, U reserve) {
+#ifdef NX_REUSE_ALL
+    // Diagnostic build only. Keep grouping and publication identical.
+    minimum = 1;
+#endif
+    while (cursor < original && !pinned) {
+        struct extent *e = &holes[cursor];
+        if (e->len < reserve || (e->len < minimum && (!used || run_at+used != e->pos))) {
+            cursor++;
+            continue;
+        }
+        if (run_at+used != e->pos || used+reserve > CHUNK) flush_run();
+        if (!used) run_at = e->pos;
+        U pos = e->pos;
+        memcpy(run+used,data,reserve);
+        used += reserve;
+        e->pos += reserve;
+        e->len -= reserve;
+        free_bytes -= reserve;
+        reclaimed += reserve;
+        return pos;
+    }
+    if (fwrite(data,1,reserve,sink) != reserve) exit(7);
+    U pos = size;
+    size += reserve;
+    added += reserve;
+    return pos;
+}
+
+static void load_extents(int h, const unsigned char *b, U total, int writable) {
+    if (total < PREFIX || (total-PREFIX)%ENTRY || total > PREFIX+ENTRY*(1ULL<<26)) exit(2);
+    U n = total-HEAD;
+    unsigned char *p = malloc(n);
+    if (!p) exit(7);
+    if (pread(h,p,n,HEAD) != (ssize_t)n ||
+        unpack(b+28,4) != crc32(crc32(0,b,28),p,(uInt)n)) exit(2);
+    memcpy(footer_bytes,p,FOOT);
+    if (writable) {
+        for (U i=FOOT; i<n; i+=ENTRY) {
+            U pos = unpack(p+i,8);
+            if (count && holes[count-1].pos+holes[count-1].len >= pos) exit(2);
+            remember(pos,unpack(p+i+8,8),committed);
+        }
+        original = count;
+    }
+    free(p);
+}
+
+static int by_position(const void *a, const void *b) {
+    U x = ((const struct extent *)a)->pos, y = ((const struct extent *)b)->pos;
+    return (x>y)-(x<y);
+}
+
+static int save_extents(int fd) {
+    // Merge the already sorted residual ranges with only this batch's
+    // retirements. Overlap means the map or the tree was inconsistent.
+    if (count > original) qsort(holes+original,count-original,sizeof(*holes),by_position);
+    unsigned char *p = malloc(PREFIX+count*ENTRY);
+    if (!p) return 7;
+    memcpy(p,"NXH2",4);
+    pack(p+4,8,token);
+    pack(p+12,8,size);
+    pack(p+20,8,~size);
+    memcpy(p+HEAD,footer_bytes,FOOT);
+    U at = PREFIX, start_pos = 0, limit = 0;
+    for (size_t i=0,j=original; i<original || j<count;) {
+        struct extent e = (j == count || (i<original && holes[i].pos<holes[j].pos))
+                          ? holes[i++] : holes[j++];
+        if (!e.len) continue;
+        if (e.pos < limit) exit(2);
+        if (limit && e.pos != limit) {
+            pack(p+at,8,start_pos);
+            pack(p+at+8,8,limit-start_pos);
+            at += ENTRY;
+        }
+        if (!limit || e.pos != limit) start_pos = e.pos;
+        limit = e.pos + e.len;
+    }
+    if (limit) {
+        pack(p+at,8,start_pos);
+        pack(p+at+8,8,limit-start_pos);
+        at += ENTRY;
+    }
+    pack(p+28,4,crc32(crc32(0,p,28),p+HEAD,(uInt)(at-HEAD)));
+    int err = write(fd,p,at) != (ssize_t)at;
+    free(p);
+    head_bytes = at;
+    return err;
+}
+
 // Pin both the file descriptor and its committed length. Replacement may
 // unlink an old name between opens. Retry only if the descriptor changed.
 static int snapshot(int writable) {
@@ -98,9 +274,11 @@ static int snapshot(int writable) {
             return 0;
         }
         U limit = unpack(b+12,8);
-        if (st.st_size != HEAD || memcmp(b,"NXH1",4) ||
-            unpack(b+28,4) != crc32(0,b,28) || limit < 72 ||
-            limit > INT64_MAX || unpack(b+20,8) != ~limit) {
+        int managed = !memcmp(b,"NXH2",4);
+        U total = st.st_size;
+        if ((!managed && (total != HEAD || memcmp(b,"NXH1",4) ||
+             unpack(b+28,4) != crc32(0,b,28) || limit < 72)) ||
+            limit > INT64_MAX-FOOT || unpack(b+20,8) != ~limit) {
             close(h);
             return 2;
         }
@@ -115,11 +293,36 @@ static int snapshot(int writable) {
             if (retry) continue;
             return code;
         }
+        if (managed) {
+            // Lock before re-checking the publication. A reader that paused
+            // between opening the head and pinning its data must retry.
+            if (!writable) {
+                if (flock(store,LOCK_SH)) { close(h); return 7; }
+                struct stat current;
+                if (lstat("tree.nxb",&current)) { close(h); return 7; }
+                if (current.st_ino != st.st_ino) {
+                    close(store);
+                    store = -1;
+                    close(h);
+                    continue;
+                }
+            } else {
+                // Only readers older than this snapshot can need its free
+                // extents. New readers can proceed during the whole edit.
+                if (flock(store,LOCK_EX|LOCK_NB)) {
+                    if (errno != EWOULDBLOCK) { close(h); return 7; }
+                    pinned = 1;
+                } else if (flock(store,LOCK_UN)) { close(h); return 7; }
+            }
+            committed = limit;
+            load_extents(h,b,total,writable);
+            recycling = 1;
+        }
         close(h);
         if (fstat(store,&st) || !S_ISREG(st.st_mode)) return 7;
         if ((U)st.st_size < limit) return 2;
         size = limit;
-        head_bytes = HEAD;
+        head_bytes = total;
         return 0;
     }
 }
@@ -165,7 +368,8 @@ U bk_open(U mode) {
             if (!snapshot(0) && head_bytes) strcpy(previous, nodes);
             if (store >= 0) close(store);
             store = -1;
-            size = 0;
+            recycling = 0;
+            head_bytes = committed = size = 0;
         }
         fd = create_nodes(0);
     }
@@ -176,7 +380,9 @@ U bk_open(U mode) {
     return 0;
 }
 
-U bk_size(void) { return size; }
+void bk_managed(void) { recycling = 1; }
+U bk_reuse(void) { return recycling; }
+U bk_size(void) { return recycling ? committed+FOOT : size; }
 U bk_resume(void) {
     // Edits continue to pread old pages while appending new ones.
     if (!sink || store < 0) return 7;
@@ -186,6 +392,9 @@ U bk_resume(void) {
     if (fstat(fd,&st) || (U)st.st_size < size) return 7;
     if ((U)st.st_size > size && ftruncate(fd,(off_t)size)) return 7;
     if (fseeko(sink,(off_t)size,SEEK_SET)) return 7;
+    // A process may have died after the last rename but before the
+    // directory sync. Persist that choice before overwriting any hole.
+    if (recycling && syncfd(dir)) return 7;
     MARK(resumed);
     return 0;
 }
@@ -199,10 +408,13 @@ static int publish(void) {
     int h = mkstemp(temp);
     if (h < 0) return 7;
     pending = 1;
-    if (write(h,b,HEAD) != HEAD || syncfd(h) || close(h)) return 7;
+    if (recycling ? save_extents(h) : write(h,b,HEAD) != HEAD) return 7;
+    if (syncfd(h) || close(h)) return 7;
+    head_at = nanos();
     MARK(prepared);
     boundary("head");
-    if (syncfd(dir)) return 7;
+    if ((!recycling || new_nodes) && syncfd(dir)) return 7;
+    before_at = nanos();
     MARK(presync);
     boundary("ready");
     if (rename(temp,"tree.nxb")) {
@@ -211,10 +423,12 @@ static int publish(void) {
         return 8;
     }
     new_nodes = pending = 0;
-    head_bytes = HEAD;
+    if (!recycling) head_bytes = HEAD;
+    renamed_at = nanos();
     MARK(switched);
     boundary("renamed");
     if (syncfd(dir)) return 8;
+    done_at = nanos();
     boundary("published");
     if (previous[0]) unlink(previous); // old readers already hold their own fd
     return 0;
@@ -281,21 +495,26 @@ int bk_compare(U left, U a, U right, U b, U n) {
     return memcmp(ptr(left,a,n), ptr(right,b,n), n);
 }
 // Caller includes the final four checksum bytes in each on-disk length.
-U bk_write(U s, U bytes) {
-    if (!s || bytes < 4) exit(2);
+U bk_extent(U s, U bytes, U reserve, U together) {
+    if (!s || bytes < 4 || reserve < bytes || reserve > MAX_EXTENT) exit(2);
     unsigned char *data = ptr(s,0,bytes);
     bk_set(s,bytes-4,4,crc32(0,data,(uInt)bytes-4));
 #ifdef NX_PROFILE
     U t = nanos();
 #endif
-    if (fwrite(data,1,bytes,sink) != bytes) exit(7);
+    if (recycling && s == 2) {
+        if (bytes != FOOT) exit(2);
+        memcpy(footer_bytes,data,FOOT);
+        return size;
+    }
+    if (reserve > bytes) memset(ptr(s,bytes,reserve-bytes),0,reserve-bytes);
+    U pos = together && group_enabled ? group_write(data,reserve) : allocate(data,reserve);
 #ifdef NX_PROFILE
     write_time += nanos()-t;
 #endif
-    U pos = size;
-    size += bytes;
     return pos;
 }
+U bk_write(U s, U bytes) { return bk_extent(s,bytes,bytes,0); }
 static void fetch(unsigned char *data, U offset, U bytes) {
     for (U p=0; p<bytes;) {
         ssize_t n = pread(store, data+p, bytes-p, (off_t)(offset+p));
@@ -306,7 +525,14 @@ static void fetch(unsigned char *data, U offset, U bytes) {
     }
 }
 U bk_read(U s, U offset, U bytes) {
-    if (!s || bytes < 4 || offset > size || bytes > size-offset) return 0;
+    if (recycling && s == 2 && offset == committed && bytes == FOOT) {
+        memcpy(ptr(s,0,FOOT),footer_bytes,FOOT);
+        ++reads;
+        transferred += FOOT;
+        return unpack(footer_bytes+FOOT-4,4) == crc32(0,footer_bytes,FOOT-4);
+    }
+    U limit = recycling ? committed : size;
+    if (!s || bytes < 4 || offset > limit || bytes > limit-offset) return 0;
     unsigned char *data = ptr(s,0,bytes);
 #ifdef NX_PROFILE
     U t = nanos();
@@ -339,11 +565,17 @@ void bk_out(U s, U at, U n) {
 U bk_end(U rows, U height, U leaves, U blocks) {
     if (sink) {
         if (store >= 0 && close(store)) return 7;
+        ready_at = nanos();
         MARK(encoded);
+        flush_group();
+        flush_run();
         if (fflush(sink)) return 7;
+        if (group_enabled && ftruncate(fileno(sink),(off_t)size)) return 7;
+        flushed_at = nanos();
         MARK(flushed);
         boundary("written");
         if (syncfd(fileno(sink)) || fclose(sink)) return 7;
+        synced_at = nanos();
         MARK(synced);
         boundary("data");
         int err = publish();
@@ -367,9 +599,17 @@ U bk_end(U rows, U height, U leaves, U blocks) {
 #define PROFILE_FIELDS
 #define PROFILE_ARGS
 #endif
-    fprintf(stderr,"{" PROFILE_FIELDS "\"ns\":%llu,\"rows\":%llu,\"levels\":%llu,\"leaves\":%llu,"
+    U elapsed = nanos()-start;
+    fprintf(stderr,"{\"reused\":%llu,\"retired\":%llu,\"free_bytes\":%llu,\"added\":%llu,"
+            "\"slack\":%llu,\"pinned\":%d,\"commit_ns\":[%llu,%llu,%llu,%llu,%llu,%llu],",
+            (unsigned long long)reclaimed,(unsigned long long)retired,
+            (unsigned long long)free_bytes,(unsigned long long)added,(unsigned long long)slack,pinned,
+            (unsigned long long)(flushed_at-ready_at),(unsigned long long)(synced_at-flushed_at),
+            (unsigned long long)(head_at-synced_at),(unsigned long long)(before_at-head_at),
+            (unsigned long long)(renamed_at-before_at),(unsigned long long)(done_at-renamed_at));
+    fprintf(stderr,"" PROFILE_FIELDS "\"ns\":%llu,\"rows\":%llu,\"levels\":%llu,\"leaves\":%llu,"
             "\"blocks\":%llu,\"bytes\":%llu,\"head_bytes\":%llu,\"reads\":%llu,\"read_bytes\":%llu}\n",
-            PROFILE_ARGS (unsigned long long)(nanos()-start), (unsigned long long)rows,
+            PROFILE_ARGS (unsigned long long)elapsed, (unsigned long long)rows,
             (unsigned long long)height, (unsigned long long)leaves,
             (unsigned long long)blocks, (unsigned long long)(size+head_bytes), (unsigned long long)head_bytes,
             (unsigned long long)reads, (unsigned long long)transferred);

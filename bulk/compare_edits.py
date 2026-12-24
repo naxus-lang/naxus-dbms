@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent
 OPS = ("insert", "update", "delete")
 SHAPES = ("spread", "local")
 ENGINES = ("nx", "pg")
+COMPARISON = ("nx", "reuse", "pg")
 BATCH = 1000
 REPS = 4
 SINGLES = 50
@@ -213,7 +214,8 @@ def trial(db, n, op, run, engine, split_values, series=False):
         db.sql("CHECKPOINT")
         record["before"] = int(db.sql("SELECT pg_total_relation_size('kv')"))
     else:
-        record["load"] = native(d, "load-split" if split_values else "load", src, output)
+        mode = "load-reuse" if engine == "reuse" else ("load-split" if split_values else "load")
+        record["load"] = native(d, mode, src, output)
         output.unlink()
         record["before"] = stored_bytes(d)
 
@@ -275,18 +277,19 @@ def trial(db, n, op, run, engine, split_values, series=False):
     return record
 
 
-def compare(smoke, split_values, series=False):
-    name = "split-edits" if split_values else "edits"
+def compare(smoke, split_values, series=False, reuse=False):
+    engines = COMPARISON if reuse else ENGINES
+    name = "reuse-edits" if reuse else ("split-edits" if split_values else "edits")
     if series:
         name += "-series"
     path = ROOT/"out"/(name + ("-smoke.jsonl" if smoke else ".jsonl"))
     with cluster() as db, path.open("w") as out:
-        print(json.dumps({"pg":db.sql("select version()"),"batch":BATCH,"split_values":split_values,"series":series}),file=out,flush=True)
+        print(json.dumps({"pg":db.sql("select version()"),"batch":BATCH,"split_values":split_values,"series":series,"reuse":reuse}),file=out,flush=True)
         for n in SIZES[:1] if smoke else SIZES:
             base(db.root/"base", n)
             for run in ((1,) if smoke else (1,2)):
                 for op in (OPS if run == 1 else OPS[::-1]):
-                    for engine in (ENGINES if run == 1 else ENGINES[::-1]):
+                    for engine in (engines if run == 1 else engines[::-1]):
                         record = trial(db,n,op,run,engine,split_values,series)
                         print(json.dumps(record),file=out,flush=True)
     print(path)
@@ -297,5 +300,6 @@ if __name__ == "__main__":
     parser.add_argument("--smoke",action="store_true")
     parser.add_argument("--split-values",action="store_true",help="separate payloads from the index")
     parser.add_argument("--series",action="store_true",help="keep 50 successive spread batches per run")
+    parser.add_argument("--reuse",action="store_true",help="compare the split, recycling and PostgreSQL stores")
     args = parser.parse_args()
-    compare(args.smoke,args.split_values,args.series)
+    compare(args.smoke,args.split_values or args.reuse,args.series,args.reuse)

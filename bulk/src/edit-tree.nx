@@ -2,7 +2,7 @@ import { Buffers } from './buffers.nx';
 import { TreeReader } from './tree-reader.nx';
 import { BulkTree } from './bulk-tree.nx';
 import { EditBatch } from './edit-batch.nx';
-import { bk_resume } from './io-ffi.nx';
+import { bk_resume, bk_minimum } from './io-ffi.nx';
 
 // Copy-on-write for one batch of unique keys. Read slots 3..18 pin the
 // recursion path. Slots 19..34 build its replacement from the leaves up.
@@ -57,6 +57,11 @@ class EditTree {
 
   row(at: int, state: List<int>): boolean {
     let len = this.buf.get(35, at + 2, 4);
+    if (this.buf.managed()) {
+      if (this.buf.get(35, at + 6 + len, 4) == 12) {
+        return this.add(0, 35, at, len + 22, state);
+      }
+    }
     if (this.buf.split()) {
       let size = this.writer.reference(35, at, len);
       return this.add(0, 37, 0, size, state);
@@ -138,6 +143,11 @@ class EditTree {
       let key = this.reader.record(3, end, at, n);
       if (key < 0) { return 2; }
       exists = this.batch.compare(item, 3, key) == 0;
+      if (exists) {
+        if (mode != 6) {
+          if (this.buf.retireValue(key, this.buf.limit(0)) == false) { return 2; }
+        }
+      }
     }
     if (mode == 6) {
       if (exists) { return 5; }
@@ -201,6 +211,7 @@ class EditTree {
       }
       if (cmp == 0) {
         if (mode == 6) { return 5; }
+        if (this.buf.retireValue(key, this.buf.limit(0)) == false) { return 2; }
         if (mode == 7) {
           if (this.row(items[j], state) == false) { return 6; }
         }
@@ -226,6 +237,7 @@ class EditTree {
     let s = h + 3;
     let n = this.reader.node(h, pos, bytes, parent);
     if (n < 0) { return 2; }
+    this.buf.retire(pos, bytes);
     state[32] = state[32] - 1;
     let end = this.buf.get(s, 12, 4);
     if (h == 0) {
@@ -252,7 +264,7 @@ class EditTree {
         let child = this.buf.get(s, key + 4 + len, 8);
         let size = this.buf.get(s, key + 12 + len, 4);
         if (child < 0) { return 2; }
-        if (child > pos - size) { return 2; }
+        if (child > this.buf.limit(pos) - size) { return 2; }
         let stop = hi;
         if (i + 1 < n) {
           let next = this.reader.record(s, end, i + 1, n);
@@ -309,7 +321,29 @@ class EditTree {
     let rows = this.buf.get(2, 24, 8);
     if (mode == 6) { rows = rows + items.length(); }
     if (mode == 8) { rows = rows - items.length(); }
+    if (this.buf.managed()) {
+      if (items.length() <= 8) {
+        bk_minimum(u64(1));
+      } else {
+        if (h >= 3) { bk_minimum(u64(32768)); }
+      }
+    }
     if (int(bk_resume()) != 0) { return 7.0; }
+    // Keep payloads and short-lived index nodes in separate runs. A
+    // reference fits in the original frame for values of at least 12 B.
+    // Smaller values are emitted when their leaf is built.
+    if (this.buf.managed()) {
+      if (mode != 8) {
+        for (let i = 0; i < items.length(); i = i + 1) {
+          let at = items[i];
+          let len = this.buf.get(35, at + 2, 4);
+          if (this.buf.get(35, at + 6 + len, 4) >= 12) {
+            let size = this.writer.reference(35, at, len);
+            this.buf.move(35, at, 37, 0, size);
+          }
+        }
+      }
+    }
     let status = this.visit(mode, h, this.buf.get(2, 16, 8), this.buf.get(2, 12, 4),
                             0, items, 0, items.length(), state);
     if (status != 0) { return double(status); }

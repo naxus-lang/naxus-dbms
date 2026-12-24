@@ -1,4 +1,4 @@
-import { bk_get, bk_set, bk_move, bk_compare, bk_need, bk_take, bk_out } from './io-ffi.nx';
+import { bk_retire, bk_get, bk_set, bk_move, bk_compare, bk_need, bk_take, bk_out } from './io-ffi.nx';
 
 // Slot 0 is the unconsumed COPY stream, 1 holds the previous key, 2 the
 // header/footer. Slots 3..18 each hold one node at the corresponding level.
@@ -23,9 +23,41 @@ class Buffers {
     return n - m;
   }
 
-  // Format 2 uses an ordinary COPY tuple with a 12-byte extent as
+  // Formats 2 and 3 use an ordinary COPY tuple with a 12-byte extent as
   // its second field. Keep the version outside the output header.
-  split(): boolean { return this.get(2, 100, 4) == 2; }
+  split(): boolean { return this.get(2, 100, 4) >= 2; }
+  managed(): boolean { return this.get(2, 100, 4) == 3; }
+
+  // Leave room for modest changes of key count. Values use exact lengths.
+  extent(bytes: int): int {
+    if (this.managed()) { return ((bytes + 255) / 256) * 256; }
+    return bytes;
+  }
+
+  retire(pos: int, bytes: int): void {
+    if (this.managed()) { bk_retire(u64(pos), u64(this.extent(bytes))); }
+  }
+
+  retireValue(key: int, limit: int): boolean {
+    if (this.managed()) {
+      let ref = key + 4 + this.get(3, key, 4);
+      if (this.get(3, ref, 4) != 12) { return false; }
+      let pos = this.get(3, ref + 4, 8);
+      let bytes = this.get(3, ref + 12, 4) + 4;
+      if (bytes > 65540) { return false; }
+      if (pos < 0) { return false; }
+      if (pos > limit - bytes) { return false; }
+      bk_retire(u64(pos), u64(bytes));
+    }
+    return true;
+  }
+
+  // Managed extents may precede or follow their parent. The fixed tree
+  // height and decreasing child levels bound every traversal.
+  limit(parent: int): int {
+    if (this.managed()) { return this.get(2, 112, 8); }
+    return parent;
+  }
 
   header(): boolean {
     if (int(bk_need(u64(19))) < 19) { return false; }

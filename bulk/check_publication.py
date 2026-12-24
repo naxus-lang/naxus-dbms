@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from build import ROOT, build
 from check_bulk import pack, require
+from check_reuse import audit
 
 BEFORE = ("written", "data", "head", "ready")
 AFTER = ("renamed", "published")
@@ -30,7 +31,7 @@ def invoke(exe, root, mode, wire=b"", kill=None):
     return p.stdout
 
 
-def verify(exe, root, mode, kill, split):
+def verify(exe, root, mode, kill, split, reuse=False):
     if mode in ("insert", "update", "delete"):
         old = [(k.to_bytes(8, "big"), VALUE) for k in range(2, 8001, 2)]
         delta = 1 if mode == "insert" else 0
@@ -47,15 +48,23 @@ def verify(exe, root, mode, kill, split):
         old = pairs(1, 4000)
         new = pairs(4001, 7000)
         committed = old + new if mode == "append" else new
-    if split and mode == "replace":
-        mode = "replace-split"
-    invoke(exe, root, "load-split" if split else "load", pack(old))
+    suffix = "-reuse" if reuse else ("-split" if split else "")
+    if mode == "replace":
+        mode += suffix
+    invoke(exe, root, "load"+suffix, pack(old))
+    if reuse:
+        # Create holes before injecting faults. The same values are
+        # published again so that the expected old rows stay unchanged.
+        invoke(exe, root, "update", pack(old))
+        require(len((root/"tree.nxb").read_bytes()) > 84, "no retired ranges")
     prior = (root/"tree.nxb").read_bytes()
     invoke(exe, root, mode, pack(new), kill)
     visible = old if kill in BEFORE else committed
     require(((root/"tree.nxb").read_bytes() == prior) == (kill in BEFORE), (mode, kill))
     for _ in range(2):
         require(invoke(exe, root, "scan") == pack(visible), (mode, kill, "wrong root"))
+    if reuse:
+        audit(root, dict(visible))
     # A much shorter retry must neither expose nor retain the abandoned tail.
     next_row = pairs(8001, 8001)
     invoke(exe, root, "append", pack(next_row))
@@ -63,6 +72,8 @@ def verify(exe, root, mode, kill, split):
     head = (root/"tree.nxb").read_bytes()
     nodes = root/("nodes."+head[4:12].hex())
     require(nodes.stat().st_size == int.from_bytes(head[12:20],"big"), "uncommitted tail")
+    if reuse:
+        audit(root, dict(visible+next_row))
 
 
 def legacy(exe, root):
@@ -89,12 +100,12 @@ def check(sdk):
             exe = root/"out"/profile/"kv-bulk"
             for mode in ("append", "replace", "insert", "update", "delete"):
                 for point in BEFORE+AFTER:
-                    for split in (False, True):
+                    for split,reuse in ((False,False),(True,False),(True,True)):
                         with TemporaryDirectory(dir=root) as d:
-                            verify(exe, Path(d), mode, point, split)
+                            verify(exe, Path(d), mode, point, split, reuse)
             with TemporaryDirectory(dir=root) as d:
                 legacy(exe, Path(d))
-            print(profile, "append/replace/insert/update/delete SIGKILL x60 (inline + split), reopened twice, shorter retry, legacy migration OK")
+            print(profile, "append/replace/insert/update/delete SIGKILL x90 (inline + split + reuse), reopened twice, shorter retry, legacy migration OK")
 
 
 if __name__ == "__main__":
