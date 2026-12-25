@@ -1,0 +1,15 @@
+import { Process } from '@naxus/process/process';
+import { Select } from './select/select.nx';
+import { sql_start, sql_next, sql_finish } from './io.nx';
+
+class App {
+  constructor(private query: Select, private process: Process) {}
+  run(): double {
+    let mode = int(sql_start(u64(this.process.args().length())));
+    if (mode != 2) { return double(mode); }
+    for (; sql_next() == u64(1); ) {
+      sql_finish(u64(this.query.execute()));
+    }
+    return 0.0;
+  }
+}

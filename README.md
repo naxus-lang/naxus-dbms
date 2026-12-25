@@ -4,6 +4,17 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.9.1 SQL と対話型 CLI
+
+[SQL の操作と検証](../naxus-docs/development/dbms/sql.md)に起動例と API 形式があります。SQL 版は記事の例を含めずにビルドします。現時点では表を参照しない整数式の SELECT に対応します。
+
+macOS arm64、固定 SDK、json-c（Homebrew）、照合用 PostgreSQL 19 を使います。json-c の配置を変更する場合は JSON_C_PREFIX を指定します。
+
+```sh
+.work/layout312/bin/python -B -m tools.build.sql .work/sdk
+.work/layout312/bin/python -B -m tests.server.check_sql
+```
+
 ## M29.7 記事 API と復元
 
 [比較結果、運用手順、復旧時間](../naxus-docs/development/dbms/operations.md)に試験範囲をまとめました。通常版をビルドしてから、専用 PostgreSQL と起動済みの DBMS 試験用 Ubuntu VM を使います。M27 の起動は不要です。

@@ -11,3 +11,12 @@ for module in tests.unit.check_layout tests.integration.check_articles tests.con
   .work/layout312/bin/python -B -m "$module"
 done
 '''
+
+[tasks.build-sql]
+description = "Build standalone SQL CLI and server"
+run = ".work/layout312/bin/python -B -m tools.build.sql .work/sdk"
+
+[tasks.test-sql]
+description = "Check Native SQL sessions and integer results against PostgreSQL"
+depends = ["build-sql"]
+run = ".work/layout312/bin/python -B -m tests.server.check_sql"

@@ -1,0 +1,75 @@
+// Byte offsets are relative to the original UTF-8 statement.
+enum { SELECT_K=256, NUMBER, IDENT, AS_K, FROM_K, OTHER_SQL, BAD };
+struct scanner {
+    const char *s;
+    size_t at, start;
+    int kind;
+    uint64_t value;
+};
+static struct scanner scan;
+static char labels[128][64];
+static int label;
+
+static int word(struct scanner *p, const char *name) {
+    size_t n=p->at-p->start;
+    return strlen(name)==n && !strncasecmp(p->s+p->start,name,n);
+}
+
+static int lex(struct scanner *p) {
+    const char *s=p->s;
+    for (;;) {
+        while (isspace((unsigned char)s[p->at])) ++p->at;
+        p->start=p->at;
+        if (!strncmp(s+p->at,"--",2)) {
+            p->at+=strcspn(s+p->at,"\n");
+        } else if (!strncmp(s+p->at,"/*",2)) {
+            const char *end=strstr(s+p->at+2,"*/");
+            if (!end) return BAD;
+            p->at=end-s+2;
+        } else break;
+    }
+    unsigned char c=s[p->at];
+    if (!c) return 0;
+    ++p->at;
+    if (isdigit(c)) {
+        p->value=c-'0';
+        while (isdigit((unsigned char)s[p->at])) {
+            if (p->value<=INT32_MAX) p->value=p->value*10+s[p->at]-'0';
+            ++p->at;
+        }
+        return NUMBER;
+    }
+    if (isalpha(c) || c=='_') {
+        while (isalnum((unsigned char)s[p->at]) || s[p->at]=='_') ++p->at;
+        if (word(p,"select")) return SELECT_K;
+        if (word(p,"as")) return AS_K;
+        if (word(p,"from")) return FROM_K;
+        const char *other[]={"create","alter","drop","insert","update","delete","explain",
+                             "begin","commit","rollback",NULL};
+        for (int i=0;other[i];++i) if (word(p,other[i])) return OTHER_SQL;
+        return p->at-p->start<64 ? IDENT : BAD;
+    }
+    if (c=='\'' || c=='"') {
+        while (s[p->at]) {
+            if (s[p->at++]==c) {
+                if (s[p->at]!=c) return OTHER_SQL;
+                ++p->at;
+            }
+        }
+        return BAD;
+    }
+    return c;
+}
+
+uint64_t sql_token(void) { return scan.kind; }
+uint64_t sql_number(void) { return scan.value; }
+void sql_advance(void) {
+    int prev=scan.kind;
+    if (prev==',') ++label;
+    scan.kind=lex(&scan);
+    if (prev==AS_K && scan.kind==IDENT && label<128) {
+        size_t n=scan.at-scan.start;
+        for (size_t i=0;i<n;++i) labels[label][i]=tolower((unsigned char)scan.s[scan.start+i]);
+        labels[label][n]=0;
+    }
+}
