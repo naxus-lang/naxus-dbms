@@ -31,7 +31,7 @@ def workload(n, run, batch, apply, verify):
     return records,edits
 
 
-def pg_trial(n,run,burst=False,*,observe=True):
+def pg_trial(n,run,burst=False,*,observe=True,workload=workload):
     with cluster() as db:
         d = db.root
         src,batch,result = d/"base",d/"batch",d/"verify"

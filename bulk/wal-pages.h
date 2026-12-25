@@ -7,7 +7,7 @@ typedef struct {
     unsigned char *bytes, *manifest;
     U base, length, log_bytes, limit, cut, manifest_bytes;
     Span *spans;
-    U ranges, capacity;
+    U ranges, capacity, prepare_insert;
 } Generation;
 static Generation generations[2], *active, *frozen;
 static U seq, physical_start, staged_start, reused_start, retired_start;

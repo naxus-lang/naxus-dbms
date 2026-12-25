@@ -36,6 +36,7 @@ static int recovering, second;
 // NWR5 permits a longer active segment while the preceding cut is
 // publishing. Keep the same 96 MiB headroom for the last transaction.
 enum { HIGH_WATER=96*CHUNK, LOGICAL_LIMIT=192*CHUNK };
+static U wal_clock(void);
 #include "src/insert/writeback.h"
 #include "src/update/writeback.h"
 #include "src/delete/writeback.h"
@@ -55,6 +56,7 @@ static U arena_limit;
 static atomic_int worker_done;
 static pthread_t worker;
 static struct {
+    U gate, fsync_ns;
     U setup, opening, stat, copying, closing;
     U header_ns, payload_ns, combined_ns, wal_calls;
     U start, cpu, input, fetch, longest, calls, join, launch, append, sync;
@@ -171,6 +173,8 @@ static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos)
     }
 }
 
+#include "src/insert/groups.h"
+
 static Generation *other(Generation *g) {
     return g == generations ? generations+1 : generations;
 }
@@ -191,14 +195,23 @@ static void *write_cut(void *arg) {
 #endif
     U t = wal_clock();
     Pacer p = {.start=t};
-    for (U i=0; i<g->ranges; ++i) {
-        Span r = g->spans[i];
-        write_paced(&p,store,g->bytes+r.offset,r.length,r.pos);
+    U prep = 0;
+#ifdef __linux__
+    if (g->prepare_insert && sync_policy>=3) {
+        prep = write_insert_groups(g,&p);
+    } else
+#endif
+    {
+        for (U i=0; i<g->ranges; ++i) {
+            Span r = g->spans[i];
+            write_paced(&p,store,g->bytes+r.offset,r.length,r.pos);
+        }
+        if (g->prepare_insert) prep = prepare_insert_sync(store);
     }
     U written = wal_clock();
     boundary("wal-written");
     if (syncfd(store)) _exit(7);
-    U synced = wal_clock();
+    U synced = wal_clock(), data_gate = gate_ns, data_call = syscall_ns;
     boundary("wal-data");
     if (publish(g->limit,g->manifest,g->manifest_bytes,&p)) _exit(8);
     U published = wal_clock();
@@ -209,11 +222,11 @@ static void *write_cut(void *arg) {
     U end = wal_clock();
     fprintf(stderr,"{\"cut\":%llu,\"bytes\":%llu,\"start\":%llu,\"end\":%llu,"
             "\"write_ns\":%llu,\"sync_ns\":%llu,\"publish_ns\":%llu,\"reset_ns\":%llu,"
-            "\"chunks\":%llu,\"largest\":%llu,\"sleep_ns\":%llu,\"head_bytes\":%llu,"
+            "\"prepare_ns\":%llu,\"data_gate_ns\":%llu,\"data_call_ns\":%llu,\"chunks\":%llu,\"largest\":%llu,\"sleep_ns\":%llu,\"head_bytes\":%llu,"
             "\"reserve_bytes\":%llu,\"reserve_errno\":%llu,\"reserve_ns\":%llu,"
             "\"max_write_ns\":%llu,\"write_at\":%llu,\"write_pos\":%llu,\"write_bytes\":%llu}\n",
             g->cut,g->length,t,end,written-t,synced-written,published-synced,end-published,
-            p.calls,p.largest,p.slept,g->manifest ? g->manifest_bytes : (U)HEAD,
+            prep,data_gate,data_call,p.calls,p.largest,p.slept,g->manifest ? g->manifest_bytes : (U)HEAD,
             reserve.bytes,reserve.error,reserve.ns,p.longest,p.at,p.pos,p.bytes);
     atomic_store(&worker_done,1);
     return NULL;
@@ -233,6 +246,7 @@ static void checkpoint(void) {
     if (!active->length) return;
     U t = wal_clock();
     seal_generation(active);
+    active->prepare_insert = sync_policy>=2 && mode==6;
     frozen = active;
     active = other(frozen);
     if (active->length || active->log_bytes) exit(2);
@@ -277,6 +291,12 @@ U bk_wal_open(U reuse) {
     managed_wal = !!reuse;
     compact_wal = reuse>=2;
     elastic = reuse==3;
+#ifdef __linux__
+    sync_policy = elastic ? setting("NX_WAL_SYNC_POLICY",0,4) : 0;
+#else
+    sync_policy = elastic ? setting("NX_WAL_SYNC_POLICY",0,2) : 0;
+#endif
+    atomic_store(&collisions,0);
     initial_reserve = initial_errors = initial_attempts = 0;
     reserve_bytes = elastic ? setting("NX_WAL_RESERVE_MIB",0,32)*CHUNK : 0;
     arena_limit = elastic ? ARENA+HIGH_WATER-CUT : ARENA;
@@ -393,6 +413,8 @@ static void log_edit(U delta_crc) {
     U written = wal_clock();
     if (syncfd(active->fd)) exit(8);
     times.sync = wal_clock()-written;
+    times.gate = gate_ns;
+    times.fsync_ns = syscall_ns;
     times.append = written-t;
     boundary("wal-sync");
 }
@@ -439,7 +461,7 @@ static U wal_end(U rows, U height) {
     U rd = ok ? io.ri_diskio_bytesread-initial_io.ri_diskio_bytesread : 0;
     U wr = ok ? io.ri_diskio_byteswritten-initial_io.ri_diskio_byteswritten : 0;
     fprintf(stderr,"{\"mode\":%llu,\"rows\":%llu,\"levels\":%llu,\"start\":%llu,\"ns\":%llu,"
-            "\"header_ns\":%llu,\"payload_ns\":%llu,\"combined_ns\":%llu,\"wal_calls\":%llu,"
+            "\"gate_ns\":%llu,\"fsync_ns\":%llu,\"collisions\":%llu,\"header_ns\":%llu,\"payload_ns\":%llu,\"combined_ns\":%llu,\"wal_calls\":%llu,"
             "\"setup_ns\":%llu,\"open_ns\":%llu,\"stat_ns\":%llu,\"copy_ns\":%llu,\"close_ns\":%llu,"
             "\"cpu_ns\":%llu,\"input_ns\":%llu,\"read_ns\":%llu,\"max_read_ns\":%llu,"
             "\"preads\":%llu,\"reads\":%llu,\"append_ns\":%llu,\"sync_ns\":%llu,"
@@ -449,7 +471,7 @@ static U wal_end(U rows, U height) {
             "\"evictions\":%llu,\"bypass\":%llu,\"parallel\":%llu,"
             "\"read_at\":%llu,\"read_pos\":%llu,\"read_bytes\":%llu,"
             "\"io_ok\":%llu,\"disk_read\":%llu,\"disk_write\":%llu,\"deferred\":%llu}\n",mode,rows,height,times.start,stop-times.start,
-            times.header_ns,times.payload_ns,times.combined_ns,times.wal_calls,
+            times.gate,times.fsync_ns,atomic_load(&collisions),times.header_ns,times.payload_ns,times.combined_ns,times.wal_calls,
             times.setup,times.opening,times.stat,times.copying,times.closing,
             cpu,times.input,times.fetch,times.longest,times.calls,reads,times.append,times.sync,
             times.join,times.launch,size-physical_start,mode>=6 && mode<=8 ? length+RECORD : 0,
@@ -503,9 +525,9 @@ U bk_wal_next(void) {
             }
             recovering = 0;
             fprintf(stderr,"{\"ready\":%llu,\"replayed\":%llu,\"size\":%llu,\"seq\":%llu,"
-                    "\"reserve_target\":%llu,\"reserved\":%llu,\"attempts\":%llu,\"errors\":%llu,"
+                    "\"sync_policy\":%llu,\"reserve_target\":%llu,\"reserved\":%llu,\"attempts\":%llu,\"errors\":%llu,"
                     "\"cache_bytes\":%llu,\"chunk_bytes\":%llu,\"rate\":%llu}\n",
-                    wal_clock()-replay_start,replayed,size,seq,reserve_bytes,initial_reserve,initial_attempts,initial_errors,cache_budget,chunk_bytes,rate);
+                    wal_clock()-replay_start,replayed,size,seq,sync_policy,reserve_bytes,initial_reserve,initial_attempts,initial_errors,cache_budget,chunk_bytes,rate);
             reset_command();
         }
         unsigned char cmd;

@@ -615,6 +615,42 @@ sh bulk/ubuntu-vm.sh stop
 
 生の測定値は bulk/out/platform、CSV は bulk/out/reports に保存します。同名の結果は更新されます。Ubuntu で直接操作するときは `sh bulk/ubuntu-vm.sh ssh` を使い、ゲストで `export PATH="$HOME/pg19/bin:$PATH"` を実行します。VM は 4 vCPU、8 GiB、最大 64 GiB の仮想ディスクを使用します。ホストの空き領域には余裕を持たせてください。測定後、停止中に `sh bulk/ubuntu-vm.sh trim` を実行すると、空き領域の通知を有効にして一度起動し、ゲストの fstrim が終了したら停止します。
 
+## WAL と書き戻しの同期
+
+[両 OS の比較と連続試験](../naxus-docs/development/dbms/sync.md)・[短期比較](bulk/sync_probe.py)・[長時間試験](bulk/sync_soak.py)・[集計](bulk/report_sync.py)。
+
+wal-elastic の `NX_WAL_SYNC_POLICY` は 0 で従来の並行同期、1 で fsync の相互排他、2 でさらに Linux の挿入が世代を切り替えたときにデータを先に書き戻します。既定値は 0 です。Mac では 1 と 2 の同期方法は同じです。Linux 限定の 3 は挿入の世代を 4 MiB 書き込むごとに先行書き出しを行います。4 ではさらに 4 MiB ごとの所要時間に 384 MiB/s 相当の下限を設けます。いずれも応答前の WAL 同期を維持します。
+
+前節の VM を作成済みで停止している状態から、次の順に実行します。試験の途中で止まった場合は、同じ実行ファイル・設定・測定条件のときだけ `--resume` で完了した試行を再利用できます。両試験とも同名の生データを更新します。
+
+```sh
+cd bulk
+sh ubuntu-vm.sh start
+sh ubuntu-vm.sh build
+sh ubuntu-vm.sh ssh 'cd bulk && export PATH="$HOME/pg19/bin:$PATH" && python3 -Bu sync_probe.py && python3 -Bu sync_soak.py --variants ordered pg'
+sh ubuntu-vm.sh ssh 'cd bulk && NX_WAL_SYNC_POLICY=2 python3 -B check_linux.py'
+sh ubuntu-vm.sh stop
+sh ubuntu-vm.sh trim
+sh ubuntu-vm.sh start
+sh ubuntu-vm.sh ssh 'cd bulk && NX_WAL_SYNC_POLICY=3 python3 -B check_linux.py && python3 -Bu sync_probe.py --groups && python3 -Bu sync_soak.py --variants base groups'
+sh ubuntu-vm.sh stop
+sh ubuntu-vm.sh trim
+sh ubuntu-vm.sh start
+sh ubuntu-vm.sh ssh 'cd bulk && NX_WAL_SYNC_POLICY=4 python3 -B check_linux.py && python3 -Bu sync_soak.py --variants paced --sizes 10000000 && python3 -Bu sync_probe.py --paced && python3 -Bu sync_soak.py --variants paced --sizes 100000 1000000'
+sh ubuntu-vm.sh stop
+sh ubuntu-vm.sh trim
+sh ubuntu-vm.sh start
+sh ubuntu-vm.sh ssh 'cd bulk && python3 -Bu sync_soak.py --repeat'
+sh ubuntu-vm.sh ssh 'cd bulk && tar cf - out/sync/Linux-*.json out/sync/repeat/Linux-*.json' | tar xf -
+sh ubuntu-vm.sh stop
+sh ubuntu-vm.sh trim
+py=../.work/layout312/bin/python
+"$py" -Bu sync_probe.py
+"$py" -Bu sync_soak.py
+NX_WAL_SYNC_POLICY=2 NX_WAL_RESERVE_MIB=8 "$py" -B check_tree_wal.py ../.work/sdk
+"$py" -B report_sync.py
+```
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。

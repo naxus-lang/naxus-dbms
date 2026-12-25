@@ -68,11 +68,7 @@ static void discard(void) {
     if (pending) unlink(temp);
     if (new_nodes) unlink(nodes);
 }
-static int syncfd(int fd) {
-    int r;
-    do r = fsync(fd); while (r < 0 && errno == EINTR);
-    return r;
-}
+#include "sync-order.h"
 static U unpack(const unsigned char *p, int n) {
     U v = 0;
     while (n--) v = (v<<8) | *p++;
