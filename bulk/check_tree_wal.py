@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import select
 import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
@@ -21,7 +22,7 @@ def key(i):
 
 
 def verify(exe, root, managed):
-    service = "wal-reuse" if managed else "wal"
+    service = ("wal","wal-reuse","wal-compact","wal-elastic")[managed]
     model = {key(i*2): b"x" for i in range(20000)}
     def run(commands, code=0, rows=None, kill=None, command=service):
         if rows is not None:
@@ -72,6 +73,30 @@ def verify(exe, root, managed):
                              (11,8,[(key(0),b""),(key(50001),b"")])]:
         run([mode], code, rows)
         scan()
+    if managed==3:
+        # Stop the first worker indefinitely. A fixed 32 MiB boundary
+        # would block the next group of edits before we can kill the process.
+        with sp.Popen([exe,service],cwd=root,stdin=sp.PIPE,stderr=sp.PIPE,stdout=sp.DEVNULL,
+                      env=dict(os.environ,NX_BULK_HOLD="1")) as p:
+            try:
+                require("ready" in json.loads(p.stderr.readline()),"startup")
+                deferred = 0
+                for turn in range(55):
+                    changes = [(key(i*2),bytes([turn])) for i in range(0,20000,31)]
+                    (root/"batch").write_bytes(pack(changes))
+                    p.stdin.write(bytes([7]))
+                    p.stdin.flush()
+                    require(select.select([p.stderr],[],[],5)[0],"blocked at soft limit")
+                    m = json.loads(p.stderr.readline())
+                    require(m["mode"]==7 and not m["join_ns"],m)
+                    deferred += m["deferred"]
+                    model.update(changes)
+                require(deferred>1,"no deferred cuts")
+            finally:
+                p.kill()
+        run([],2,command="wal-compact")
+        scan([9,3])
+        scan()
     # The second acknowledged transaction depends on a still-frozen root.
     (root/"batch").write_bytes(pack([(key(100),b"first")]))
     with sp.Popen([exe,service],cwd=root,stdin=sp.PIPE,stderr=sp.PIPE,stdout=sp.DEVNULL,
@@ -110,7 +135,7 @@ def verify(exe, root, managed):
     model[key(400)] = b"z"*65536
     scan()
     second = log.read_bytes()[len(saved):]
-    require(second[:4]==(b"NWR3" if managed else b"NWL1"),"second record")
+    require(second[:4]==(b"NWL1",b"NWR3",b"NWR4",b"NWR5")[managed],"second record")
     for corrupted in (second, saved+saved, second+saved):
         log.write_bytes(corrupted)
         run([],2)
@@ -126,10 +151,10 @@ def main(sdk):
         shutil.copytree(ROOT/"src",project/"src")
         build(sdk, project=project, faults=True)
         for profile in ("debug","release"):
-            for managed in (False,True):
+            for managed in range(4):
                 with TemporaryDirectory(dir=project) as path:
                     verify(project/"out"/profile/"kv-bulk", Path(path),managed)
-            print(profile, "WAL kill x22, two-segment loss of process, conflicts, CRC, range, scans OK")
+            print(profile, "WAL kill x46, two-segment loss of process, conflicts, CRC, range, scans OK")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-import { Buffers } from './buffers.nx';
-import { bk_take } from './io-ffi.nx';
+import { Buffers } from '../buffers.nx';
+import { bk_take } from '../io-ffi.nx';
 
 // Only offsets move during sorting. Row bodies stay in slot 35.
-class EditBatch {
+class UpdateBatch {
   constructor(private buf: Buffers) {}
 
   compare(at: int, slot: int, key: int): int {
@@ -39,15 +39,12 @@ class EditBatch {
     return true;
   }
 
-  parse(mode: int, keys: List<int>): int {
+  parse(keys: List<int>): int {
     if (this.buf.header() == false) { return 2; }
     let tmp = new List<int> {};
     let pos = 0;
     let bytes = this.buf.frame();
     for (; bytes > 0; ) {
-      if (mode == 8) {
-        if (bytes != 10 + this.buf.get(0, 2, 4)) { return 2; }
-      }
       if (keys.length() >= 65536) { return 6; }
       if (pos + bytes > 67108864) { return 6; }
       this.buf.move(35, pos, 0, 0, bytes);

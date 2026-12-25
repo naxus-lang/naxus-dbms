@@ -405,7 +405,19 @@ python3 -B bulk/append_series.py
 
 `insert`・`update`・`delete` は 1 回に同じ操作を 1〜65,536 件受け付け、まとめて 1 回だけ同期確定します。キーの入力順は任意で、同じキーの重複は不可です。各行の長さを含む COPY の行部分の合計は 64 MiB までです。キーと値の長さは上の表と同じです。キー順を維持した大量取込には従来の `load`・`append` が使えます。
 
-[入力の検査と整列](bulk/src/edit-batch.nx)ではバイト列を保持したまま行位置だけを整列します。[多段索引の部分変更](bulk/src/edit-tree.nx)では近いキーへの変更をまとめ、対象の葉と上位の経路を新規に保存します。完全に空の葉は取り除きます。疎な葉の結合は未実装です。旧版の自動回収は `load-reuse`・`replace-reuse` で作成した木が対象です。
+#### 多段索引の変更は操作ごとに分けます（VSA）
+
+[入口](bulk/src/main.nx)で操作を選びます。通常の変更と WAL 再生は同じ操作実装を使います。入力の検査・整列、木の探索・変更、書き戻しの延長判定を操作別に保ちます。性能改善は対象のディレクトリ内で行い、別の操作への適用は個別に測定して判断します。
+
+| 操作 | 入力 | 木の変更 | 世代延長 |
+|---|---|---|---|
+| 挿入 | [検査と整列](bulk/src/insert/insert-batch.nx) | [重複拒否と葉の分割](bulk/src/insert/insert-tree.nx) | [挿入の判定](bulk/src/insert/writeback.h) |
+| 更新 | [検査と整列](bulk/src/update/update-batch.nx) | [既存値の置換](bulk/src/update/update-tree.nx) | [更新の判定](bulk/src/update/writeback.h) |
+| 削除 | [検査と整列](bulk/src/delete/delete-batch.nx) | [既存値の除去](bulk/src/delete/delete-tree.nx) | [削除の判定](bulk/src/delete/writeback.h) |
+
+ページの読み書き、空き管理、WAL の同期・公開・復旧と容量上限は共有します。共有部を変更する場合は、3 操作ごとに正しさ、p99、最大値、保存完了までの時間を確認します。[独立性の試験](bulk/check_slices.py)では、診断ビルドで更新の延長だけを無効にし、挿入と削除で延長できることを確かめます。[試験結果と限界](../naxus-docs/development/dbms/slices.md)も参照してください。
+
+入力のバイト列を保持したまま行位置だけを整列します。多段索引の部分変更では近いキーへの変更をまとめ、対象の葉と上位の経路を新規に保存します。完全に空の葉は取り除きます。疎な葉の結合は未実装です。旧版の自動回収は `load-reuse`・`replace-reuse` で作成した木が対象です。
 
 ```sh
 python3 -B bulk/build.py .work/sdk
@@ -539,6 +551,29 @@ for engine in pg nx; do
 done
 "$py" -B bulk/managed_reads.py report bulk/out/managed-wal --dest bulk/out/reports
 ```
+
+### 世代内の旧版再利用、表の詰め直しと並行読み取り
+
+[3 規模での検証・詳細な再実行手順](../naxus-docs/development/dbms/compact-wal.md)・[保存と公開の提案](../naxus-docs/adr/dbms/0019-compact-wal.md)
+
+- `kv-bulk wal-compact` は前節と同じ専用表・バイナリ命令を使います。編集中の世代で不要になった 16 KiB 以下、256 B 単位の領域を同じ長さのデータで再利用します。未反映の WAL 形式は `NWR4` です。`wal-reuse` の `NWR3` と互換性がないため、未反映ログがある表は作成したコマンドで開いてください。空きの再利用だけでは本体ファイルの長さは縮みません。
+- `NX_INDEX_MIB` の総予算を 2 / 4 / 8 KiB の枠に配分します。保存済みの表で単一キーの照会が続くと、[本文を最大 4 系列で読む処理](bulk/wal-points.h)を使います。`NX_POINT_PARALLEL=0` で従来の読み出しに切り替えます。`NX_WAL_SERIAL=1` は書き戻し開始のたびに終了を待つ診断設定です。通常は 0 です。
+- [表の詰め直し](bulk/compact_tree.py)は専用の試験表に対する明示的な保守操作です。`wal-compact` を終了してから `.work/layout312/bin/python -B bulk/compact_tree.py 表ディレクトリ` を実行します。ログを反映し、表全体を新しい本体に再構築して公開し、旧本体を削除します。新旧の本体と構築用の一時領域が必要です。途中に別の変更があると公開を拒否します。中断後に残った一時ファイルの自動清掃は未実装です。
+- [比較と再起動照合](bulk/compact_probe.py)は旧版 `e84ecb4` をローカル履歴からビルドします。[複製後の検索](bulk/cold_points.py)は APFS の `clonefile` を必要とします。[同期の単独試験](bulk/sync_window.py)は一時ファイルだけに書き込みます。[集計](bulk/report_compact.py)は `bulk/out/compact` を入力とします。生ログはコミットしません。
+
+```sh
+py=.work/layout312/bin/python
+"$py" -B bulk/build.py .work/sdk
+"$py" -B bulk/check_tree_wal.py .work/sdk
+"$py" -B bulk/check_managed.py
+"$py" -B bulk/check_compact.py
+```
+
+### 連続更新中の世代延長
+
+`kv-bulk wal-elastic` は `load-reuse` の表を使い、先行世代の書き戻し中だけ次の世代を延長します。取引ごとに WAL を同期し、変更バッファ 2 個の合計上限は 384 MiB です。未反映の WAL は `NWR5` です。別方式への変更や `compact_tree.py` での保守の前に、同じ方式で命令 9 の正常終了を確認してプロセスを終了してください。
+
+[比較と再実行手順](../naxus-docs/development/dbms/elastic-wal.md)・[世代境界と再生](../naxus-docs/adr/dbms/0020-elastic-wal.md)・[通常測定](bulk/elastic_probe.py)・[書き戻しを遅らせる対照試験](bulk/elastic_stall.py)
 
 ## DBMS 性能比較基盤
 

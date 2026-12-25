@@ -25,7 +25,7 @@ def queries(n,run,kind):
         yield data,expected
 
 
-def trials(d,n,db=None):
+def trials(d,n,db=None,previous=None):
     src,batch,result = d/"base",d/"batch",d/"result"
     base(src,n)
     if db:
@@ -34,7 +34,8 @@ def trials(d,n,db=None):
         native(d,"load-reuse",src,result)
     samples = []
     for run in (1,2):
-        engines = ["pg"] if db else ["managed","uncached"][::1 if run==1 else -1]
+        variants = ["compact","previous","inline","uncached"] if previous else ["managed","uncached"]
+        engines = ["pg"] if db else variants[::1 if run==1 else -1]
         for kind in (["repeat","changing"] if run==1 else ["changing","repeat"]):
             for engine in engines:
                 if db:
@@ -48,8 +49,11 @@ def trials(d,n,db=None):
                         result.unlink()
                         group.append(m)
                 else:
-                    env = dict(os.environ,NX_INDEX_MIB="64" if engine=="managed" else "0")
-                    with client(d,result,"wal-reuse",EXE,env) as c:
+                    env = dict(os.environ,NX_INDEX_MIB="0" if engine=="uncached" else "64",
+                               NX_POINT_PARALLEL="0" if engine=="inline" else "1")
+                    command = "wal-compact" if previous and engine!="previous" else "wal-reuse"
+                    binary = previous if engine=="previous" else EXE
+                    with client(d,result,command,binary,env) as c:
                         group = []
                         for data,expected in queries(n,run,kind):
                             batch.write_bytes(data)

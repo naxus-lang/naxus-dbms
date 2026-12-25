@@ -83,7 +83,7 @@ static void data_name(void) {
 // The last committed free map is sorted. Retirements are separate so an
 // operation can never overwrite something reachable from its starting root.
 enum { FOOT=52, ENTRY=16, PREFIX=HEAD+FOOT, MAX_EXTENT=66048 };
-static int recycling, pinned, wal_enabled, managed_wal;
+static int recycling, pinned, wal_enabled, managed_wal, compact_wal;
 static U durable_seq;
 static void cache_forget(U pos);
 static U committed, reclaimed, retired, free_bytes, added;
@@ -443,7 +443,7 @@ U bk_resume(void) {
     return 0;
 }
 
-typedef struct { U start, used, calls, largest, slept; } Pacer;
+typedef struct { U start, used, calls, largest, slept, longest, at, pos, bytes; } Pacer;
 static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos);
 static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     unsigned char b[HEAD] = {'N','X','H','1'};
@@ -576,7 +576,11 @@ static void fetch_file(unsigned char *data, U offset, U bytes) {
         if (!n) exit(2);
         p += n;
     }
-    if (t) wal_read_time(wal_clock()-t);
+    if (t) {
+        U ns = wal_clock()-t;
+        times.fetch += ns;
+        trace_read(t,ns,offset,bytes);
+    }
 }
 static void fetch(unsigned char *data, U offset, U bytes) {
     if (wal_enabled) wal_fetch(data,offset,bytes);
@@ -622,7 +626,9 @@ U bk_read(U s, U offset, U bytes) {
     transferred += bytes;
     return bk_get(s,bytes-4,4) == crc32(0,data,(uInt)bytes-4);
 }
+#include "wal-points.h"
 void bk_out(U s, U at, U n) {
+    if (queued) flush_points();
     if (fwrite(ptr(s,at,n),1,n,stdout) != n) exit(7);
 }
 U bk_end(U rows, U height, U leaves, U blocks) {

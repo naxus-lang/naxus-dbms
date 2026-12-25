@@ -1,11 +1,22 @@
 import { Process } from '@naxus/process/process';
-import { EditTree } from './edit-tree.nx';
+import { InsertTree } from './insert/insert-tree.nx';
+import { UpdateTree } from './update/update-tree.nx';
+import { DeleteTree } from './delete/delete-tree.nx';
 import { BulkTree } from './bulk-tree.nx';
 import { TreeReader } from './tree-reader.nx';
 import { bk_open, bk_wal_open, bk_wal_next } from './io-ffi.nx';
 
 class App {
-  constructor(private process: Process, private tree: BulkTree, private reader: TreeReader, private edits: EditTree) {}
+  constructor(private process: Process, private tree: BulkTree, private reader: TreeReader, private insertTree: InsertTree,
+              private updateTree: UpdateTree,
+              private deleteTree: DeleteTree) {}
+  mutate(mode: int): double {
+    if (mode == 6) { return this.insertTree.apply(); }
+    if (mode == 7) { return this.updateTree.apply(); }
+    if (mode == 8) { return this.deleteTree.apply(); }
+    return 2.0;
+  }
+
   // Both redo and foreground mutations take the same validated tree path.
   serve(reuse: int): double {
     let status = int(bk_wal_open(u64(reuse)));
@@ -13,7 +24,7 @@ class App {
     let mode = int(bk_wal_next());
     for (; mode > 0; ) {
       let code = 0.0;
-      if (mode >= 6) { code = this.edits.apply(mode); }
+      if (mode >= 6) { code = this.mutate(mode); }
       else { code = this.reader.read(mode); }
       if (code != 0.0) { return code; }
       mode = int(bk_wal_next());
@@ -25,6 +36,8 @@ class App {
     let args = this.process.args();
     if (args.length() != 1) { return 1.0; }
     if (args[0] == "wal") { return this.serve(0); }
+    if (args[0] == "wal-elastic") { return this.serve(3); }
+    if (args[0] == "wal-compact") { return this.serve(2); }
     if (args[0] == "wal-reuse") { return this.serve(1); }
     let mode = 0;
     if (args[0] == "load-reuse") { return this.tree.createSplit(11); }
@@ -44,7 +57,7 @@ class App {
     if (code != 0) { return double(code); }
     if (mode < 3) { return this.tree.load(false); }
     if (mode == 5) { return this.tree.load(true); }
-    if (mode >= 6) { return this.edits.apply(mode); }
+    if (mode >= 6) { return this.mutate(mode); }
     return this.reader.read(mode);
   }
 }

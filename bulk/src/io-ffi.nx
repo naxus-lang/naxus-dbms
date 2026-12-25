@@ -17,6 +17,7 @@ extern "C" function bk_retire(pos: u64, bytes: u64): void;
 extern "C" function bk_extent(slot: u64, bytes: u64, reserve: u64, together: u64): u64;
 extern "C" function bk_write(slot: u64, bytes: u64): u64;
 extern "C" function bk_read(slot: u64, offset: u64, bytes: u64): u64;
+extern "C" function bk_point(slot: u64, at: u64, key: u64, pos: u64, n: u64): u64;
 extern "C" function bk_out(slot: u64, at: u64, n: u64): void;
 extern "C" function bk_wal_open(reuse: u64): u64;
 extern "C" function bk_wal_next(): u64;

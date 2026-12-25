@@ -12,20 +12,20 @@ from check_bulk import pack
 from check_reuse import audit, key
 
 
-def test(exe,d):
+def test(exe,d,command):
     model = {key(i):i.to_bytes(4,"big") for i in range(24000)}
     batch,result = d/"batch",d/"result"
     sp.run([exe,"load-reuse"],cwd=d,input=pack(sorted(model.items())),stderr=sp.PIPE,check=True)
     nodes, = d.glob("nodes.*")
     with nodes.open("rb") as reader:
         fcntl.flock(reader,fcntl.LOCK_SH)
-        check(sp.run([exe,"wal-reuse"],cwd=d,input=b"").returncode==9,"pinned root")
+        check(sp.run([exe,command],cwd=d,input=b"").returncode==9,"pinned root")
     env = dict(os.environ,NX_INDEX_MIB="1",NX_WAL_CHUNK_KIB="4",NX_WAL_MIB_S="128")
     rng = random.Random(29401)
     def select(c,lo,hi):
         batch.write_bytes(pack([(key(lo),key(hi))]))
         return c.select(pack((key(i),model[key(i)]) for i in range(lo,hi+1) if key(i) in model))
-    with client(d,result,"wal-reuse",exe,env) as c:
+    with client(d,result,command,exe,env) as c:
         check(0<c.initial["cache_bytes"]<=1024**2,"bound")
         check(select(c,0,23999)["evictions"]>0,"did not exercise LRU")
         select(c,500,540)
@@ -54,7 +54,7 @@ def test(exe,d):
         check(reused>0,"no reuse")
         check(any(r["sleep_ns"] for r in c.jobs),"pacing")
         check(all(r["largest"]<=4096 for r in c.jobs),"write bound")
-    with client(d,result,"wal-reuse",exe,dict(env,NX_INDEX_MIB="0")) as c:
+    with client(d,result,command,exe,dict(env,NX_INDEX_MIB="0")) as c:
         check(c.initial["replayed"]==4 and c.initial["cache_bytes"]==0,c.initial)
         a = select(c,0,23999)
         check(a["hits"]==0 and a["bypass"]>0,"cache disabled")
@@ -66,16 +66,16 @@ def test(exe,d):
         bad = bytearray(saved)
         bad[at] ^= 1
         head.write_bytes(bad)
-        check(sp.run([exe,"wal-reuse"],cwd=d,input=b"").returncode==2,at)
+        check(sp.run([exe,command],cwd=d,input=b"").returncode==2,at)
     head.write_bytes(saved)
-    with client(d,result,"wal-reuse",exe,env) as c:
+    with client(d,result,command,exe,env) as c:
         check(c.initial["replayed"]==0 and c.initial["seq"]==36,c.initial)
         c.request(3)
     check(result.read_bytes()==pack(sorted(model.items())),"scan")
     print(exe.parent.name,"managed cache, bounds, pinning, pacing, CRC, 36 edits, 9 audits, replay OK")
 
 
-def grouped(exe,d):
+def grouped(exe,d,command):
     # The largest supported keys give a four-level tree without a large
     # value file. Exercise the 64 KiB branch allocator and its free tails.
     def name(i):
@@ -83,7 +83,7 @@ def grouped(exe,d):
     model = {name(i):b"" for i in range(175000)}
     batch,result = d/"batch",d/"result"
     sp.run([exe,"load-reuse"],cwd=d,input=pack(model.items()),stderr=sp.PIPE,check=True)
-    with client(d,result,"wal-reuse",exe) as c:
+    with client(d,result,command,exe) as c:
         for turn in range(4):
             edits = [(name(i),bytes([turn])*20) for i in range(1,175000,631)]
             batch.write_bytes(pack(edits))
@@ -97,7 +97,7 @@ def grouped(exe,d):
                 check(audit(d,model)==cp["free"],"group inventory")
     # Page-cache and writeback settings may change between commit and redo.
     env = dict(os.environ,NX_WAL_MIB_S="0",NX_INDEX_MIB="0",NX_WAL_CHUNK_KIB="32")
-    with client(d,result,"wal-reuse",exe,env) as c:
+    with client(d,result,command,exe,env) as c:
         check(c.initial["replayed"]==1,c.initial)
         cp = c.request(9)
         check(audit(d,model)==cp["free"],"group replay")
@@ -107,7 +107,8 @@ def grouped(exe,d):
 
 if __name__=="__main__":
     for profile in ("debug","release"):
-        with TemporaryDirectory() as tmp:
-            test(ROOT/"out"/profile/"kv-bulk",Path(tmp))
-        with TemporaryDirectory() as tmp:
-            grouped(ROOT/"out"/profile/"kv-bulk",Path(tmp))
+        for command in ("wal-reuse","wal-compact"):
+            with TemporaryDirectory() as tmp:
+                test(ROOT/"out"/profile/"kv-bulk",Path(tmp),command)
+            with TemporaryDirectory() as tmp:
+                grouped(ROOT/"out"/profile/"kv-bulk",Path(tmp),command)

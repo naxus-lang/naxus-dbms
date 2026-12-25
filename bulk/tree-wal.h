@@ -2,23 +2,54 @@
 // COPY stream, not a second implementation of index routing or node splits.
 // One immutable generation can be written back while its successor grows.
 #include <pthread.h>
+#include <stdatomic.h>
+#include <libproc.h>
+static struct rusage_info_v2 initial_io;
+static int sample_io(struct rusage_info_v2 *v) {
+    return !proc_pid_rusage(getpid(),RUSAGE_INFO_V2,(rusage_info_t *)v);
+}
 enum { RECORD=48, CUT=32*CHUNK, ARENA=128*CHUNK, WIRE=BATCH_BYTES+21 };
 static unsigned char wire[WIRE];
 static U length, consumed, mode, before, expected_end, expected_crc;
 static U replayed, log_pos, last_end, replay_start;
 static int recovering, second;
+// NWR5 permits a longer active segment while the preceding cut is
+// publishing. Keep the same 96 MiB headroom for the last transaction.
+enum { HIGH_WATER=96*CHUNK, LOGICAL_LIMIT=192*CHUNK };
+#include "src/insert/writeback.h"
+#include "src/update/writeback.h"
+#include "src/delete/writeback.h"
+
+static int may_defer(U op, U staged, U folded, U logged) {
+    // These limits protect replay and the space for one more transaction.
+    if (staged >= HIGH_WATER || staged+folded >= LOGICAL_LIMIT || logged >= CUT) return 0;
+    switch (op) {
+    case 6: return defer_insert(staged, folded, logged);
+    case 7: return defer_update(staged, folded, logged);
+    case 8: return defer_delete(staged, folded, logged);
+    default: return 0;
+    }
+}
+static int elastic;
+static U arena_limit;
+static atomic_int worker_done;
 static pthread_t worker;
 static struct {
     U start, cpu, input, fetch, longest, calls, join, launch, append, sync;
-    U hits, misses, evictions, bypass, staged;
+    U hits, misses, evictions, bypass, staged, parallel;
+    U read_at, read_pos, read_bytes, io_ok, deferred;
 } times;
 
 static U wal_clock(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static U wal_cpu(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
-static void wal_read_time(U ns) {
+static void trace_read(U start, U ns, U pos, U bytes) {
     ++times.calls;
-    times.fetch += ns;
-    if (ns > times.longest) times.longest = ns;
+    if (ns > times.longest) {
+        times.longest = ns;
+        times.read_at = start;
+        times.read_pos = pos;
+        times.read_bytes = bytes;
+    }
 }
 
 static void read_at(int fd, unsigned char *p, U n, U at) {
@@ -81,7 +112,15 @@ static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos)
         }
         U part = chunk_bytes-p->used;
         if (part>n) part = n;
+        U start = wal_clock();
         write_at(fd,data,part,pos);
+        U ns = wal_clock()-start;
+        if (ns>p->longest) {
+            p->longest = ns;
+            p->at = start;
+            p->pos = pos;
+            p->bytes = part;
+        }
         if (part>p->largest) p->largest = part;
         if (++p->calls==1) boundary("wal-chunk");
         if (fd!=store && pos==0) boundary("wal-map-chunk");
@@ -102,6 +141,13 @@ static void *write_cut(void *arg) {
     Generation *g = arg;
 #ifdef NX_FAULTS
     while (getenv("NX_BULK_HOLD")) usleep(1000);
+    // Diagnostic build only. Delay the first generation, never the WAL.
+    static int first = 1;
+    if (first) {
+        first = 0;
+        U ms = setting("NX_BULK_STALL_MS",0,2000);
+        if (ms) pace(wal_clock()+ms*1000000);
+    }
 #endif
     U t = wal_clock();
     Pacer p = {.start=t};
@@ -121,9 +167,12 @@ static void *write_cut(void *arg) {
     U end = wal_clock();
     fprintf(stderr,"{\"cut\":%llu,\"bytes\":%llu,\"start\":%llu,\"end\":%llu,"
             "\"write_ns\":%llu,\"sync_ns\":%llu,\"publish_ns\":%llu,\"reset_ns\":%llu,"
-            "\"chunks\":%llu,\"largest\":%llu,\"sleep_ns\":%llu,\"head_bytes\":%llu}\n",
+            "\"chunks\":%llu,\"largest\":%llu,\"sleep_ns\":%llu,\"head_bytes\":%llu,"
+            "\"max_write_ns\":%llu,\"write_at\":%llu,\"write_pos\":%llu,\"write_bytes\":%llu}\n",
             g->cut,g->length,t,end,written-t,synced-written,published-synced,end-published,
-            p.calls,p.largest,p.slept,g->manifest ? g->manifest_bytes : (U)HEAD);
+            p.calls,p.largest,p.slept,g->manifest ? g->manifest_bytes : (U)HEAD,
+            p.longest,p.at,p.pos,p.bytes);
+    atomic_store(&worker_done,1);
     return NULL;
 }
 
@@ -145,6 +194,7 @@ static void checkpoint(void) {
     active = other(frozen);
     if (active->length || active->log_bytes) exit(2);
     active->base = position();
+    atomic_store(&worker_done,0);
     if (pthread_create(&worker,NULL,write_cut,frozen)) exit(7);
     times.launch += wal_clock()-t;
 }
@@ -165,7 +215,7 @@ static U open_log(Generation *g, int d, const char *name) {
     struct stat st;
     g->fd = openat(d,name,O_RDWR|O_NOFOLLOW|O_NONBLOCK);
     if (g->fd < 0 || fstat(g->fd,&st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) exit(7);
-    g->bytes = malloc(ARENA);
+    g->bytes = malloc(arena_limit);
     if (!g->bytes) exit(7);
     g->log_bytes = st.st_size;
     if (g->log_bytes < RECORD) return UINT64_MAX;
@@ -176,6 +226,9 @@ static U open_log(Generation *g, int d, const char *name) {
 
 U bk_wal_open(U reuse) {
     managed_wal = !!reuse;
+    compact_wal = reuse>=2;
+    elastic = reuse==3;
+    arena_limit = elastic ? ARENA+HIGH_WATER-CUT : ARENA;
     replay_start = wal_clock();
     dir = open(".",O_RDONLY|O_DIRECTORY);
     if (dir < 0) return 7;
@@ -210,6 +263,12 @@ U bk_wal_open(U reuse) {
     return 0;
 }
 
+static const char *record_type(void) {
+    if (elastic) return "NWR5";
+    if (compact_wal) return "NWR4";
+    return managed_wal ? "NWR3" : "NWL1";
+}
+
 static U next_record(void) {
     unsigned char h[RECORD];
     while (active->log_bytes-log_pos >= RECORD) {
@@ -219,7 +278,7 @@ static U next_record(void) {
         expected_end = unpack(h+24,8);
         length = unpack(h+32,4);
         expected_crc = unpack(h+40,4);
-        if (memcmp(h,managed_wal ? "NWR3" : "NWL1",4) || unpack(h+44,4) != crc32(0,h,44) ||
+        if (memcmp(h,record_type(),4) || unpack(h+44,4) != crc32(0,h,44) ||
             unpack(h+8,8) != token || mode < 6 || mode > 8 || length > WIRE ||
             length < 21 || expected_end <= before || expected_end-before > ARENA ||
             (managed_wal && expected_end-before!=1) ||
@@ -244,8 +303,8 @@ static U next_record(void) {
 }
 
 static void log_edit(U delta_crc) {
-    unsigned char h[RECORD] = {'N','W','L','1'};
-    if (managed_wal) memcpy(h,"NWR3",4);
+    unsigned char h[RECORD] = {0};
+    memcpy(h,record_type(),4);
     pack(h+4,4,mode);
     pack(h+8,8,token);
     pack(h+16,8,before);
@@ -275,7 +334,8 @@ static U wal_end(U rows, U height) {
     if (mode >= 6 && mode <= 8) {
         finish_branch();
         times.staged = active->length-staged_start;
-        if (!times.staged) return 2;
+        if (!times.staged && !folded) return 2;
+        if (compact_wal) collect_retired();
         U crc = crc32(allocation_crc,active->bytes+staged_start,(uInt)times.staged);
         if (managed_wal) {
             committed = size;
@@ -288,24 +348,41 @@ static U wal_end(U rows, U height) {
             return 0;
         }
         log_edit(crc);
-        int cut = active->length >= CUT || active->log_bytes >= CUT;
+        int cut = active->length+generation_folded >= CUT || active->log_bytes >= CUT;
 #ifdef NX_FAULTS
         if (!frozen && getenv("NX_BULK_HOLD")) cut = 1;
 #endif
-        if (cut) checkpoint();
+        // No new writer is started while the previous map is pending.
+        // The two WAL files preserve the exact cut boundary for replay.
+        if (elastic && cut && frozen && !atomic_load(&worker_done) &&
+            may_defer(mode, active->length, generation_folded, active->log_bytes)) {
+            times.deferred = 1;
+            cut = 0;
+        }
+        if (cut) {
+            checkpoint();
+            if (serial_write) join_cut();
+        }
     } else if (fflush(stdout)) return 7;
     U stop = wal_clock(), cpu = wal_cpu()-times.cpu;
+    struct rusage_info_v2 io;
+    U ok = times.io_ok && sample_io(&io);
+    U rd = ok ? io.ri_diskio_bytesread-initial_io.ri_diskio_bytesread : 0;
+    U wr = ok ? io.ri_diskio_byteswritten-initial_io.ri_diskio_byteswritten : 0;
     fprintf(stderr,"{\"mode\":%llu,\"rows\":%llu,\"levels\":%llu,\"start\":%llu,\"ns\":%llu,"
             "\"cpu_ns\":%llu,\"input_ns\":%llu,\"read_ns\":%llu,\"max_read_ns\":%llu,"
             "\"preads\":%llu,\"reads\":%llu,\"append_ns\":%llu,\"sync_ns\":%llu,"
             "\"join_ns\":%llu,\"launch_ns\":%llu,\"growth\":%llu,\"wal_bytes\":%llu,"
             "\"size\":%llu,\"pending\":%llu,\"seq\":%llu,\"reused\":%llu,\"retired\":%llu,"
-            "\"slack\":%llu,\"staged\":%llu,\"free\":%llu,\"hits\":%llu,\"misses\":%llu,"
-            "\"evictions\":%llu,\"bypass\":%llu}\n",mode,rows,height,times.start,stop-times.start,
+            "\"folded\":%llu,\"slack\":%llu,\"staged\":%llu,\"free\":%llu,\"hits\":%llu,\"misses\":%llu,"
+            "\"evictions\":%llu,\"bypass\":%llu,\"parallel\":%llu,"
+            "\"read_at\":%llu,\"read_pos\":%llu,\"read_bytes\":%llu,"
+            "\"io_ok\":%llu,\"disk_read\":%llu,\"disk_write\":%llu,\"deferred\":%llu}\n",mode,rows,height,times.start,stop-times.start,
             cpu,times.input,times.fetch,times.longest,times.calls,reads,times.append,times.sync,
             times.join,times.launch,size-physical_start,mode>=6 && mode<=8 ? length+RECORD : 0,
             size,active->length,seq,reclaimed-reused_start,retired-retired_start,
-            slack,times.staged,free_bytes,times.hits,times.misses,times.evictions,times.bypass);
+            folded,slack,times.staged,free_bytes,times.hits,times.misses,times.evictions,times.bypass,times.parallel,
+            times.read_at,times.read_pos,times.read_bytes,ok,rd,wr,times.deferred);
     return 0;
 }
 
@@ -316,6 +393,8 @@ static void reset_command(void) {
     minimum = 32768;
     group_enabled = slack = 0;
     allocation_crc = 0;
+    first_retire = count;
+    folded = 0;
     staged_start = active->length;
     physical_start = size;
     reused_start = reclaimed;
@@ -345,7 +424,7 @@ U bk_wal_next(void) {
                 continue;
             }
             if (active->log_bytes && syncfd(active->fd)) exit(7);
-            if (active->length >= CUT || active->log_bytes >= CUT) {
+            if (active->length+generation_folded >= CUT || active->log_bytes >= CUT) {
                 checkpoint();
                 join_cut();
             }
@@ -367,12 +446,16 @@ U bk_wal_next(void) {
                 free(generations[i].bytes);
                 free(generations[i].spans);
             }
-            free(tags);
-            free(cache);
+            free(slots);
+            for (Pool *c=pools; c<pools+3; ++c) {
+                free(c->tags);
+                free(c->bytes);
+            }
             free(holes);
             return 0;
         }
         times.start = wal_clock();
+        times.io_ok = sample_io(&initial_io);
         times.cpu = wal_cpu();
         mode = cmd;
         before = position();

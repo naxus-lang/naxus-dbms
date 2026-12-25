@@ -1,15 +1,15 @@
-import { Buffers } from './buffers.nx';
-import { TreeReader } from './tree-reader.nx';
-import { BulkTree } from './bulk-tree.nx';
-import { EditBatch } from './edit-batch.nx';
-import { bk_resume, bk_minimum } from './io-ffi.nx';
+import { Buffers } from '../buffers.nx';
+import { TreeReader } from '../tree-reader.nx';
+import { BulkTree } from '../bulk-tree.nx';
+import { UpdateBatch } from './update-batch.nx';
+import { bk_resume, bk_minimum } from '../io-ffi.nx';
 
 // Copy-on-write for one batch of unique keys. Read slots 3..18 pin the
 // recursion path. Slots 19..34 build its replacement from the leaves up.
 // State contains 16 counts, 16 payload ends, and reachable node/leaf counts.
-class EditTree {
+class UpdateTree {
   constructor(private buf: Buffers, private reader: TreeReader, private writer: BulkTree,
-              private batch: EditBatch) {}
+              private batch: UpdateBatch) {}
 
   // A full output node sends a new separator to the next level. Its parent
   // may itself split, so each level stages its own separator above the page.
@@ -135,7 +135,7 @@ class EditTree {
     return 0;
   }
 
-  single(mode: int, n: int, end: int, item: int, state: List<int>): int {
+  single(n: int, end: int, item: int, state: List<int>): int {
     let at = this.locate(3, end, n, item);
     if (at < 0) { return 2; }
     let exists = false;
@@ -144,56 +144,22 @@ class EditTree {
       if (key < 0) { return 2; }
       exists = this.batch.compare(item, 3, key) == 0;
       if (exists) {
-        if (mode != 6) {
-          if (this.buf.retireValue(key, this.buf.limit(0)) == false) { return 2; }
-        }
+        if (this.buf.retireValue(key, this.buf.limit(0)) == false) { return 2; }
       }
     }
-    if (mode == 6) {
-      if (exists) { return 5; }
-    } else {
-      if (exists == false) { return 11; }
-    }
+    if (exists == false) { return 11; }
     let err = this.span(0, end, n, 0, at, state);
     if (err != 0) { return err; }
-    if (mode != 8) {
-      if (this.row(item, state) == false) { return 6; }
-    }
-    if (exists) { at = at + 1; }
+    if (this.row(item, state) == false) { return 6; }
+    at = at + 1;
     return this.span(0, end, n, at, n, state);
   }
 
-  // Merge one leaf and its assigned mutations. Updates and deletions must
-  // match existing keys. Failure never publishes an earlier partial result.
-  leaf(mode: int, n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
-    // When an insert spills one old leaf into two, split at a row
-    // boundary near the middle. The hard byte limit always takes priority.
+  leaf(n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
     state[34] = 129;
     if (this.buf.split()) {
       if (hi - lo == 1) {
-        let fits = true;
-        if (mode == 6) {
-          if (n == 128) { fits = false; }
-          if (end + (n + 1) * 4 + 26 + this.buf.get(35, items[lo] + 2, 4) > 16384) { fits = false; }
-        }
-        if (fits) { return this.single(mode, n, end, items[lo], state); }
-      }
-    }
-    if (mode == 6) {
-      let total = n + hi - lo;
-      let bytes = end + total * 4 + 4;
-      for (let k = lo; k < hi; k = k + 1) {
-        let len = this.buf.get(35, items[k] + 2, 4);
-        let value = this.buf.get(35, items[k] + 6 + len, 4);
-        if (this.buf.split()) { value = 12; }
-        bytes = bytes + 10 + len + value;
-      }
-      let split = total > 128;
-      if (bytes > 16384) { split = true; }
-      if (split) {
-        if (bytes <= 32768) {
-          if (total <= 256) { state[34] = (total + 1) / 2; }
-        }
+        return this.single(n, end, items[lo], state);
       }
     }
     let j = lo;
@@ -202,19 +168,10 @@ class EditTree {
       if (key < 0) { return 2; }
       let cmp = 1;
       if (j < hi) { cmp = this.batch.compare(items[j], 3, key); }
-      for (; cmp < 0; ) {
-        if (mode != 6) { return 11; }
-        if (this.row(items[j], state) == false) { return 6; }
-        j = j + 1;
-        cmp = 1;
-        if (j < hi) { cmp = this.batch.compare(items[j], 3, key); }
-      }
+      if (cmp < 0) { return 11; }
       if (cmp == 0) {
-        if (mode == 6) { return 5; }
         if (this.buf.retireValue(key, this.buf.limit(0)) == false) { return 2; }
-        if (mode == 7) {
-          if (this.row(items[j], state) == false) { return 6; }
-        }
+        if (this.row(items[j], state) == false) { return 6; }
         j = j + 1;
       } else {
         let len = this.buf.get(3, key, 4);
@@ -222,17 +179,14 @@ class EditTree {
         if (this.add(0, 3, key - 2, bytes, state) == false) { return 6; }
       }
     }
-    for (; j < hi; j = j + 1) {
-      if (mode != 6) { return 11; }
-      if (this.row(items[j], state) == false) { return 6; }
-    }
+    if (j < hi) { return 11; }
     return 0;
   }
 
   // Partition the sorted edits by the next child's minimum key. The first
   // child also accepts keys smaller than the old minimum. Reuse references
   // to every untouched subtree, including those between distant edits.
-  visit(mode: int, h: int, pos: int, bytes: int, parent: int, items: List<int>,
+  visit(h: int, pos: int, bytes: int, parent: int, items: List<int>,
         lo: int, hi: int, state: List<int>): int {
     let s = h + 3;
     let n = this.reader.node(h, pos, bytes, parent);
@@ -242,7 +196,7 @@ class EditTree {
     let end = this.buf.get(s, 12, 4);
     if (h == 0) {
       state[33] = state[33] - 1;
-      let err = this.leaf(mode, n, end, items, lo, hi, state);
+      let err = this.leaf(n, end, items, lo, hi, state);
       if (err != 0) { return err; }
     } else {
       let j = lo;
@@ -281,7 +235,7 @@ class EditTree {
         if (j == stop) {
           if (this.add(h, s, key, len + 16, state) == false) { return 6; }
         } else {
-          let err = this.visit(mode, h - 1, child, size, key, items, j, stop, state);
+          let err = this.visit(h - 1, child, size, key, items, j, stop, state);
           if (err != 0) { return err; }
         }
         j = stop;
@@ -306,9 +260,9 @@ class EditTree {
     return 0;
   }
 
-  apply(mode: int): double {
+  apply(): double {
     let items = new List<int> {};
-    let err = this.batch.parse(mode, items);
+    let err = this.batch.parse(items);
     if (err != 0) { return double(err); }
     let h = this.reader.footer();
     if (h < 0) { return 2.0; }
@@ -319,8 +273,6 @@ class EditTree {
     state.add(this.buf.get(2, 32, 8));
     state.add(129);
     let rows = this.buf.get(2, 24, 8);
-    if (mode == 6) { rows = rows + items.length(); }
-    if (mode == 8) { rows = rows - items.length(); }
     if (this.buf.managed()) {
       if (items.length() <= 8) {
         bk_minimum(u64(1));
@@ -333,18 +285,16 @@ class EditTree {
     // reference fits in the original frame for values of at least 12 B.
     // Smaller values are emitted when their leaf is built.
     if (this.buf.managed()) {
-      if (mode != 8) {
-        for (let i = 0; i < items.length(); i = i + 1) {
-          let at = items[i];
-          let len = this.buf.get(35, at + 2, 4);
-          if (this.buf.get(35, at + 6 + len, 4) >= 12) {
-            let size = this.writer.reference(35, at, len);
-            this.buf.move(35, at, 37, 0, size);
-          }
+      for (let i = 0; i < items.length(); i = i + 1) {
+        let at = items[i];
+        let len = this.buf.get(35, at + 2, 4);
+        if (this.buf.get(35, at + 6 + len, 4) >= 12) {
+          let size = this.writer.reference(35, at, len);
+          this.buf.move(35, at, 37, 0, size);
         }
       }
     }
-    let status = this.visit(mode, h, this.buf.get(2, 16, 8), this.buf.get(2, 12, 4),
+    let status = this.visit(h, this.buf.get(2, 16, 8), this.buf.get(2, 12, 4),
                             0, items, 0, items.length(), state);
     if (status != 0) { return double(status); }
     if (state[h] == 0) {

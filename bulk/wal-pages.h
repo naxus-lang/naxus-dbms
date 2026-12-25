@@ -53,7 +53,7 @@ static U place(U n) {
 
 static U reserve_span(U n) {
     Generation *g = active;
-    if (n > ARENA-g->length) exit(6);
+    if (n > arena_limit-g->length) exit(6);
     U pos = place(n);
     Span *last = g->ranges ? &g->spans[g->ranges-1] : NULL;
     if (last && last->pos+last->length > pos) exit(2);
@@ -86,9 +86,51 @@ static void finish_branch(void) {
     branch_used = 0;
 }
 
+// NWR4 may overwrite obsolete nodes in the *active* arena only. A slot
+// enters its size bin after the whole transaction has finished. Index the
+// free list by number, never by pointer (remember() may grow the array).
+typedef struct { size_t entry; U offset; unsigned next; } Slot;
+enum { UNIT=256, MAX_NODE=16384, BINS=MAX_NODE/UNIT+1 };
+static Slot *slots;
+static unsigned bins[BINS], used_slots, slot_capacity;
+static U folded, generation_folded;
+static size_t first_retire;
+static const unsigned char *cover(const Generation *g, U pos, U *n);
+
+static void collect_retired(void) {
+    for (size_t i=first_retire; i<count; ++i) {
+        struct extent e = holes[i];
+        if (!e.len || e.len>MAX_NODE || e.len%UNIT) continue;
+        U part = e.len;
+        const unsigned char *p = cover(active,e.pos,&part);
+        if (!p || part!=e.len) continue;
+        if (used_slots==slot_capacity) {
+            slot_capacity = slot_capacity ? slot_capacity*2 : 128;
+            Slot *more = realloc(slots,slot_capacity*sizeof(Slot));
+            if (!more) exit(7);
+            slots = more;
+        }
+        unsigned k = e.len/UNIT;
+        slots[used_slots] = (Slot){i,(U)(p-active->bytes),bins[k]};
+        bins[k] = ++used_slots;
+    }
+    generation_folded += folded;
+}
+
 static U wal_stage(const unsigned char *data, U n, U level) {
     U pos, offset;
-    if (managed_wal && level && group_enabled && n<=GROUP) {
+    int recycled = compact_wal && n<=MAX_NODE && !(n%UNIT) && bins[n/UNIT];
+    if (recycled) {
+        Slot slot = slots[bins[n/UNIT]-1];
+        bins[n/UNIT] = slot.next;
+        struct extent *e = holes+slot.entry;
+        if (e->len!=n || slot.offset+n>staged_start) exit(2);
+        pos = e->pos;
+        offset = slot.offset;
+        e->len = 0;
+        free_bytes -= n;
+        folded += n;
+    } else if (managed_wal && level && group_enabled && n<=GROUP) {
         if (branch_used+n>GROUP) finish_branch();
         if (!branch_used) {
             branch_offset = active->length;
@@ -106,6 +148,8 @@ static U wal_stage(const unsigned char *data, U n, U level) {
         pack(key,8,pos);
         pack(key+8,8,n);
         allocation_crc = crc32(allocation_crc,key,sizeof key);
+        // New bytes are covered by wal_end; reused slots precede its slice.
+        if (recycled) allocation_crc = crc32(allocation_crc,data,(uInt)n);
     }
     memcpy(active->bytes+offset,data,n);
     return pos;
@@ -115,6 +159,8 @@ static void seal_generation(Generation *g) {
     g->limit = size;
     g->cut = position();
     if (!managed_wal) return;
+    memset(bins,0,sizeof bins);
+    used_slots = generation_folded = 0;
     g->manifest = encode_extents(seq,&g->manifest_bytes);
     // Restore exactly the canonical ordering that a restart would read.
     count = original = cursor = free_bytes = 0;
@@ -167,62 +213,84 @@ static void wal_fetch(unsigned char *p, U pos, U n) {
     }
 }
 
-// Only the foreground thread accesses the index cache. Payloads and the
-// full-scan path bypass it. The per-set replacement policy is LRU.
+// Keep small leaves and larger upper levels in separate sets. Transient
+// generations already have an in-memory copy and do not enter this cache.
 enum { WAYS=4, NODE=8192 };
 typedef struct { U pos, length, age; } Tag;
-static U sets, age, cache_budget;
-static Tag *tags;
-static unsigned char *cache;
+typedef struct { U sets, width; Tag *tags; unsigned char *bytes; } Pool;
+static Pool pools[3];
+static U age, cache_budget;
+static int serial_write, parallel_points;
 
-static void configure_pages(void) {
-    U mib = setting("NX_INDEX_MIB",64,512);
-    sets = mib*CHUNK/(WAYS*(NODE+sizeof(Tag)));
-    cache_budget = sets*WAYS*(NODE+sizeof(Tag));
-    if (sets) {
-        tags = calloc(sets*WAYS,sizeof(Tag));
-        cache = malloc(sets*WAYS*NODE);
-        if (!cache || !tags) exit(7);
+static void init_pool(Pool *c, U budget, U width) {
+    c->sets = budget/(WAYS*(width+sizeof(Tag)));
+    c->width = width;
+    cache_budget += c->sets*WAYS*(width+sizeof(Tag));
+    if (c->sets) {
+        c->tags = calloc(c->sets*WAYS,sizeof(Tag));
+        c->bytes = malloc(c->sets*WAYS*width);
+        if (!c->bytes || !c->tags) exit(7);
     }
+}
+static void configure_pages(void) {
+    U budget = setting("NX_INDEX_MIB",64,512)*CHUNK;
+    if (compact_wal) {
+        init_pool(pools,budget*3/4,2048);
+        init_pool(pools+1,budget*3/16,4096);
+        init_pool(pools+2,budget/16,NODE);
+    } else init_pool(pools+2,budget,NODE);
+    serial_write = setting("NX_WAL_SERIAL",0,1);
+    parallel_points = compact_wal && setting("NX_POINT_PARALLEL",1,1);
     chunk_bytes = setting("NX_WAL_CHUNK_KIB",512,ARENA/1024)*1024;
     if (!chunk_bytes) exit(2);
     rate = setting("NX_WAL_MIB_S",2048,65536)*CHUNK;
 }
 
-static Tag *bucket(U pos) {
-    return tags+((pos*11400714819323198485ULL >> 32)%sets)*WAYS;
+static Tag *bucket(Pool *c, U pos) {
+    return c->tags+((pos*11400714819323198485ULL >> 32)%c->sets)*WAYS;
 }
 
 static void cache_forget(U pos) {
-    if (!sets) return;
-    Tag *set = bucket(pos);
-    for (U i=0; i<WAYS; ++i)
-        if (set[i].length && set[i].pos==pos) set[i].length = 0;
+    for (Pool *c=pools; c<pools+3; ++c) {
+        if (!c->sets) continue;
+        Tag *set = bucket(c,pos);
+        for (U i=0; i<WAYS; ++i)
+            if (set[i].length && set[i].pos==pos) set[i].length = 0;
+    }
 }
 
 static void cache_read(unsigned char *out, U pos, U n) {
-    if (!sets || n>NODE || mode==3) {
+    Pool *c = pools+(!compact_wal || n>4096 ? 2 : n>2048 ? 1 : 0);
+    if (!c->sets || n>NODE || mode==3) {
         wal_fetch(out,pos,n);
         ++times.bypass;
         return;
     }
-    Tag *set = bucket(pos), *victim = set;
+    Tag *set = bucket(c,pos), *victim = set;
     for (U i=0; i<WAYS; ++i) {
         Tag *t = set+i;
         if (t->pos==pos && t->length==n) {
-            memcpy(out,cache+(t-tags)*NODE,n);
+            memcpy(out,c->bytes+(t-c->tags)*c->width,n);
             t->age = ++age;
             ++times.hits;
             return;
         }
         if (!t->length || (victim->length && t->age<victim->age)) victim = t;
     }
+    if (compact_wal && mode==4 && (active->length || frozen)) {
+        U len = n;
+        const unsigned char *p = cover(active,pos,&len);
+        if (!p) p = cover(frozen,pos,&len);
+        if (p && len==n) {
+            memcpy(out,p,n);
+            ++times.bypass;
+            return;
+        }
+    }
     ++times.misses;
     wal_fetch(out,pos,n);
-    // A successful edit retires every visited node. Don't admit nodes
-    // which will be unreachable as soon as this request completes.
     if (mode!=4) return;
     if (victim->length) ++times.evictions;
     *victim = (Tag){pos,n,++age};
-    memcpy(cache+(victim-tags)*NODE,out,n);
+    memcpy(c->bytes+(victim-c->tags)*c->width,out,n);
 }

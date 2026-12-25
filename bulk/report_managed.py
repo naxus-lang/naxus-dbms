@@ -10,13 +10,16 @@ from managed_native import PRIOR
 from report_tree_wal import CP, PARTS, stats
 
 
+BURST = {"elastic","baseline-burst","burst","serial","pg-burst"}
+
+
 def validate(d):
     engine = d["engine"]
     rows = d["samples"]
     check([(x["op"],x["seq"]) for x in rows]==
           [(op,i+1) for op in OPS for i in range(SERIES)],"incomplete trial")
-    pg,old = engine=="pg",engine=="prior"
-    if engine!="burst":
+    pg,old = engine in ("pg","pg-burst"),engine=="prior"
+    if engine not in BURST:
         for x in rows:
             n = 0 if x["op"]=="delete" else BATCH
             check((x["check"] if pg else x["check"]["rows"])==n,"point verification")
@@ -35,7 +38,7 @@ def validate(d):
     count = d["rows"]
     size = d["initial"]-d["load"]["head_bytes"]
     order = []
-    free = log = pending = 0
+    free = log = pending = folded = 0
     for i,x in enumerate(rows,1):
         count += {"insert":BATCH,"update":0,"delete":-BATCH}[x["op"]]
         size += x["growth"]
@@ -43,14 +46,19 @@ def validate(d):
         check(x["wal_bytes"]==69+BATCH*(18 if x["op"]=="delete" else 530),x)
         check(sum(x[k] for k in PARTS)<=x["ns"],x)
         if not old:
-            free += x["retired"]+x["slack"]-x["reused"]
+            free += x["retired"]+x["slack"]-x["reused"]-x.get("folded",0)
             check(x["free"]==free and x["tx"]==i,x)
             check(x["staged"]==x["growth"]+x["reused"],x)
         pending += x.get("staged",x["growth"])
         log += x["wal_bytes"]
-        if max(pending,log)>=32*1024**2:
+        folded += x.get("folded",0)
+        due = max(pending+folded,log)>=32*1024**2
+        if x.get("deferred"):
+            check(engine=="elastic" and order and due and log<32*1024**2
+                  and pending<96*1024**2 and pending+folded<192*1024**2,x)
+        elif due:
             order.append((size if old else i,pending))
-            log = pending = 0
+            log = pending = folded = 0
         check(x["pending"]==pending,x)
     if pending:
         order.append((size if old else len(rows),pending))
@@ -72,7 +80,7 @@ def costs(d):
     out = dict(engine=d["engine"],rows=d["rows"],run=d["run"],initial_bytes=d["initial"],
                final_bytes=d["final"],increase_bytes=d["final"]-d["initial"],
                requests_ms=sum(x["ns"] for x in rows)/1e6,checkpoint_ms=d["checkpoint"]["ns"]/1e6)
-    if d["engine"]=="pg":
+    if d["engine"] in ("pg","pg-burst"):
         return dict(out,wal_bytes=d["io"]["wal_bytes"],pg_relation_bytes=d["io"]["relation_bytes"])
     old = d["engine"]=="prior"
     jobs = d["cuts"]
@@ -92,16 +100,22 @@ def costs(d):
             out[key] = d["settings"][key]
         for key in ("retired","slack","reused"):
             out[key+"_bytes"] = sum(x[key] for x in rows)
+    if "folded" in rows[0]:
+        out["folded_bytes"] = sum(x["folded"] for x in rows)
+    if d.get("repack"):
+        r = d["repack"]
+        out.update(packed_bytes=r["after"],pack_ms=r["total_ns"]/1e6,
+                   pack_build_ms=r["build_ns"]/1e6)
     return out
 
 
-def report(root):
+def report(root,matrix=None):
     times,events,space,reads,runs = [],[],[],[],[]
     for n in SIZES:
         engines = ["pg","prior","managed"]
         if n==max(SIZES):
             engines.extend(["uncached","unpaced","whole","burst"])
-        for engine in engines:
+        for engine in (matrix(n) if matrix else engines):
             samples,jobs = [],{}
             for run in (1,2):
                 d = json.loads((root/f"{engine}-{n}-{run}.json").read_text())
@@ -118,7 +132,7 @@ def report(root):
                 for run in (1,2):
                     vals = [x["ns"] for x in group if x["run"]==run]
                     runs.append(dict(tag,run=run,**stats(vals)))
-                if engine=="pg":
+                if engine in ("pg","pg-burst"):
                     continue
                 for rank,x in enumerate(group[-2:],99):
                     event = dict(tag,rank=rank,run=x["run"],seq=x["seq"],ms=x["ns"]/1e6,
@@ -139,7 +153,7 @@ def report(root):
                                      job_sleep_ms=job.get("sleep_ns",0)/1e6)
                     events.append(event)
                 for kind in ("edit","check"):
-                    if kind=="check" and engine=="burst":
+                    if kind=="check" and engine in BURST:
                         continue
                     series = group if kind=="edit" else [x["check"] for x in group]
                     record = dict(tag,kind=kind,**stats(x["ns"] for x in series))

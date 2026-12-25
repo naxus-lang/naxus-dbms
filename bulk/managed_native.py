@@ -15,26 +15,28 @@ PRIOR = "741daad18c425cea2a6354aea5da5d7e5d07e01a"
 OLD_EXE = ROOT/"out/741daad-kv-bulk"
 
 
-def baseline(sdk):
+def baseline(sdk,revision=PRIOR,destination=OLD_EXE):
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        files = sp.check_output(["git","ls-tree","-r","--name-only",PRIOR,"bulk"],
+        files = sp.check_output(["git","ls-tree","-r","--name-only",revision,"bulk"],
                                cwd=ROOT.parent,text=True).splitlines()
         for name in files:
             if name.endswith((".nx",".toml",".h",".c")):
                 dst = root/Path(name).relative_to("bulk")
                 dst.parent.mkdir(parents=True,exist_ok=True)
-                dst.write_bytes(sp.check_output(["git","show",PRIOR+":"+name],cwd=ROOT))
+                dst.write_bytes(sp.check_output(["git","show",revision+":"+name],cwd=ROOT))
         build(sdk,project=root,source=root)
-        OLD_EXE.parent.mkdir(exist_ok=True)
-        (root/"out/release/kv-bulk").replace(OLD_EXE)
+        destination.parent.mkdir(exist_ok=True)
+        (root/"out/release/kv-bulk").replace(destination)
 
 
-def native_trial(n,run,engine,workload):
+def native_trial(n,run,engine,workload,*,service=None,binary=None,repack=None,observe=None):
     old = engine=="prior"
-    command = "wal" if old else "wal-reuse"
-    exe = OLD_EXE if old else EXE
+    command = service or ("wal" if old else "wal-reuse")
+    exe = binary or (OLD_EXE if old else EXE)
     env = {k:v for k,v in os.environ.items() if not k.startswith(("NX_WAL_","NX_INDEX_"))}
+    if engine=="serial":
+        env["NX_WAL_SERIAL"] = "1"
     if engine in ("unpaced","whole"):
         env["NX_WAL_MIB_S"] = "0"
     if engine=="whole":
@@ -50,12 +52,16 @@ def native_trial(n,run,engine,workload):
             def verify(keys,want):
                 batch.write_bytes(wire((k,struct.pack(">Q",k)) for k in sorted(keys)))
                 return c.select(wire(want))
+            if observe:
+                observe.start(d)
             t = perf_counter_ns()
             records,edits = workload(n,run,batch,lambda j,op:c.request(j+6),
-                                     None if engine=="burst" else verify)
+                                     None if engine in ("burst","serial","baseline-burst","elastic") else verify)
             wall = perf_counter_ns()-t
             cp = c.request(9)
             complete = perf_counter_ns()-t
+            if observe:
+                observe.stop()
         with client(d,result,command,exe,env) as clean:
             check(clean.initial["replayed"]==0,clean.initial)
             scan = clean.request(3)
@@ -69,7 +75,15 @@ def native_trial(n,run,engine,workload):
             check(head[:4]==b"NXH3" and int.from_bytes(head[84:92],"big")==len(records),head[:4])
             free = sum(int.from_bytes(head[i:i+8],"big") for i in range(100,len(head),16))
             check(free==cp["free"],"free bytes")
-        return dict(initial=load["bytes"],final=final,settings=c.initial,load=load,
+        vacuum = None
+        if repack:
+            vacuum = repack(d,exe)
+            check(vacuum["before"]==final and vacuum["after"]<final,vacuum)
+            with client(d,result,command,exe,env) as packed:
+                check(packed.initial["seq"]==len(records) and not packed.initial["replayed"],"sequence")
+                check(packed.request(3)["rows"]==n,"packed count")
+            verify_stream(src,result,edits)
+        return dict(repack=vacuum,initial=load["bytes"],final=final,settings=c.initial,load=load,
                     samples=records,cuts=c.jobs,wall_ns=wall,complete_ns=complete,
                     checkpoint=cp,clean=clean.initial,scan=scan,head=len(head),
                     prior=PRIOR if old else None)

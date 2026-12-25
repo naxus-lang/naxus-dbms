@@ -31,7 +31,7 @@ def workload(n, run, batch, apply, verify):
     return records,edits
 
 
-def pg_trial(n,run):
+def pg_trial(n,run,burst=False):
     with cluster() as db:
         d = db.root
         src,batch,result = d/"base",d/"batch",d/"verify"
@@ -43,22 +43,29 @@ def pg_trial(n,run):
         def verify(keys,want):
             verify_keys(db,True,result,keys,want)
             return len(want)
+        watch = None
+        if burst:
+            from io_watch import Watch
+            watch = Watch()
+            watch.start(d,db.pg/db.sql("SELECT pg_relation_filepath('kv')"))
         t = perf_counter_ns()
-        records,edits = workload(n,run,batch,lambda j,op:postgres(db,op,batch),verify)
+        records,edits = workload(n,run,batch,lambda j,op:postgres(db,op,batch),None if burst else verify)
         wall = perf_counter_ns()-t
         cp = db.timed("CHECKPOINT;")
+        if watch:
+            watch.stop()
         io = delta(first,snapshot(db))
         final = int(db.sql(size))
         db.ctl("-m","fast","restart")
         db.sql(f"COPY (SELECT k,v FROM kv ORDER BY k) TO '{result}' (FORMAT binary)")
         verify_stream(src,result,edits)
         return dict(pg=settings,initial=initial,final=final,samples=records,wall_ns=wall,
-                    checkpoint=cp,io=io)
+                    checkpoint=cp,io=io,watch=watch.trace if watch else None)
 
 
 if __name__=="__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("engine",choices=["pg","managed","prior","unpaced","uncached","whole","burst"])
+    p.add_argument("engine",choices=["pg","pg-burst","managed","prior","unpaced","uncached","whole","burst"])
     p.add_argument("--sizes",type=int,nargs="+",choices=SIZES,default=SIZES)
     p.add_argument("--runs",type=int,nargs="+",choices=(1,2),default=(1,2))
     p.add_argument("--out",type=Path,default=ROOT/"out/managed-wal")
@@ -67,8 +74,8 @@ if __name__=="__main__":
     for run in args.runs:
         for n in args.sizes:
             print("start",args.engine,n,run,flush=True)
-            if args.engine=="pg":
-                row = pg_trial(n,run)
+            if args.engine in ("pg","pg-burst"):
+                row = pg_trial(n,run,args.engine=="pg-burst")
             else:
                 from managed_native import native_trial
                 row = native_trial(n,run,args.engine,workload)
