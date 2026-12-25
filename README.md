@@ -4,6 +4,18 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.7 記事 API と復元
+
+[比較結果、運用手順、復旧時間](../naxus-docs/development/dbms/operations.md)に試験範囲をまとめました。通常版をビルドしてから、専用 PostgreSQL と起動済みの DBMS 試験用 Ubuntu VM を使います。M27 の起動は不要です。
+
+```sh
+py=.work/layout312/bin/python
+"$py" -B -m tests.integration.check_article_api
+"$py" -B -m tests.integration.restore_vm
+```
+
+[論理バックアップ](tools/backup/articles.py)は単一の記事表の固定世代を保存します。復元先は未作成のディレクトリを指定し、検証後の table を新しい鍵で起動します。元の要求は自動再送しません。
+
 ## M29.6.1 ディレクトリ構成
 
 [設計と再現手順](../naxus-docs/development/dbms/layout.md)に移行範囲をまとめました。以下のコマンドはリポジトリ直下で実行します。
