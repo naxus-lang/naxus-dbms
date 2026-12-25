@@ -1,0 +1,6 @@
+import { Commands } from './cli/commands.nx';
+
+class App {
+  constructor(private commands: Commands) {}
+  run() { return this.commands.execute(); }
+}

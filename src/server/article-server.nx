@@ -1,0 +1,20 @@
+import { Access } from './authorization/access.nx';
+import { db_accept, db_role, db_operation, db_prepare, db_reply } from '../protocol/transport-ffi.nx';
+
+// A worker owns exactly one request and one engine session.
+class ArticleServer {
+  constructor(private access: Access) {}
+  open(): int {
+    if (db_accept() == u64(0)) { return 0; }
+    let session = this.access.session(int(db_role()), int(db_operation()));
+    if (session == 0) { return 0; }
+    if (db_prepare() == u64(0)) { return 0; }
+    return session;
+  }
+
+  finish(code: double): double {
+    if (code == 0.0) { db_reply(u64(1)); }
+    else { db_reply(u64(0)); }
+    return code;
+  }
+}

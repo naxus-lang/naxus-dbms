@@ -1,0 +1,32 @@
+import { db_send, db_receive, db_expected_token, db_expected_seq, db_reply_token, db_reply_seq, db_output } from '../protocol/transport-ffi.nx';
+
+class ArticleClient {
+  constructor() {}
+
+  // A complete write acknowledgement must name this table and its successor.
+  committed(): boolean {
+    if (db_reply_token() != db_expected_token()) { return false; }
+    let expected = db_expected_seq();
+    let actual = db_reply_seq();
+    if (actual <= expected) { return false; }
+    return actual - expected == u64(1);
+  }
+
+  // Exit 0 success, 1 rejected or unsent, 2 unknown. Never retry a write.
+  run(): double {
+    let operation = int(db_send());
+    if (operation == 0) { return 1.0; }
+    let reply = int(db_receive());
+    if (reply == 2) { return 1.0; }
+    if (operation == 5) {
+      if (reply != 1) { return 1.0; }
+      if (db_output() == u64(0)) { return 1.0; }
+      return 0.0;
+    }
+    if (reply != 1) { return 2.0; }
+    if (this.committed() == false) { return 2.0; }
+    // Losing local stdout cannot roll back an acknowledged commit.
+    db_output();
+    return 0.0;
+  }
+}

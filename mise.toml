@@ -1,0 +1,13 @@
+[tasks.build]
+description = "Build debug and release with the pinned Naxus SDK"
+run = ".work/layout312/bin/python -B -m tools.build.build .work/sdk"
+
+[tasks.test]
+description = "Check layout, article operations, recovery and client outcomes"
+depends = ["build"]
+run = '''
+set -eu
+for module in tests.unit.check_layout tests.integration.check_articles tests.concurrency.check_transactions tests.regression.check_article_index tests.server.check_server tests.recovery.check_article_background tests.regression.check_article_demand; do
+  .work/layout312/bin/python -B -m "$module"
+done
+'''

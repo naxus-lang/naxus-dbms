@@ -1,0 +1,68 @@
+import { Article } from '../../../examples/articles/article.nx';
+import { Buffers } from '../storage/buffers.nx';
+import { bk_take } from '../../platform/common/io-ffi.nx';
+
+// Only offsets move during sorting. Row bodies stay in slot 35.
+class DeleteBatch {
+  constructor(private article: Article, private buf: Buffers) {}
+
+  compare(at: int, slot: int, key: int): int {
+    return this.buf.compare(35, at + 6, this.buf.get(35, at + 2, 4),
+                            slot, key + 4, this.buf.get(slot, key, 4));
+  }
+
+  sort(items: List<int>, tmp: List<int>, lo: int, hi: int): boolean {
+    if (hi - lo < 2) { return true; }
+    let mid = (lo + hi) / 2;
+    if (this.sort(items, tmp, lo, mid) == false) { return false; }
+    if (this.sort(items, tmp, mid, hi) == false) { return false; }
+    if (this.compare(items[mid - 1], 35, items[mid] + 2) < 0) { return true; }
+    let a = lo;
+    let b = mid;
+    for (let i = lo; i < hi; i = i + 1) {
+      let left = b == hi;
+      if (b < hi) {
+        if (a < mid) {
+          let cmp = this.compare(items[a], 35, items[b] + 2);
+          if (cmp == 0) { return false; }
+          left = cmp < 0;
+        }
+      }
+      if (left) {
+        tmp[i] = items[a];
+        a = a + 1;
+      } else {
+        tmp[i] = items[b];
+        b = b + 1;
+      }
+    }
+    for (let i = lo; i < hi; i = i + 1) { items[i] = tmp[i]; }
+    return true;
+  }
+
+  parse(keys: List<int>): int {
+    if (this.buf.header() == false) { return 2; }
+    let tmp = new List<int> {};
+    let pos = 0;
+    let articles = this.article.active();
+    let bytes = this.buf.frame();
+    for (; bytes > 0; ) {
+      if (bytes != 10 + this.buf.get(0, 2, 4)) { return 2; }
+      if (articles) {
+        if (this.article.key(0, 2) == false) { return 2; }
+      }
+      if (keys.length() >= 65536) { return 6; }
+      if (pos + bytes > 67108864) { return 6; }
+      this.buf.move(35, pos, 0, 0, bytes);
+      keys.add(pos);
+      tmp.add(0);
+      pos = pos + bytes;
+      bk_take(u64(bytes));
+      bytes = this.buf.frame();
+    }
+    if (bytes < 0) { return 2; }
+    if (keys.length() == 0) { return 2; }
+    if (this.sort(keys, tmp, 0, keys.length()) == false) { return 5; }
+    return 0;
+  }
+}

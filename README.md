@@ -1,12 +1,40 @@
 # naxus-dbms
 
-Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込](#多段索引と大量取込)では、昇順取込に続いて[任意位置の挿入・更新・削除](#任意位置の挿入更新削除)を 1,000 万件まで PostgreSQL と比較します。M29.4 で、同じ保存先を開く複数のプロセスから、読み取り中の世代の維持、複数の書き手の競合、1 行の条件付き更新を検証しました。M29.3 の確定と復旧、M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。サーバーは未実装です。
+Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込](#多段索引と大量取込)では、昇順取込に続いて[任意位置の挿入・更新・削除](#任意位置の挿入更新削除)を 1,000 万件まで PostgreSQL と比較します。M29.4 で、同じ保存先を開く複数のプロセスから、読み取り中の世代の維持、複数の書き手の競合、1 行の条件付き更新を検証しました。M29.3 の確定と復旧、M29.2 の主キー索引と部分更新、M29.1 の全件保存も使えます。M29.6 で記事表のローカルサーバーを試作しました。
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.6.1 ディレクトリ構成
+
+[設計と再現手順](../naxus-docs/development/dbms/layout.md)に移行範囲をまとめました。以下のコマンドはリポジトリ直下で実行します。
+
+| 場所 | 担当 |
+|---|---|
+| [src/engine](src/engine) | 操作別の処理、索引、ストレージ、世代、取引、WAL と復旧 |
+| [src/server](src/server)・[src/client](src/client)・[src/protocol](src/protocol) | 接続受付・認証・権限、要求・応答、通信形式 |
+| [src/cli](src/cli)・[src/platform](src/platform) | コマンド、OS ごとの処理、C FFI |
+| [examples/articles](examples/articles) | 記事の型、制約、検索条件、結果の整列。現行版はビルド時に参照します。 |
+| [tests](tests)・[benchmarks](benchmarks) | 正しさと障害の検査、継続的な性能比較 |
+| [research](research)・[tools](tools) | 試作・旧実装、ビルド・計測・集計 |
+
+`src/` に Python を置きません。試験と計測はルートから Python のモジュールとして実行します。通常版の実行ファイルは `out/release/kv-bulk` です。
+
+```sh
+py=.work/layout312/bin/python
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m tests.unit.check_layout
+"$py" -B -m tests.server.check_server
+```
+
+## M29.6 サーバーと Naxus クライアント
+
+[サーバー](src/server/article-server.nx)と[クライアント](src/client/article-client.nx)は、所有者専用ディレクトリで通常版の article-load による表を扱います。article-server は標準入力から読取鍵と変更鍵を受け取り、article-client は 1 要求ごとに接続します。終了値は 0 成功、1 失敗、2 結果不明です。変更を自動再送しません。
+
+[入出力・結果判定・再現手順](../naxus-docs/development/dbms/server.md)と[試験](tests/server/check_server.py)を参照してください。リポジトリ直下で通常版をビルド後、`.work/layout312/bin/python -B -m tests.server.check_server` を実行します。試験用の常駐化方式は使用しません。
+
 ## M29.5 記事の型とクエリ
 
-[記事の制約・計画選択・絞り込み](bulk/src/article/article.nx)を Native で実行します。[実行例](bulk/check_articles.py)と[検証結果・未達事項](../naxus-docs/development/dbms/articles.md)を参照してください。専用ディレクトリで次の入口を使います。[公開記事の部分索引と操作別の比較](../naxus-docs/development/dbms/article-index.md)に、保存形式と正式採用を保留している理由があります。
+[記事の制約・計画選択・絞り込み](examples/articles/article.nx)を Native で実行します。[実行例](tests/integration/check_articles.py)と[検証結果・未達事項](../naxus-docs/development/dbms/articles.md)を参照してください。専用ディレクトリで次の入口を使います。[公開記事の部分索引と操作別の比較](../naxus-docs/development/dbms/article-index.md)に、保存形式と正式採用を保留している理由があります。
 
 - `article-load` は公開記事の部分索引を持つ試験形式 NXA2 / NXA3 を作ります。汎用 KV の変更コマンドはこの形式に書き込めません。従来形式の作成は `article-load-plain` です。旧形式を自動変換する処理はありません。
 - `article-load-paired` は[2 世代の管理ファイルを使う検証用の表](../naxus-docs/adr/dbms/0024-paired-article-head.md)を新規作成します。公開記事の索引は `article-load` と同じです。NXD1 形式は旧版で開けません。通常の確定は管理ファイルの古い側だけを書き換えます。領域の拡張時は従来のファイル置換を行います。更新には `article-apply`、検索には `tx-view` を使います。
@@ -17,43 +45,42 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 macOS arm64、開発 SDK、PostgreSQL 19.0 の `pg_config` を使います。回帰試験は規模別に `out/articles` と `out/articles-indexed` を上書きします。既存の KV 比較は別に実行します。
 
 ```sh
-cd bulk
-py=../.work/layout312/bin/python
-"$py" -B build.py ../.work/sdk
-"$py" -B check_articles.py
-"$py" -B check_article_index.py
-"$py" -B article_plan_probe.py
-"$py" -B article_regression.py
-"$py" -B article_regression.py --indexed
+py=.work/layout312/bin/python
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m tests.integration.check_articles
+"$py" -B -m tests.regression.check_article_index
+"$py" -B -m research.experiments.article_plan_probe
+"$py" -B -m benchmarks.workloads.article_regression
+"$py" -B -m benchmarks.workloads.article_regression --indexed
 ```
 
 ### 常駐時の比較と復旧
 
-[混在負荷・メモリ・復旧の結果](../naxus-docs/development/dbms/article-soak.md)と[既存 KV の回帰調査](../naxus-docs/development/dbms/kv-attribution.md)を参照してください。上記のビルド後に `bulk` で実行します。macOS の libproc と PostgreSQL 19.0 の libpq を使います。強制停止は試験で起動した専用プロセスと一時クラスタだけが対象です。
+[混在負荷・メモリ・復旧の結果](../naxus-docs/development/dbms/article-soak.md)と[既存 KV の回帰調査](../naxus-docs/development/dbms/kv-attribution.md)を参照してください。上記のビルド後に リポジトリ直下で実行します。macOS の libproc と PostgreSQL 19.0 の libpq を使います。強制停止は試験で起動した専用プロセスと一時クラスタだけが対象です。
 
 ```sh
-"$py" -B article_index_bench.py
-"$py" -B article_soak.py
-"$py" -B report_article_soak.py
-"$py" -B article_recovery.py
-"$py" -B article_paced.py
-"$py" -B kv_attribution.py
-"$py" -B kv_cut_profile.py
+"$py" -B -m benchmarks.workloads.article_index_bench
+"$py" -B -m benchmarks.workloads.article_soak
+"$py" -B -m tools.reporting.report_article_soak
+"$py" -B -m research.experiments.article_recovery
+"$py" -B -m benchmarks.workloads.article_paced
+"$py" -B -m research.storage.kv_attribution
+"$py" -B -m tools.profiling.kv_cut_profile
 ```
 
 `article_index_bench.py` は主キーのみと公開記事の部分索引ありを両 DB で比べます。挿入・更新・削除は各 1 行を別々に確定し、公開検索までを 1 組とします。既定では各 5,000 組を 2 回、結果は `out/article-index` です。
 
-[公開記事索引の差分更新](../naxus-docs/development/dbms/article-delta.md)は、挿入と削除では残る区間を移し、更新では公開対象の出入りを反映します。両 DB に部分索引を作成し、再構築との比較には `"$py" -B article_index_bench.py --rebuild`、遅い書き込みの内訳には `"$py" -B article_delta_profile.py` を個別に実行します。比較用の変更と計測処理を一時コピーに限定し、結果を `out/article-delta` に保存します。
+[公開記事索引の差分更新](../naxus-docs/development/dbms/article-delta.md)は、挿入と削除では残る区間を移し、更新では公開対象の出入りを反映します。両 DB に部分索引を作成し、再構築との比較には `"$py" -B -m benchmarks.workloads.article_index_bench --rebuild`、遅い書き込みの内訳には `"$py" -B -m tools.profiling.article_delta_profile` を個別に実行します。比較用の変更と計測処理を一時コピーに限定し、結果を `out/article-delta` に保存します。
 
-[同期の対照試験](../naxus-docs/development/dbms/article-sync.md)は `"$py" -B article_sync_probe.py` と `"$py" -B report_article_sync.py` の順に実行します。PG を挟む試験は `"$py" -B article_sync_pg.py` です。出力先は `out/article-sync` です。同じ操作を両方式に順番に渡すため、通常の速度比較と分けてください。
+[同期の対照試験](../naxus-docs/development/dbms/article-sync.md)は `"$py" -B -m research.experiments.article_sync_probe` と `"$py" -B -m tools.reporting.report_article_sync` の順に実行します。PG を挟む試験は `"$py" -B -m benchmarks.workloads.article_sync_pg` です。出力先は `out/article-sync` です。同じ操作を両方式に順番に渡すため、通常の速度比較と分けてください。
 
-[明示取引の確定処理の比較](../naxus-docs/development/dbms/article-commit.md)では、一時コピーで単独操作の受信と WAL 追記、同期書き戻しの実行スレッド、管理ファイルの一時名を変えます。通常版の応答条件は変わりません。下記は `bulk` で個別に実行します。全規模の比較では初期表を 8 か所に複製します。1,000 万件では試験用に約 60 GiB の空き領域を使用しました。
+[明示取引の確定処理の比較](../naxus-docs/development/dbms/article-commit.md)では、一時コピーで単独操作の受信と WAL 追記、同期書き戻しの実行スレッド、管理ファイルの一時名を変えます。通常版の応答条件は変わりません。下記は リポジトリ直下で個別に実行します。全規模の比較では初期表を 8 か所に複製します。1,000 万件では試験用に約 60 GiB の空き領域を使用しました。
 
 ```sh
-"$py" -B check_article_commit.py
-"$py" -B article_commit_probe.py
-"$py" -B article_commit_phases.py
-"$py" -B article_commit_probe.py --report-only --require-pg all
+"$py" -B -m tests.regression.check_article_commit
+"$py" -B -m research.experiments.article_commit_probe
+"$py" -B -m tools.profiling.article_commit_phases
+"$py" -B -m research.experiments.article_commit_probe --report-only --require-pg all
 ```
 
 結果は `out/article-commit` に保存します。最後のコマンドは 3 案併用時の中央値・p95・p99 のいずれかが PG より長ければ終了値 1 を返します。以前の単独 KV との経路比較と保存先の入替試験は、上記資料に手順を記載しています。
@@ -62,45 +89,45 @@ py=../.work/layout312/bin/python
 
 ### 管理ファイルを 2 世代で再利用する試験
 
-[更新 p99 の内訳と PostgreSQL との比較](../naxus-docs/development/dbms/article-head.md)を参照してください。上記のビルド後に `bulk` で順に実行します。通常の計測と診断用ビルドは別の巡で走ります。出力は `out/article-head` です。1,000 万件では一時表を含め約 40 GiB を使用しました。
+[更新 p99 の内訳と PostgreSQL との比較](../naxus-docs/development/dbms/article-head.md)を参照してください。上記のビルド後に リポジトリ直下で順に実行します。通常の計測と診断用ビルドは別の巡で走ります。出力は `out/article-head` です。1,000 万件では一時表を含め約 40 GiB を使用しました。
 
 ```sh
-"$py" -B check_article_head.py
-"$py" -B article_head_bench.py
-"$py" -B article_head_io.py
-"$py" -B article_head_pg.py
-"$py" -B report_article_head.py
-"$py" -B article_head_bench.py --report-only --require-pg
+"$py" -B -m tests.regression.check_article_head
+"$py" -B -m research.experiments.article_head_bench
+"$py" -B -m research.experiments.article_head_io
+"$py" -B -m research.experiments.article_head_pg
+"$py" -B -m tools.reporting.report_article_head
+"$py" -B -m research.experiments.article_head_bench --report-only --require-pg
 ```
 
-`article_head_io.py` は直前の測定で作った診断用バイナリを使います。`article_head_pg.py` は専用クラスタで書き込み中とチェックポイント時の同期回数を分けて調べます。前回の試行データを含める場合は `report_article_head.py` に `--history out/article-commit/rotated-10000000-50-4.json` を追加します。最後の判定は通常計測の中央値、p95、p99 のどれかが PG より長ければ終了値 1 です。既存 KV の回帰試験は引き続き別に実行します。変更前の計測用バイナリが残っている場合は `"$py" -B article_head_kv.py out/article-commit/base` で変更後の `out/article-head/base` と交互に KV を実行できます。
+`article_head_io.py` は直前の測定で作った診断用バイナリを使います。`article_head_pg.py` は専用クラスタで書き込み中とチェックポイント時の同期回数を分けて調べます。前回の試行データを含める場合は `report_article_head.py` に `--history out/article-commit/rotated-10000000-50-4.json` を追加します。最後の判定は通常計測の中央値、p95、p99 のどれかが PG より長ければ終了値 1 です。既存 KV の回帰試験は引き続き別に実行します。変更前の計測用バイナリが残っている場合は `"$py" -B -m research.experiments.article_head_kv out/article-commit/base` で変更後の `out/article-head/base` と交互に KV を実行できます。
 
 ### WAL の同期と記事表の書き戻しを分ける試験
 
-[確定時の待ち時間と復旧の調査](../naxus-docs/development/dbms/article-wal.md)では、専用バイナリと一時表に限定して WAL の同期後に応答します。最大 64 取引ごとの本体書き戻しはその取引の応答時間に含めます。実験用 WAL は通常版と互換性がありません。既存の表には使用しません。通常版をビルド後に `bulk` で実行します。
+[確定時の待ち時間と復旧の調査](../naxus-docs/development/dbms/article-wal.md)では、専用バイナリと一時表に限定して WAL の同期後に応答します。最大 64 取引ごとの本体書き戻しはその取引の応答時間に含めます。実験用 WAL は通常版と互換性がありません。既存の表には使用しません。通常版をビルド後に リポジトリ直下で実行します。
 
 ```sh
-"$py" -B check_article_wal.py
-"$py" -B article_wal_probe.py
-"$py" -B article_wal_probe.py --rounds 159
-"$py" -B article_wal_probe.py --report-only --require-pg
+"$py" -B -m tests.recovery.check_article_wal
+"$py" -B -m research.experiments.article_wal_probe
+"$py" -B -m research.experiments.article_wal_probe --rounds 159
+"$py" -B -m research.experiments.article_wal_probe --report-only --require-pg
 ```
 
 出力は `out/article-wal` です。最後の判定は既定の測定で中央値・p95・p99 のいずれかが PG より長ければ終了値 1 です。
 
 ### 確定世代の接続間共有とバックグラウンド書き戻し
 
-[比較結果と復旧試験](../naxus-docs/development/dbms/article-background.md)・[設計判断](../naxus-docs/adr/dbms/0025-article-background.md)。通常版をビルドした後に `bulk` で実行します。試験専用の NXA 表、NWX1 ログ、書き手 1 接続・読み手 2 接続を使います。通常のコマンドの動作は変更しません。
+[比較結果と復旧試験](../naxus-docs/development/dbms/article-background.md)・[設計判断](../naxus-docs/adr/dbms/0025-article-background.md)。通常版をビルドした後に リポジトリ直下で実行します。試験専用の NXA 表、NWX1 ログ、書き手 1 接続・読み手 2 接続を使います。通常のコマンドの動作は変更しません。
 
 ```sh
-"$py" -B check_article_background.py
-"$py" -B article_background.py
-"$py" -B article_background.py --rounds 160
-"$py" -B article_contention.py
-"$py" -B article_background_recovery.py
-"$py" -B article_background.py --report-only --require-pg
-"$py" -B article_background.py --report-only --rounds 160 --require-pg
-"$py" -B article_contention.py --report-only --require-pg
+"$py" -B -m tests.recovery.check_article_background
+"$py" -B -m research.experiments.article_background
+"$py" -B -m research.experiments.article_background --rounds 160
+"$py" -B -m benchmarks.workloads.article_contention
+"$py" -B -m research.experiments.article_background_recovery
+"$py" -B -m research.experiments.article_background --report-only --require-pg
+"$py" -B -m research.experiments.article_background --report-only --rounds 160 --require-pg
+"$py" -B -m benchmarks.workloads.article_contention --report-only --require-pg
 ```
 
 出力は `out/article-background` です。同時要求と復旧の試験には直前に作成した計測用バイナリが必要です。最後の 3 行は独立した性能判定で、各測定の中央値・p95・p99 のどれかが PostgreSQL より長ければ終了値 1 です。
@@ -110,67 +137,67 @@ py=../.work/layout312/bin/python
 [区間計測・操作別の比較](../naxus-docs/development/dbms/article-read.md)・[設計判断](../naxus-docs/adr/dbms/0026-article-public-cache.md)。上と同じ環境で実行します。全件取得後に専用スレッドを起動する版は `out/article-read-lazy`、`--workers --eager` で最初から起動する版は `out/article-read-workers` に出力します。`--unprimed` では出力先にも `-unprimed` が付きます。比較用に `--workers` と `--eager` の両方を省くと、受付順を変える案を `out/article-read` に出力します。
 
 ```sh
-"$py" -B check_article_read.py
-"$py" -B article_read_profile.py
-"$py" -B article_read_profile.py --warm
-"$py" -B article_read_profile.py --warm --improved
-"$py" -B article_read.py --workers
-"$py" -B article_read.py --workers --eager
-"$py" -B article_read.py --workers --eager --rounds 160
-"$py" -B article_read.py --workers --eager --unprimed
-"$py" -B article_contention.py --read --workers --eager
-"$py" -B article_read.py --workers --unprimed
-"$py" -B article_contention.py --read --workers
-"$py" -B article_read.py --workers --report-only --require-pg
-"$py" -B article_read.py --workers --eager --rounds 160 --report-only --require-pg
-"$py" -B article_read.py --workers --unprimed --report-only --require-pg
-"$py" -B article_contention.py --read --workers --report-only --require-pg
+"$py" -B -m tests.regression.check_article_read
+"$py" -B -m tools.profiling.article_read_profile
+"$py" -B -m tools.profiling.article_read_profile --warm
+"$py" -B -m tools.profiling.article_read_profile --warm --improved
+"$py" -B -m research.cache.article_read --workers
+"$py" -B -m research.cache.article_read --workers --eager
+"$py" -B -m research.cache.article_read --workers --eager --rounds 160
+"$py" -B -m research.cache.article_read --workers --eager --unprimed
+"$py" -B -m benchmarks.workloads.article_contention --read --workers --eager
+"$py" -B -m research.cache.article_read --workers --unprimed
+"$py" -B -m benchmarks.workloads.article_contention --read --workers
+"$py" -B -m research.cache.article_read --workers --report-only --require-pg
+"$py" -B -m research.cache.article_read --workers --eager --rounds 160 --report-only --require-pg
+"$py" -B -m research.cache.article_read --workers --unprimed --report-only --require-pg
+"$py" -B -m benchmarks.workloads.article_contention --read --workers --report-only --require-pg
 ```
 
 最後の 4 行は独立した回帰判定です。いずれも中央値・p95・p99 のうち 1 指標でも PostgreSQL より長ければ終了値 1 です。区間計測は macOS の同一時計を使います。`--improved` は最初からスレッドを起動する試作です。
 
 ### 全件の事前読込なしで公開記事の本文を保持する試験
 
-[検証結果](../naxus-docs/development/dbms/article-demand.md)・[設計判断](../naxus-docs/adr/dbms/0027-article-demand.md)。通常版をビルドした後、上と同じ環境で `bulk` から実行します。従来版は全件取得後に切り替える版です。どの方式にも全件の準備検索を送りません。
+[検証結果](../naxus-docs/development/dbms/article-demand.md)・[設計判断](../naxus-docs/adr/dbms/0027-article-demand.md)。通常版をビルドした後、上と同じ環境で リポジトリ直下から実行します。従来版は全件取得後に切り替える版です。どの方式にも全件の準備検索を送りません。
 
 ```sh
-"$py" -B check_article_demand.py
-"$py" -B article_read.py --demand ranges
-"$py" -B article_read.py --demand packed
-"$py" -B article_contention.py --demand packed
-"$py" -B article_read.py --demand packed --rounds 160
-"$py" -B article_read.py --demand prefix
-"$py" -B article_contention.py --demand prefix
+"$py" -B -m tests.regression.check_article_demand
+"$py" -B -m research.cache.article_read --demand ranges
+"$py" -B -m research.cache.article_read --demand packed
+"$py" -B -m benchmarks.workloads.article_contention --demand packed
+"$py" -B -m research.cache.article_read --demand packed --rounds 160
+"$py" -B -m research.cache.article_read --demand prefix
+"$py" -B -m benchmarks.workloads.article_contention --demand prefix
 ```
 
 `ranges` は取得済み区間だけを保持します。`packed` では初期登録時に公開行の本文をまとめて配置し、`prefix` はさらに検索範囲の先頭が取得済みならその部分を再利用します。結果は `out/article-demand-方式名` に出力します。各比較コマンドに `--report-only --require-pg` を追加すると保存結果から再判定し、中央値・p95・p99 のどれかが PostgreSQL より長ければ終了値 1 です。
 
 ## M29.2〜4 の統合版
 
-現行の入口は [bulk](bulk/src/main.nx) です。[統合結果と回帰試験](../naxus-docs/development/dbms/integration.md) に実行手順と制約をまとめました。旧試作の `transactions` とは保存形式が異なります。
+現行の入口は [CLI](src/cli/commands.nx) です。[統合結果と回帰試験](../naxus-docs/development/dbms/integration.md) に実行手順と制約をまとめました。旧試作の `research/transactions` とは保存形式が異なります。
 
 DB 専用ディレクトリで `kv-bulk load-reuse` に昇順のバイナリ COPY を渡してから以下を実行します。数値は符号なしビッグエンディアン、ブロックは 4 バイトの長さとそのバイト数の本体です。標準エラーの JSON から `ready` のある行を読み、`token` と `seq` を 64 ビット整数として保持します。
 
-- [tx-view](bulk/src/view/session.h) は標準入力の 1 バイトの指示を EOF まで受けます。3 は全件、4 は続く COPY ブロックの各行を下限・上限とする両端を含む範囲です。点検索では両端を同じキーにします。指示ごとに標準出力へ COPY を返します。
-- [tx-apply と tx-commit](bulk/src/transaction/group.h) は `token` と `seq` 各 8 バイト、取引ブロック 1 個、EOF を受けます。取引本体は操作数 4 バイト（1〜64）と、各操作の番号 1 バイトおよび COPY ブロックです。6 は挿入、7 は更新、8 は削除（空の値）です。取引本体は最大 64 MiB + 21 バイトです。前者は全体を排他し、後者は並行準備後に再照合します。
-- [tx-replace-if](bulk/src/compare/value.h) は期待行と更新行の COPY ブロック各 1 個と EOF を受けます。両方とも同じキーの 1 行に限ります。
+- [tx-view](src/engine/snapshot/session.h) は標準入力の 1 バイトの指示を EOF まで受けます。3 は全件、4 は続く COPY ブロックの各行を下限・上限とする両端を含む範囲です。点検索では両端を同じキーにします。指示ごとに標準出力へ COPY を返します。
+- [tx-apply と tx-commit](src/engine/transaction/group.h) は `token` と `seq` 各 8 バイト、取引ブロック 1 個、EOF を受けます。取引本体は操作数 4 バイト（1〜64）と、各操作の番号 1 バイトおよび COPY ブロックです。6 は挿入、7 は更新、8 は削除（空の値）です。取引本体は最大 64 MiB + 21 バイトです。前者は全体を排他し、後者は並行準備後に再照合します。
+- [tx-replace-if](src/engine/compare/value.h) は期待行と更新行の COPY ブロック各 1 個と EOF を受けます。両方とも同じキーの 1 行に限ります。
 
-更新成功時は標準エラーに `committed` と `token` を出力し、終了値 0 を返します。9 はロック競合、10 は世代または値の不一致、4 は比較対象の不在、11 は更新・削除対象の不在、5 は重複です。応答喪失時は再読込して反映を確認します。[実行例と障害試験](bulk/check_transactions.py)および[性能回帰](bulk/check_performance.py)を参照してください。
+更新成功時は標準エラーに `committed` と `token` を出力し、終了値 0 を返します。9 はロック競合、10 は世代または値の不一致、4 は比較対象の不在、11 は更新・削除対象の不在、5 は重複です。応答喪失時は再読込して反映を確認します。[実行例と障害試験](tests/concurrency/check_transactions.py)および[性能回帰](tests/regression/check_performance.py)を参照してください。
 
 ## M29.1.2 キーと値の変換
 
-[変換処理](codec/src/kv-copy.nx)を Native で実装しました。比較相手が同じ入力を独立に生成できるように、PostgreSQL のバイナリ COPY のうち、キーと値がともに `bytea` の 2 列を扱います。製品用のディスク形式は未決定です。[PostgreSQL との違いと試験結果](../naxus-docs/development/dbms/kv-copy.md)を参照してください。
+[変換処理](research/codec/src/kv-copy.nx)を Native で実装しました。比較相手が同じ入力を独立に生成できるように、PostgreSQL のバイナリ COPY のうち、キーと値がともに `bytea` の 2 列を扱います。製品用のディスク形式は未決定です。[PostgreSQL との違いと試験結果](../naxus-docs/development/dbms/kv-copy.md)を参照してください。
 
-- `encode` はバイト列と[各キー・値の位置と長さ](codec/src/kv-span.nx)を受け取ります。出力には空のリストを指定します。全件を検査した後で出力を始めます。`decode` は末尾まで検査した後に位置と長さの一覧を置き換えます。どちらも入力が不正なら `false` を返し、既存の出力を変更しません。
+- `encode` はバイト列と[各キー・値の位置と長さ](research/codec/src/kv-span.nx)を受け取ります。出力には空のリストを指定します。全件を検査した後で出力を始めます。`decode` は末尾まで検査した後に位置と長さの一覧を置き換えます。どちらも入力が不正なら `false` を返し、既存の出力を変更しません。
 - `find` はキーが一致した行の番号を返し、見つからない場合や無効な参照には `-1` を返します。`copyValue` は指定した行の値だけを空の出力先へコピーします。入力は利用中に変更せず、別の入力に替えるときは呼び出し側が新しい正の世代番号を割り当てます。同じ番号の誤用を自動検出する機能はありません。
 - API の版は引数で指定し、現在は 1 だけを受け付けます。COPY のフラグと拡張長はともに 0 とします。キーは 1〜256 バイトで重複不可、値は 0〜65,536 バイトです。NULL は不可です。1 回の変換は最大 256 件、ヘッダーと終端を含めて 1 MiB までです。これらは今回の検証範囲です。
 
-macOS arm64、Python 3.9 以降、開発 SDK（`719bbc9`）でリポジトリ直下から実行します。最初のコマンドは [Native 単体試験](codec/src/kv-copy.test.nx)、Debug・Release のビルド、[独立した期待値との照合](codec/check.py)を行います。測定は Release を使い、結果は `codec/out/timing.csv` と `codec/out/rss.csv` に上書きします。
+macOS arm64、Python 3.9 以降、開発 SDK（`719bbc9`）でリポジトリ直下から実行します。最初のコマンドは [Native 単体試験](research/codec/src/kv-copy.test.nx)、Debug・Release のビルド、[独立した期待値との照合](research/codec/check.py)を行います。測定は Release を使い、結果は `research/codec/out/timing.csv` と `research/codec/out/rss.csv` に上書きします。
 
 ```sh
-python3 -B codec/check.py .work/sdk
-python3 -B codec/measure.py
-python3 -B codec/measure.py --report
+python3 -B research/codec/check.py .work/sdk
+python3 -B research/codec/measure.py
+python3 -B research/codec/measure.py --report
 ```
 
 PostgreSQL とも照合する場合は、試験専用の Compose プロジェクトが停止した状態から以下を実行します。サーバーでの出力、Naxus からの取り込み、上限の違いを接続ごとの一時表で検査します。通常の永続表は変更しません。
@@ -187,27 +214,27 @@ PostgreSQL とも照合する場合は、試験専用の Compose プロジェク
         if lab_compose exec -T pg pg_isready -U postgres -d lab >/dev/null; then break; fi
         sleep 1
     done
-    python3 -B ../codec/check.py ../.work/sdk --postgres
+    python3 -B ../research/codec/check.py ../.work/sdk --postgres
 )
 ```
 
-[試験用の実行ファイル](codec/src/main.nx)は一時ディレクトリで入力と検算用の出力を受け渡します。ファイル操作とプロセス起動は[変換時間の測定](codec/measure.py)から除外します。
+[試験用の実行ファイル](research/codec/src/main.nx)は一時ディレクトリで入力と検算用の出力を受け渡します。ファイル操作とプロセス起動は[変換時間の測定](research/codec/measure.py)から除外します。
 
 ## M29.1.3 ファイルの新規作成と再読込
 
-[ファイルの読み込みと保存準備](codec/src/kv-files.nx)と[コマンド](codec/src/main.nx)は前節の変換処理を使います。1 ファイルは最大 256 件、合計 1 MiB です。macOS arm64 でリポジトリ直下から実行します。
+[ファイルの読み込みと保存準備](research/codec/src/kv-files.nx)と[コマンド](research/codec/src/main.nx)は前節の変換処理を使います。1 ファイルは最大 256 件、合計 1 MiB です。macOS arm64 でリポジトリ直下から実行します。
 
 ```sh
-python3 -B codec/check_files.py .work/sdk
-python3 -B codec/measure_files.py
-python3 -B codec/measure_files.py --report
+python3 -B research/codec/check_files.py .work/sdk
+python3 -B research/codec/measure_files.py
+python3 -B research/codec/measure_files.py --report
 ```
 
-[ファイル試験](codec/check_files.py)は通常の SDK で別プロセスでの復元、名前付きパイプでの分割読み込み、既存ファイルの保護、同じパスへの同時保存を確認します。次に一時ディレクトリに SDK と試験対象をコピーし、[試験用の I/O](codec/tests/io_test.h)で読み込み・書き込み・close の失敗を再現します。元の SDK は変更しません。PostgreSQL とも照合する場合は前節の Compose 手順の最後の Python コマンドを `python3 -B ../codec/check_files.py ../.work/sdk --postgres` に替えてください。
+[ファイル試験](research/codec/check_files.py)は通常の SDK で別プロセスでの復元、名前付きパイプでの分割読み込み、既存ファイルの保護、同じパスへの同時保存を確認します。次に一時ディレクトリに SDK と試験対象をコピーし、[試験用の I/O](research/codec/tests/io_test.h)で読み込み・書き込み・close の失敗を再現します。元の SDK は変更しません。PostgreSQL とも照合する場合は前節の Compose 手順の最後の Python コマンドを `python3 -B ../research/codec/check_files.py ../.work/sdk --postgres` に替えてください。
 
-[保存と再読込の測定](codec/measure_files.py)は上の試験で作った Release 実行ファイルを使います。毎回別のプロセスを起動し、実行時間とピーク RSS を別々に測定します。`codec/out/files-timing.csv` と `codec/out/files-rss.csv` は再測定時に上書きされます。[検証結果と測定範囲](../naxus-docs/development/dbms/kv-files.md)を参照してください。
+[保存と再読込の測定](research/codec/measure_files.py)は上の試験で作った Release 実行ファイルを使います。毎回別のプロセスを起動し、実行時間とピーク RSS を別々に測定します。`research/codec/out/files-timing.csv` と `research/codec/out/files-rss.csv` は再測定時に上書きされます。[検証結果と測定範囲](../naxus-docs/development/dbms/kv-files.md)を参照してください。
 
-1 MiB の入力で、読み込んだ配列を毎回参照する版と、有効範囲を一度だけ `Slice<u8>` で渡す版を比較できます。変更前のソースを一時ディレクトリに展開し、同じ SDK でビルドします。保存・再読込とも各版を 2 回ずつ予熱し、実行順を交互に入れ替えて 12 組ずつ測ります。再集計には `codec/out/files-compare.csv` を使用します。
+1 MiB の入力で、読み込んだ配列を毎回参照する版と、有効範囲を一度だけ `Slice<u8>` で渡す版を比較できます。変更前のソースを一時ディレクトリに展開し、同じ SDK でビルドします。保存・再読込とも各版を 2 回ずつ予熱し、実行順を交互に入れ替えて 12 組ずつ測ります。再集計には `research/codec/out/files-compare.csv` を使用します。
 
 ```sh
 (
@@ -216,8 +243,8 @@ python3 -B codec/measure_files.py --report
     git archive a5599cf codec | tar -x -C "$baseline"
     sdk="$PWD/.work/sdk"
     (cd "$baseline/codec" && "$sdk/bin/naxus" build --release)
-    python3 -B codec/measure_files.py --compare "$baseline/codec/out/release/kv-copy"
-    python3 -B codec/measure_files.py --compare-report
+    python3 -B research/codec/measure_files.py --compare "$baseline/codec/out/release/kv-copy"
+    python3 -B research/codec/measure_files.py --compare-report
 )
 ```
 
@@ -228,7 +255,7 @@ python3 -B codec/measure_files.py --report
 ```sh
 (
     set -eu
-    exe="$PWD/codec/out/release/kv-copy"
+    exe="$PWD/research/codec/out/release/kv-copy"
     work=$(mktemp -d)
     printf '%s\n' "$work"
     cd "$work"
@@ -257,13 +284,13 @@ python3 -B codec/measure_files.py --report
 
 ## M29.1.4 更新と削除
 
-[更新処理](codec/src/kv-edit.nx)は読み込んだデータをメモリで編集し、操作列の最後に全件を別の新規ファイルに保存します。元ファイルは保持されます。[検証結果と PostgreSQL との比較](../naxus-docs/development/dbms/kv-edits.md)に上限付近の結果と、1 件の変更で書き直す量をまとめました。
+[更新処理](research/codec/src/kv-edit.nx)は読み込んだデータをメモリで編集し、操作列の最後に全件を別の新規ファイルに保存します。元ファイルは保持されます。[検証結果と PostgreSQL との比較](../naxus-docs/development/dbms/kv-edits.md)に上限付近の結果と、1 件の変更で書き直す量をまとめました。
 
-リポジトリ直下から前節と同じ macOS arm64 と SDK で実行します。最初のコマンドは [Native 単体試験](codec/src/kv-edit.test.nx)を含みます。次の[操作列の試験](codec/check_edits.py)は Debug・Release それぞれで参照モデルと照合し、試験用にコピーした SDK で途中失敗も再現します。PostgreSQL とも照合する場合は M29.1.2 の Compose 手順の最後の Python コマンドを `python3 -B ../codec/check_edits.py ../.work/sdk --postgres` に替えます。
+リポジトリ直下から前節と同じ macOS arm64 と SDK で実行します。最初のコマンドは [Native 単体試験](research/codec/src/kv-edit.test.nx)を含みます。次の[操作列の試験](research/codec/check_edits.py)は Debug・Release それぞれで参照モデルと照合し、試験用にコピーした SDK で途中失敗も再現します。PostgreSQL とも照合する場合は M29.1.2 の Compose 手順の最後の Python コマンドを `python3 -B ../research/codec/check_edits.py ../.work/sdk --postgres` に替えます。
 
 ```sh
-python3 -B codec/check.py .work/sdk
-python3 -B codec/check_edits.py .work/sdk
+python3 -B research/codec/check.py .work/sdk
+python3 -B research/codec/check_edits.py .work/sdk
 ```
 
 ### 操作の指定
@@ -284,7 +311,7 @@ python3 -B codec/check_edits.py .work/sdk
 ```sh
 (
     set -eu
-    exe="$PWD/codec/out/release/kv-copy"
+    exe="$PWD/research/codec/out/release/kv-copy"
     work=$(mktemp -d)
     printf '%s\n' "$work"
     cd "$work"
@@ -311,31 +338,31 @@ python3 -B codec/check_edits.py .work/sdk
 
 ### 1 件の変更と再保存の測定
 
-[測定処理](codec/measure_edits.py)は Release で、1 バイトの値の追加・上書き・削除を別々に実行します。PostgreSQL の試験を停止してから計測します。`--compare` は一時ディレクトリで同じ長さの値も追記する版を作り、通常版と同じ SDK でビルドします。両方で同じ 1 MiB の入力と出力を検算します。
+[測定処理](research/codec/measure_edits.py)は Release で、1 バイトの値の追加・上書き・削除を別々に実行します。PostgreSQL の試験を停止してから計測します。`--compare` は一時ディレクトリで同じ長さの値も追記する版を作り、通常版と同じ SDK でビルドします。両方で同じ 1 MiB の入力と出力を検算します。
 
 ```sh
-python3 -B codec/measure_edits.py --compare .work/sdk
-python3 -B codec/measure_edits.py
-python3 -B codec/measure_edits.py --compare-report
-python3 -B codec/measure_edits.py --report
+python3 -B research/codec/measure_edits.py --compare .work/sdk
+python3 -B research/codec/measure_edits.py
+python3 -B research/codec/measure_edits.py --compare-report
+python3 -B research/codec/measure_edits.py --report
 ```
 
-`codec/out/edits-compare.csv`、`edits-timing.csv`、`edits-rss.csv` は測定時に上書きします。末尾の 2 コマンドは既存結果を再集計します。
+`research/codec/out/edits-compare.csv`、`edits-timing.csv`、`edits-rss.csv` は測定時に上書きします。末尾の 2 コマンドは既存結果を再集計します。
 
 ## M29.2 部分更新と主キー索引
 
-キー順に並べた行のまとまりを「葉」と呼び、各葉の最小キーとファイルの位置を[索引](codec/src/page-index.nx)に保存します。[部分更新](codec/src/kv-pages.nx)では、対象の葉を新しい世代に書き出してから索引を保存します。変更のない葉は以前の世代を参照します。1 世代だけを別ディレクトリに移すと、参照先が失われる場合があります。
+キー順に並べた行のまとまりを「葉」と呼び、各葉の最小キーとファイルの位置を[索引](research/codec/src/page-index.nx)に保存します。[部分更新](research/codec/src/kv-pages.nx)では、対象の葉を新しい世代に書き出してから索引を保存します。変更のない葉は以前の世代を参照します。1 世代だけを別ディレクトリに移すと、参照先が失われる場合があります。
 
 [Native の検証結果](../naxus-docs/development/dbms/storage.md)と[PostgreSQL の索引選択・本文配置](../naxus-docs/development/dbms/access.md)を参照してください。固定 SDK、macOS arm64、Python 3.9 以降でリポジトリ直下から実行します。
 
 ```sh
-python3 -B codec/check.py .work/sdk
-python3 -B codec/check_pages.py .work/sdk
-python3 -B codec/measure_pages.py
-python3 -B codec/measure_pages.py --report
+python3 -B research/codec/check.py .work/sdk
+python3 -B research/codec/check_pages.py .work/sdk
+python3 -B research/codec/measure_pages.py
+python3 -B research/codec/measure_pages.py --report
 ```
 
-[試験](codec/check_pages.py)は一時ディレクトリを使って Debug・Release で実行します。PostgreSQL とのファイル交換を含める場合は M29.1.2 の Compose 手順の最後を `python3 -B ../codec/check_pages.py ../.work/sdk --postgres` に替えます。停止後に[計測](codec/measure_pages.py)を行います。Release で全件保存と 3 種類の保存単位を測り、`codec/out/pages.json` に上書きします。`--report` は再集計だけを実行します。
+[試験](research/codec/check_pages.py)は一時ディレクトリを使って Debug・Release で実行します。PostgreSQL とのファイル交換を含める場合は M29.1.2 の Compose 手順の最後を `python3 -B ../research/codec/check_pages.py ../.work/sdk --postgres` に替えます。停止後に[計測](research/codec/measure_pages.py)を行います。Release で全件保存と 3 種類の保存単位を測り、`research/codec/out/pages.json` に上書きします。`--report` は再集計だけを実行します。
 
 ### ページの操作
 
@@ -359,7 +386,7 @@ python3 -B codec/measure_pages.py --report
 ```sh
 (
     set -eu
-    exe="$PWD/codec/out/release/kv-copy"
+    exe="$PWD/research/codec/out/release/kv-copy"
     work=$(mktemp -d)
     printf '%s\n' "$work"
     cd "$work"
@@ -386,22 +413,22 @@ python3 -B codec/measure_pages.py --report
 
 ## M29.3 単一書き手のトランザクションと復旧
 
-[更新処理](transactions/src/main.nx)は M29.2 の葉と索引を再利用します。[公開世代の検査](transactions/src/snapshot.nx)と[同期・排他用の C コード](transactions/sync.c)を組み合わせ、最後に `CURRENT` を 1 回置き換えます。[検証結果と障害モデル](../naxus-docs/development/dbms/recovery.md)を参照してください。対象はプロセスの強制終了と指定した入出力エラーです。電源断時の永続性は未確認です。
+[更新処理](research/transactions/src/main.nx)は M29.2 の葉と索引を再利用します。[公開世代の検査](research/transactions/src/snapshot.nx)と[同期・排他用の C コード](research/transactions/sync.c)を組み合わせ、最後に `CURRENT` を 1 回置き換えます。[検証結果と障害モデル](../naxus-docs/development/dbms/recovery.md)を参照してください。対象はプロセスの強制終了と指定した入出力エラーです。電源断時の永続性は未確認です。
 
 ### ビルドと試験
 
-macOS arm64、Xcode Command Line Tools、Python 3.9 以降と固定 SDK でリポジトリ直下から実行します。[ビルド](transactions/build.py)は一時ディレクトリに M29.2 のソースと M29.3 の CLI を集めてリンクします。`--faults` を付けると一時コピーした SDK で試験専用版も作ります。元の SDK と通常版に障害注入は入りません。
+macOS arm64、Xcode Command Line Tools、Python 3.9 以降と固定 SDK でリポジトリ直下から実行します。[ビルド](research/transactions/build.py)は一時ディレクトリに M29.2 のソースと M29.3 の CLI を集めてリンクします。`--faults` を付けると一時コピーした SDK で試験専用版も作ります。元の SDK と通常版に障害注入は入りません。
 
 ```sh
-python3 -B transactions/build.py .work/sdk --faults
-python3 -B transactions/check_tx.py
-python3 -B transactions/measure.py
-python3 -B transactions/measure.py --report
+python3 -B research/transactions/build.py .work/sdk --faults
+python3 -B research/transactions/check_tx.py
+python3 -B research/transactions/measure.py
+python3 -B research/transactions/measure.py --report
 ```
 
-- [復旧試験](transactions/check_tx.py)は専用の一時ディレクトリで Debug と Release を検査します。試験プロセスだけを強制終了させます。停止位置は `transactions/out/recovery.json` に記録します。
-- [計測](transactions/measure.py)は通常の Release 版で 8 件の個別確定と一括確定、復旧を測ります。別走行で同期回数を数えます。`transactions/out/timing.json` に出力し、`--report` で再集計します。
-- [PostgreSQL 19 との照合](transactions/check_postgres.py)は Docker を使います。比較基盤と同じダイジェストの `postgres:19` がローカルにある状態で `python3 -B transactions/check_postgres.py` を実行します。外部ネットワークと既存の DB を使わず、新規コンテナを 6 回強制終了・再起動し、終了時に専用の匿名ボリュームごと削除します。結果は `transactions/out/postgres.json` に保存します。
+- [復旧試験](research/transactions/check_tx.py)は専用の一時ディレクトリで Debug と Release を検査します。試験プロセスだけを強制終了させます。停止位置は `research/transactions/out/recovery.json` に記録します。
+- [計測](research/transactions/measure.py)は通常の Release 版で 8 件の個別確定と一括確定、復旧を測ります。別走行で同期回数を数えます。`research/transactions/out/timing.json` に出力し、`--report` で再集計します。
+- [PostgreSQL 19 との照合](research/transactions/check_postgres.py)は Docker を使います。比較基盤と同じダイジェストの `postgres:19` がローカルにある状態で `python3 -B research/transactions/check_postgres.py` を実行します。外部ネットワークと既存の DB を使わず、新規コンテナを 6 回強制終了・再起動し、終了時に専用の匿名ボリュームごと削除します。結果は `research/transactions/out/postgres.json` に保存します。
 
 ### 一括確定の例
 
@@ -410,8 +437,8 @@ python3 -B transactions/measure.py --report
 ```sh
 (
     set -eu
-    copy="$PWD/codec/out/release/kv-copy"
-    tx="$PWD/transactions/out/release/kv-tx"
+    copy="$PWD/research/codec/out/release/kv-copy"
+    tx="$PWD/research/transactions/out/release/kv-tx"
     work=$(mktemp -d)
     printf '%s\n' "$work"
     mkdir "$work/db"
@@ -465,15 +492,15 @@ python3 -B transactions/measure.py --report
 M29.3 と同じ環境でリポジトリ直下から実行します。PostgreSQL の試験だけ Docker が必要です。比較基盤と同じローカルイメージを使い、使い捨てコンテナに 3 接続します。試験終了時にコンテナと専用の匿名ボリュームを削除します。
 
 ```sh
-python3 -B transactions/build.py .work/sdk --faults
-python3 -B transactions/check_tx.py
-python3 -B transactions/check_concurrency.py
-python3 -B transactions/check_concurrency_pg.py
-python3 -B transactions/measure_concurrency.py
-python3 -B transactions/measure_concurrency.py --report
+python3 -B research/transactions/build.py .work/sdk --faults
+python3 -B research/transactions/check_tx.py
+python3 -B research/transactions/check_concurrency.py
+python3 -B research/transactions/check_concurrency_pg.py
+python3 -B research/transactions/measure_concurrency.py
+python3 -B research/transactions/measure_concurrency.py --report
 ```
 
-[並行試験](transactions/check_concurrency.py)は試験専用版を指定位置で一時停止し、別プロセスの完了を確認して再開します。[PostgreSQL 試験](transactions/check_concurrency_pg.py)は 3 つの分離レベルで読み取り、更新、削除を検証します。[負荷測定](transactions/measure_concurrency.py)は通常の Release 版で実行し、すべての読取結果と成功した更新の履歴を照合します。出力先は `transactions/out/` の `concurrency.json`、`concurrency-pg.json`、`concurrency-load.json` です。`--report` は保存した履歴を再検査して集計します。
+[並行試験](research/transactions/check_concurrency.py)は試験専用版を指定位置で一時停止し、別プロセスの完了を確認して再開します。[PostgreSQL 試験](research/transactions/check_concurrency_pg.py)は 3 つの分離レベルで読み取り、更新、削除を検証します。[負荷測定](research/transactions/measure_concurrency.py)は通常の Release 版で実行し、すべての読取結果と成功した更新の履歴を照合します。出力先は `research/transactions/out/` の `concurrency.json`、`concurrency-pg.json`、`concurrency-load.json` です。`--report` は保存した履歴を再検査して集計します。
 
 ### 古い世代での更新を拒否する例
 
@@ -482,8 +509,8 @@ M29.1.2 と M29.4 のビルド後に実行します。
 ```sh
 (
     set -eu
-    copy="$PWD/codec/out/release/kv-copy"
-    tx="$PWD/transactions/out/release/kv-tx"
+    copy="$PWD/research/codec/out/release/kv-copy"
+    tx="$PWD/research/transactions/out/release/kv-tx"
     work=$(mktemp -d)
     printf '%s\n' "$work"
     mkdir "$work/db"
@@ -506,34 +533,34 @@ M29.1.2 と M29.4 のビルド後に実行します。
 
 ## 多段索引と大量取込
 
-[索引の構築](bulk/src/bulk-tree.nx)、[読込と末尾の再開](bulk/src/tree-reader.nx)、[入力検査](bulk/src/buffers.nx)を Native Naxus で実装しました。[C の補助処理](bulk/io.c)は固定バッファの操作、入出力、CRC32、確定位置の管理、排他、同期・公開と時計を担当します。[初回の比較](../naxus-docs/development/dbms/bulk.md)と[末尾追加の改善と PostgreSQL との再比較](../naxus-docs/development/dbms/append.md)を参照してください。M29.2〜4 の保存先と形式は独立しています。既存の `kv-tx` の上限や操作は変わりません。
+[索引の構築](src/engine/bulk-load/bulk-tree.nx)、[読込と末尾の再開](src/engine/select/tree-reader.nx)、[入力検査](src/engine/storage/buffers.nx)を Native Naxus で実装しました。[C の補助処理](src/platform/common/io.c)は固定バッファの操作、入出力、CRC32、確定位置の管理、排他、同期・公開と時計を担当します。[初回の比較](../naxus-docs/development/dbms/bulk.md)と[末尾追加の改善と PostgreSQL との再比較](../naxus-docs/development/dbms/append.md)を参照してください。M29.2〜4 の保存先と形式は独立しています。既存の `kv-tx` の上限や操作は変わりません。
 
 macOS arm64、APFS、Xcode Command Line Tools、Python 3.9 以降と上記の SDK を使います。比較にはネイティブ版 PostgreSQL 19 の `pg_config`、同じ配布物のサーバーとクライアントが必要です。リポジトリ直下で一般ユーザーとして実行します。
 
 ```sh
-python3 -B bulk/build.py .work/sdk
-python3 -B bulk/check_bulk.py
-python3 -Bu bulk/check_publication.py .work/sdk
-python3 -Bu bulk/compare.py --smoke
-python3 -Bu bulk/compare.py
-python3 -B bulk/report.py
-python3 -B bulk/report.py --csv
-python3 -Bu bulk/append_profile.py .work/sdk
-python3 -Bu bulk/append_series.py --sdk .work/sdk
-python3 -B bulk/append_series.py
+python3 -B -m tools.build.build .work/sdk
+python3 -B -m tests.integration.check_bulk
+python3 -Bu -m tests.concurrency.check_publication .work/sdk
+python3 -Bu -m benchmarks.workloads.compare --smoke
+python3 -Bu -m benchmarks.workloads.compare
+python3 -B -m tools.reporting.report
+python3 -B -m tools.reporting.report --csv
+python3 -Bu -m tools.profiling.append_profile .work/sdk
+python3 -Bu -m benchmarks.workloads.append_series --sdk .work/sdk
+python3 -B -m benchmarks.workloads.append_series
 ```
 
-[比較処理](bulk/compare.py)は `/private/tmp` の新しい専用ディレクトリに、[外部接続を無効にした一時クラスタ](bulk/cluster.py)と Naxus の作業領域を作ります。作業前に数十 GB の空きを確保してください。起動中の別の PostgreSQL は使いません。終了時に検証用クラスタを止めて専用領域を削除します。予備試験は 10 万件を 1 回、本試験は 10 万・100 万・1,000 万件を各 4 回実行し、`bulk/out/smoke.jsonl` と `bulk/out/comparison.jsonl` をそれぞれ上書きします。[集計](bulk/report.py)は本試験の件数、実行順、試行数、走査量、主キー索引の利用を検査します。
+[比較処理](benchmarks/workloads/compare.py)は `/private/tmp` の新しい専用ディレクトリに、[外部接続を無効にした一時クラスタ](tests/fixtures/cluster.py)と Naxus の作業領域を作ります。作業前に数十 GB の空きを確保してください。起動中の別の PostgreSQL は使いません。終了時に検証用クラスタを止めて専用領域を削除します。予備試験は 10 万件を 1 回、本試験は 10 万・100 万・1,000 万件を各 4 回実行し、`out/smoke.jsonl` と `out/comparison.jsonl` をそれぞれ上書きします。[集計](tools/reporting/report.py)は本試験の件数、実行順、試行数、走査量、主キー索引の利用を検査します。
 
-[末尾追加の内訳](bulk/append_profile.py)は別ディレクトリに計測用の Release を作り、各規模で 1,000 件ずつ 10 回続けて追加します。最後に全件を照合し、内訳は `bulk/out/append-parts.csv` に保存します。本比較にはこの時間を含めません。
+[末尾追加の内訳](tools/profiling/append_profile.py)は別ディレクトリに計測用の Release を作り、各規模で 1,000 件ずつ 10 回続けて追加します。最後に全件を照合し、内訳は `out/append-parts.csv` に保存します。本比較にはこの時間を含めません。
 
-[連続追加試験](bulk/append_series.py)は、旧版 `2300583` のソースをローカルの Git 履歴から一時領域に取り出し、同じ SDK でビルドします。旧版・改善版・PostgreSQL に同じ 1,000 行を 100 回ずつ、実行順を循環させて追加します。新規の専用クラスタを使い、全行を照合します。`--sdk` 付きの実行で `bulk/out/append-series.jsonl` を上書きします。引数を省略すると既存の測定値を再集計します。集計結果は `bulk/out/append-series.csv` に保存します。測定どうしやビルドを同時に実行しないでください。
+[連続追加試験](benchmarks/workloads/append_series.py)は、旧版 `2300583` のソースをローカルの Git 履歴から一時領域に取り出し、同じ SDK でビルドします。旧版・改善版・PostgreSQL に同じ 1,000 行を 100 回ずつ、実行順を循環させて追加します。新規の専用クラスタを使い、全行を照合します。`--sdk` 付きの実行で `out/append-series.jsonl` を上書きします。引数を省略すると既存の測定値を再集計します。集計結果は `out/append-series.csv` に保存します。測定どうしやビルドを同時に実行しないでください。
 
-[公開中の強制終了試験](bulk/check_publication.py)は別ディレクトリで専用の実行ファイルを作ります。通常ビルドには強制終了用の処理を含めていません。
+[公開中の強制終了試験](tests/concurrency/check_publication.py)は別ディレクトリで専用の実行ファイルを作ります。通常ビルドには強制終了用の処理を含めていません。
 
 ### kv-bulk の使い方
 
-専用ディレクトリで `bulk/out/release/kv-bulk` を絶対パスで起動します。保存先は確定位置を記録する `tree.nxb` と、行と索引が入った `nodes.<16桁の16進数>` の組です。移動・複製するときは書き手を停止し、両方を含めてください。入出力は `bytea` 2 列のバイナリ COPY で、フラグと拡張長は 0、NULL は不可です。`load`・`replace` の各形式と `append` は重複のないキーのバイト昇順です。キー 1〜256 B、値 0〜65,536 B を使います。1 回の入力は終端と EOF まで読みます。
+専用ディレクトリで `out/release/kv-bulk` を絶対パスで起動します。保存先は確定位置を記録する `tree.nxb` と、行と索引が入った `nodes.<16桁の16進数>` の組です。移動・複製するときは書き手を停止し、両方を含めてください。入出力は `bytea` 2 列のバイナリ COPY で、フラグと拡張長は 0、NULL は不可です。`load`・`replace` の各形式と `append` は重複のないキーのバイト昇順です。キー 1〜256 B、値 0〜65,536 B を使います。1 回の入力は終端と EOF まで読みます。
 
 | コマンド | 動作 |
 |---|---|
@@ -560,29 +587,29 @@ python3 -B bulk/append_series.py
 
 #### 多段索引の変更は操作ごとに分けます（VSA）
 
-[入口](bulk/src/main.nx)で操作を選びます。通常の変更と WAL 再生は同じ操作実装を使います。入力の検査・整列、木の探索・変更、書き戻しの延長判定を操作別に保ちます。性能改善は対象のディレクトリ内で行い、別の操作への適用は個別に測定して判断します。
+[入口](src/cli/commands.nx)で操作を選びます。通常の変更と WAL 再生は同じ操作実装を使います。入力の検査・整列、木の探索・変更、書き戻しの延長判定を操作別に保ちます。性能改善は対象のディレクトリ内で行い、別の操作への適用は個別に測定して判断します。
 
 | 操作 | 入力 | 木の変更 | 世代延長 |
 |---|---|---|---|
-| 挿入 | [検査と整列](bulk/src/insert/insert-batch.nx) | [重複拒否と葉の分割](bulk/src/insert/insert-tree.nx) | [挿入の判定](bulk/src/insert/writeback.h) |
-| 更新 | [検査と整列](bulk/src/update/update-batch.nx) | [既存値の置換](bulk/src/update/update-tree.nx) | [更新の判定](bulk/src/update/writeback.h) |
-| 削除 | [検査と整列](bulk/src/delete/delete-batch.nx) | [既存値の除去](bulk/src/delete/delete-tree.nx) | [削除の判定](bulk/src/delete/writeback.h) |
+| 挿入 | [検査と整列](src/engine/insert/insert-batch.nx) | [重複拒否と葉の分割](src/engine/insert/insert-tree.nx) | [挿入の判定](src/engine/insert/writeback.h) |
+| 更新 | [検査と整列](src/engine/update/update-batch.nx) | [既存値の置換](src/engine/update/update-tree.nx) | [更新の判定](src/engine/update/writeback.h) |
+| 削除 | [検査と整列](src/engine/delete/delete-batch.nx) | [既存値の除去](src/engine/delete/delete-tree.nx) | [削除の判定](src/engine/delete/writeback.h) |
 
-ページの読み書き、空き管理、WAL の同期・公開・復旧と容量上限は共有します。共有部を変更する場合は、3 操作ごとに正しさ、p99、最大値、保存完了までの時間を確認します。[独立性の試験](bulk/check_slices.py)では、診断ビルドで更新の延長だけを無効にし、挿入と削除で延長できることを確かめます。[試験結果と限界](../naxus-docs/development/dbms/slices.md)も参照してください。
+ページの読み書き、空き管理、WAL の同期・公開・復旧と容量上限は共有します。共有部を変更する場合は、3 操作ごとに正しさ、p99、最大値、保存完了までの時間を確認します。[独立性の試験](tests/regression/check_slices.py)では、診断ビルドで更新の延長だけを無効にし、挿入と削除で延長できることを確かめます。[試験結果と限界](../naxus-docs/development/dbms/slices.md)も参照してください。
 
 入力のバイト列を保持したまま行位置だけを整列します。多段索引の部分変更では近いキーへの変更をまとめ、対象の葉と上位の経路を新規に保存します。完全に空の葉は取り除きます。疎な葉の結合は未実装です。旧版の自動回収は `load-reuse`・`replace-reuse` で作成した木が対象です。
 
 ```sh
-python3 -B bulk/build.py .work/sdk
-python3 -B bulk/check_edits.py
-python3 -B bulk/check_publication.py .work/sdk
-python3 -Bu bulk/compare_edits.py --smoke
-python3 -Bu bulk/compare_edits.py
-python3 -B bulk/report_edits.py
-python3 -B bulk/report_edits.py --split
+python3 -B -m tools.build.build .work/sdk
+python3 -B -m tests.integration.check_edits
+python3 -B -m tests.concurrency.check_publication .work/sdk
+python3 -Bu -m benchmarks.workloads.compare_edits --smoke
+python3 -Bu -m benchmarks.workloads.compare_edits
+python3 -B -m tools.reporting.report_edits
+python3 -B -m tools.reporting.report_edits --split
 ```
 
-[変更試験](bulk/check_edits.py)は Debug・Release で参照モデルと照合します。[比較](bulk/compare_edits.py)は前節と同じ環境で実行します。1 件ずつの確定、分散した 1,000 件、集中した 1,000 件の一括確定を比較します。予備試験は `bulk/out/edits-smoke.jsonl`、本試験は `bulk/out/edits.jsonl` に上書きします。[集計](bulk/report_edits.py)は件数・実行順・主キー索引の利用などを検査し、CSV を出力します。`--split` で 2 巡の測定値を分けます。[結果と制約](../naxus-docs/development/dbms/edits.md)を参照してください。
+[変更試験](tests/integration/check_edits.py)は Debug・Release で参照モデルと照合します。[比較](benchmarks/workloads/compare_edits.py)は前節と同じ環境で実行します。1 件ずつの確定、分散した 1,000 件、集中した 1,000 件の一括確定を比較します。予備試験は `out/edits-smoke.jsonl`、本試験は `out/edits.jsonl` に上書きします。[集計](tools/reporting/report_edits.py)は件数・実行順・主キー索引の利用などを検査し、CSV を出力します。`--split` で 2 巡の測定値を分けます。[結果と制約](../naxus-docs/development/dbms/edits.md)を参照してください。
 
 ### 分散書き込みと本文分離
 
@@ -591,19 +618,19 @@ python3 -B bulk/report_edits.py --split
 `append`・`insert`・`update`・`delete`・`scan`・`select` は確定済みの形式を自動で判別します。既存の木は自動変換しません。分離形式の値は個別の CRC32 付きで、変更する経路上の他の本文を読み直さずに済みます。点検索・範囲検索では返す値を検査し、すべての現行データを検査する場合は `scan` を使います。形式 1・2 で過去の本文と索引を回収するには全件の再構築が必要です。
 
 ```sh
-python3 -Bu bulk/edit_profile.py .work/sdk
-python3 -B bulk/edit_profile.py
-python3 -Bu bulk/edit_profile.py .work/sdk --replay update --run 1
-python3 -Bu bulk/compare_edits.py --split-values --smoke
-python3 -Bu bulk/compare_edits.py --split-values
-python3 -B bulk/report_edits.py --split-values
-python3 -Bu bulk/compare_edits.py --split-values --series
-python3 -B bulk/report_edits.py --split-values --series
-python3 -Bu bulk/compare.py --layouts
-python3 -B bulk/report.py --layouts
+python3 -Bu -m tools.profiling.edit_profile .work/sdk
+python3 -B -m tools.profiling.edit_profile
+python3 -Bu -m tools.profiling.edit_profile .work/sdk --replay update --run 1
+python3 -Bu -m benchmarks.workloads.compare_edits --split-values --smoke
+python3 -Bu -m benchmarks.workloads.compare_edits --split-values
+python3 -B -m tools.reporting.report_edits --split-values
+python3 -Bu -m benchmarks.workloads.compare_edits --split-values --series
+python3 -B -m tools.reporting.report_edits --split-values --series
+python3 -Bu -m benchmarks.workloads.compare --layouts
+python3 -B -m tools.reporting.report --layouts
 ```
 
-[工程別の計測](bulk/edit_profile.py)は専用ビルドで分散変更と逆操作を繰り返し、`bulk/out/parts-load.csv` と `parts-load-split.csv` を作ります。引数なしで 3 規模の集計を出力します。`--replay` は `insert`・`update`・`delete` のいずれか、`--run` は 1 または 2 を指定し、1,000 万件の連続変更を同じキー順で追試します。結果は `bulk/out/replay-操作-巡.csv` に保存します。製品間の時間は通常の Release で別途測ります。比較の出力は `bulk/out/` 内の `split-edits-smoke.jsonl`、`split-edits.jsonl`、`split-edits-series.jsonl`、`layouts-comparison.jsonl` です。`--series` は同じ規模から始めて復元を挟まず 50 回、各 1,000 件を変更します。`--layouts` は同居・分離・PostgreSQL の取込、走査、点・範囲検索、末尾追加の比較です。詳しくは[測定結果と制約](../naxus-docs/development/dbms/spread.md)を参照してください。
+[工程別の計測](tools/profiling/edit_profile.py)は専用ビルドで分散変更と逆操作を繰り返し、`out/parts-load.csv` と `parts-load-split.csv` を作ります。引数なしで 3 規模の集計を出力します。`--replay` は `insert`・`update`・`delete` のいずれか、`--run` は 1 または 2 を指定し、1,000 万件の連続変更を同じキー順で追試します。結果は `out/replay-操作-巡.csv` に保存します。製品間の時間は通常の Release で別途測ります。比較の出力は `out/` 内の `split-edits-smoke.jsonl`、`split-edits.jsonl`、`split-edits-series.jsonl`、`layouts-comparison.jsonl` です。`--series` は同じ規模から始めて復元を挟まず 50 回、各 1,000 件を変更します。`--layouts` は同居・分離・PostgreSQL の取込、走査、点・範囲検索、末尾追加の比較です。詳しくは[測定結果と制約](../naxus-docs/development/dbms/spread.md)を参照してください。
 
 ### 旧版の自動回収と同期公開
 
@@ -612,40 +639,40 @@ python3 -B bulk/report.py --layouts
 形式 3 の `tree.nxb` は、確定した根と空き一覧を含む可変長のファイルです。旧プログラムでは開けません。書き込み時に返す JSON の `retired` は今回の解放予定量、`reused` は空きから再確保した量、`slack` は上位ノード用に確保して空きに戻した量、`added` はデータファイルの延長量、`free_bytes` は確定時の空き容量です。単位はバイトです。`pinned` が 1 のときは読み手の保護のため再利用を見送りました。`commit_ns` は最終バッファ排出、本体同期とクローズ、公開ファイル準備と同期、改名前のディレクトリ処理、改名、改名後のディレクトリ同期の順です。再利用開始前のディレクトリ同期は取引全体の計時に含まれます。
 
 ```sh
-python3 -B bulk/build.py .work/sdk
-python3 -B bulk/check_reuse.py
-python3 -B bulk/check_publication.py .work/sdk
-python3 -Bu bulk/reuse_profile.py .work/sdk
-python3 -Bu bulk/compare_edits.py --reuse --smoke
-python3 -Bu bulk/compare_edits.py --reuse --series
-python3 -B bulk/report_edits.py --reuse --series
-python3 -B bulk/report_edits.py --reuse --series --commit
-python3 -B bulk/report_edits.py --reuse --series --commit --split
-python3 -Bu bulk/compare_edits.py --reuse
-python3 -B bulk/report_edits.py --reuse
-python3 -B bulk/report_edits.py --reuse --slow
+python3 -B -m tools.build.build .work/sdk
+python3 -B -m tests.regression.check_reuse
+python3 -B -m tests.concurrency.check_publication .work/sdk
+python3 -Bu -m tools.profiling.reuse_profile .work/sdk
+python3 -Bu -m benchmarks.workloads.compare_edits --reuse --smoke
+python3 -Bu -m benchmarks.workloads.compare_edits --reuse --series
+python3 -B -m tools.reporting.report_edits --reuse --series
+python3 -B -m tools.reporting.report_edits --reuse --series --commit
+python3 -B -m tools.reporting.report_edits --reuse --series --commit --split
+python3 -Bu -m benchmarks.workloads.compare_edits --reuse
+python3 -B -m tools.reporting.report_edits --reuse
+python3 -B -m tools.reporting.report_edits --reuse --slow
 ```
 
-[領域の独立検査](bulk/check_reuse.py)では、現行の本文・索引と空き一覧を突き合わせます。[空きの長さによる比較](bulk/reuse_profile.py)は自動回収版の確保条件だけを変更した一時ビルドを用意し、連続更新の結果を `bulk/out/reuse-threshold.csv` に出力します。`--reuse` の比較は従来の本文分離形式、自動回収形式、PostgreSQL の 3 者です。`bulk/out/` の `reuse-edits-smoke.jsonl`、`reuse-edits-series.jsonl`、`reuse-edits.jsonl` を順に作成します。[設計案](../naxus-docs/adr/dbms/0013-reuse.md)と[試験結果](../naxus-docs/development/dbms/reuse.md)を参照してください。
+[領域の独立検査](tests/regression/check_reuse.py)では、現行の本文・索引と空き一覧を突き合わせます。[空きの長さによる比較](tools/profiling/reuse_profile.py)は自動回収版の確保条件だけを変更した一時ビルドを用意し、連続更新の結果を `out/reuse-threshold.csv` に出力します。`--reuse` の比較は従来の本文分離形式、自動回収形式、PostgreSQL の 3 者です。`out/` の `reuse-edits-smoke.jsonl`、`reuse-edits-series.jsonl`、`reuse-edits.jsonl` を順に作成します。[設計案](../naxus-docs/adr/dbms/0013-reuse.md)と[試験結果](../naxus-docs/development/dbms/reuse.md)を参照してください。
 
 ### 1,000 万件の連続挿入で遅延箇所を調べる
 
-[前回遅れた連続挿入の追試](../naxus-docs/development/dbms/latency.md)は、1,000 件ずつ 50 回、前回と同じ位置に挿入します。[通常版の再実行](bulk/replay_insert.py)と、個々の工程に時計を追加する[診断用ビルド](bulk/latency_probe.py)、[PostgreSQL の WAL とチェックポイント計測](bulk/wal_probe.py)を分けました。診断ビルドだけで有効な `NX_LATENCY_APPEND` は、空き一覧を保持しながら再利用だけを停止します。同期はすべての条件で有効です。
+[前回遅れた連続挿入の追試](../naxus-docs/development/dbms/latency.md)は、1,000 件ずつ 50 回、前回と同じ位置に挿入します。[通常版の再実行](research/storage/replay_insert.py)と、個々の工程に時計を追加する[診断用ビルド](research/storage/latency_probe.py)、[PostgreSQL の WAL とチェックポイント計測](research/wal/wal_probe.py)を分けました。診断ビルドだけで有効な `NX_LATENCY_APPEND` は、空き一覧を保持しながら再利用だけを停止します。同期はすべての条件で有効です。
 
 ```sh
-python3 -B bulk/build.py .work/sdk
-python3 -Bu bulk/wal_probe.py --smoke
-python3 -Bu bulk/wal_probe.py
-python3 -Bu bulk/latency_probe.py .work/sdk --smoke
-python3 -B bulk/report_latency.py --smoke
-python3 -Bu bulk/latency_probe.py .work/sdk
-python3 -B bulk/report_latency.py
-python3 -Bu bulk/replay_insert.py
-python3 -Bu bulk/latency_history.py .work/sdk
-python3 -B bulk/latency_history.py
+python3 -B -m tools.build.build .work/sdk
+python3 -Bu -m research.wal.wal_probe --smoke
+python3 -Bu -m research.wal.wal_probe
+python3 -Bu -m research.storage.latency_probe .work/sdk --smoke
+python3 -B -m tools.reporting.report_latency --smoke
+python3 -Bu -m research.storage.latency_probe .work/sdk
+python3 -B -m tools.reporting.report_latency
+python3 -Bu -m research.storage.replay_insert
+python3 -Bu -m tools.profiling.latency_history .work/sdk
+python3 -B -m tools.profiling.latency_history
 ```
 
-専用の一時クラスタを使用します。macOS の `disk0` 全体の読み書きも計時の外で取得します。並行書込の条件では、一時ファイルに 32 MiB を 50 回書いて毎回同期します。[全順序の追試](bulk/latency_history.py)は、SDK を指定すると 10 万件から全 54 系列を測定し、省略すると集計のみ行います。実測値と集計は `bulk/out/latency-*` に保存します。通常の比較やビルドを並行させないでください。
+専用の一時クラスタを使用します。macOS の `disk0` 全体の読み書きも計時の外で取得します。並行書込の条件では、一時ファイルに 32 MiB を 50 回書いて毎回同期します。[全順序の追試](tools/profiling/latency_history.py)は、SDK を指定すると 10 万件から全 54 系列を測定し、省略すると集計のみ行います。実測値と集計は `out/latency-*` に保存します。通常の比較やビルドを並行させないでください。
 
 ### 多段索引の WAL と並行書き戻し
 
@@ -655,25 +682,25 @@ python3 -B bulk/latency_history.py
 
 - 標準入力に 1 バイトの数値で命令を渡します。3 は全件、4 は範囲検索、6・7・8 は挿入・更新・削除、9 は書き戻し完了待ちです。4 と 6〜8 は作業ディレクトリの `batch` に通常のバイナリ COPY を用意し、完了まで変更しません。EOF で開始済みの作業を待って終了します。残りの確定取引は再起動時に再生します。
 - 起動・命令完了・書き戻し結果を標準エラーの JSON 行で返します。命令への応答は `mode` で識別します。検索結果は標準出力のバイナリ COPY です。途中エラーでは終了コードと正常応答の有無を確認し、未完の検索出力は破棄します。
-- [Naxus の処理](bulk/src/main.nx)は通常更新と復旧の両方で同じキー検査、木の更新、分割を実行します。[ファイル処理](bulk/tree-wal.h)は取引の入力を同期し、変更した本文とノードを 2 世代で保持します。追記またはログが 32 MiB に達した世代を保存します。各追記領域の上限は 128 MiB です。
+- [Naxus の処理](src/cli/commands.nx)は通常更新と復旧の両方で同じキー検査、木の更新、分割を実行します。[ファイル処理](src/engine/wal/tree-wal.h)は取引の入力を同期し、変更した本文とノードを 2 世代で保持します。追記またはログが 32 MiB に達した世代を保存します。各追記領域の上限は 128 MiB です。
 
 ```sh
 py=.work/layout312/bin/python
-mkdir -p bulk/out/reports
-"$py" -B bulk/build.py .work/sdk
-"$py" -B bulk/check_tree_wal.py .work/sdk
-"$py" -B bulk/compare_tree_wal.py
-"$py" -B bulk/burst_tree_wal.py
-"$py" -B bulk/report_tree_wal.py bulk/out bulk/out/reports
-"$py" -B bulk/tree_pg_control.py bulk/out/reports
-"$py" -B bulk/trace_flush.py .work/sdk
-"$py" -B bulk/trace_flush.py --report bulk/out/reports
-"$py" -B bulk/burst_tree_wal.py --warm-index --sizes 10000000
-"$py" -B bulk/report_prefetch.py bulk/out bulk/out/reports
-"$py" -B bulk/tree_wal_control.py bulk/out/reports
+mkdir -p out/reports
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m tests.recovery.check_tree_wal .work/sdk
+"$py" -B -m benchmarks.workloads.compare_tree_wal
+"$py" -B -m research.wal.burst_tree_wal
+"$py" -B -m tools.reporting.report_tree_wal out out/reports
+"$py" -B -m research.wal.tree_pg_control out/reports
+"$py" -B -m tools.profiling.trace_flush .work/sdk
+"$py" -B -m tools.profiling.trace_flush --report out/reports
+"$py" -B -m research.wal.burst_tree_wal --warm-index --sizes 10000000
+"$py" -B -m tools.reporting.report_prefetch out out/reports
+"$py" -B -m research.wal.tree_wal_control out/reports
 ```
 
-[3 方式の比較](bulk/compare_tree_wal.py)は規模ごとに異なる順序で 2 巡し、取引ごとに全変更キーを読み返します。[連続試験](bulk/burst_tree_wal.py)は途中の検算を除いて WAL 版だけを測り、再起動後に全行を検査します。[集計](bulk/report_tree_wal.py)は両方の 3 規模が必要です。追加の `--warm-index` は、初期の索引領域を先に読み、[先読み時間を含む比較](bulk/report_prefetch.py)に使います。[PostgreSQL 単独の対照試験](bulk/tree_pg_control.py)は 1,000 万件の 2 巡の設定を比較時の JSON と照合します。[WAL 単独の対照試験](bulk/tree_wal_control.py)も同じく変更のたびに対象キーを検算します。[自動回収版の診断](bulk/trace_flush.py)は最後の書き込みを 4 工程に分けて `bulk/out/flush.csv` に出力します。
+[3 方式の比較](benchmarks/workloads/compare_tree_wal.py)は規模ごとに異なる順序で 2 巡し、取引ごとに全変更キーを読み返します。[連続試験](research/wal/burst_tree_wal.py)は途中の検算を除いて WAL 版だけを測り、再起動後に全行を検査します。[集計](tools/reporting/report_tree_wal.py)は両方の 3 規模が必要です。追加の `--warm-index` は、初期の索引領域を先に読み、[先読み時間を含む比較](tools/reporting/report_prefetch.py)に使います。[PostgreSQL 単独の対照試験](research/wal/tree_pg_control.py)は 1,000 万件の 2 巡の設定を比較時の JSON と照合します。[WAL 単独の対照試験](research/wal/tree_wal_control.py)も同じく変更のたびに対象キーを検算します。[自動回収版の診断](tools/profiling/trace_flush.py)は最後の書き込みを 4 工程に分けて `out/flush.csv` に出力します。
 
 ### 多段索引の WAL と旧版の自動回収
 
@@ -681,28 +708,28 @@ mkdir -p bulk/out/reports
 
 専用ディレクトリで `kv-bulk load-reuse` により作った木に `kv-bulk wal-reuse` を使います。上の `wal` と同じバイナリ命令です。既存の読み手がデータファイルを保持している場合は 9 で終了します。開始後は `wal.d`、`tree.nxb`、`nodes.*` を一組で扱い、同じ実装で再開してください。9 の正常応答で直前までの書き戻しを確認できます。旧形式への変換や複数の所有者を想定していません。
 
-- [世代ごとの配置と索引キャッシュ](bulk/wal-pages.h)と[書き戻し・復旧](bulk/tree-wal.h)を参照してください。空きの予約をメモリで行い、先行世代の公開が終わってから次の世代をディスクに書きます。上位ノードは 4 段以上の木で 9 件以上を変更するときに 64 KiB ごとにまとめます。
+- [世代ごとの配置と索引キャッシュ](src/engine/wal/wal-pages.h)と[書き戻し・復旧](src/engine/wal/tree-wal.h)を参照してください。空きの予約をメモリで行い、先行世代の公開が終わってから次の世代をディスクに書きます。上位ノードは 4 段以上の木で 9 件以上を変更するときに 64 KiB ごとにまとめます。
 - 両 WAL コマンドで `NX_WAL_CHUNK_KIB` は分割上限（既定 512、1〜131072）、`NX_WAL_MIB_S` は書き戻しの目標速度（既定 2048、0〜65536、0 で待機なし）、`NX_INDEX_MIB` は索引キャッシュの上限（既定 64、0〜512、0 で無効）です。キャッシュの予算に管理タグを含めます。書き込み用の 128 MiB × 2、空き一覧などは別枠です。取引ごとの WAL 同期は速度制御の対象外です。
-- [正しさの試験](bulk/check_managed.py)では上限・追い出し・再利用・再起動を、[強制終了試験](bulk/check_tree_wal.py)では両形式の公開境界などを検査します。[比較](bulk/managed_probe.py)は各方式を別々に 2 巡します。[旧版ビルド](bulk/managed_native.py)には `741daad` のローカル履歴が必要です。旧版の実測にはそのバイナリを使います。
+- [正しさの試験](tests/integration/check_managed.py)では上限・追い出し・再利用・再起動を、[強制終了試験](tests/recovery/check_tree_wal.py)では両形式の公開境界などを検査します。[比較](benchmarks/workloads/managed_probe.py)は各方式を別々に 2 巡します。[旧版ビルド](benchmarks/workloads/managed_native.py)には `741daad` のローカル履歴が必要です。旧版の実測にはそのバイナリを使います。
 
 ```sh
 py=.work/layout312/bin/python
-mkdir -p bulk/out/reports
-"$py" -B bulk/build.py .work/sdk
-"$py" -B bulk/check_managed.py
-"$py" -B bulk/check_tree_wal.py .work/sdk
-"$py" -B bulk/managed_native.py .work/sdk
+mkdir -p out/reports
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m tests.integration.check_managed
+"$py" -B -m tests.recovery.check_tree_wal .work/sdk
+"$py" -B -m benchmarks.workloads.managed_native .work/sdk
 for engine in pg prior managed; do
-  "$py" -B bulk/managed_probe.py "$engine"
+  "$py" -B -m benchmarks.workloads.managed_probe "$engine"
 done
 for engine in uncached unpaced whole burst; do
-  "$py" -B bulk/managed_probe.py "$engine" --sizes 10000000
+  "$py" -B -m benchmarks.workloads.managed_probe "$engine" --sizes 10000000
 done
-"$py" -B bulk/report_managed.py bulk/out/managed-wal bulk/out/reports
+"$py" -B -m tools.reporting.report_managed out/managed-wal out/reports
 for engine in pg nx; do
-  "$py" -B bulk/managed_reads.py "$engine" bulk/out/managed-wal
+  "$py" -B -m benchmarks.workloads.managed_reads "$engine" out/managed-wal
 done
-"$py" -B bulk/managed_reads.py report bulk/out/managed-wal --dest bulk/out/reports
+"$py" -B -m benchmarks.workloads.managed_reads report out/managed-wal --dest out/reports
 ```
 
 ### 世代内の旧版再利用、表の詰め直しと並行読み取り
@@ -710,103 +737,102 @@ done
 [3 規模での検証・詳細な再実行手順](../naxus-docs/development/dbms/compact-wal.md)・[保存と公開の提案](../naxus-docs/adr/dbms/0019-compact-wal.md)
 
 - `kv-bulk wal-compact` は前節と同じ専用表・バイナリ命令を使います。編集中の世代で不要になった 16 KiB 以下、256 B 単位の領域を同じ長さのデータで再利用します。未反映の WAL 形式は `NWR4` です。`wal-reuse` の `NWR3` と互換性がないため、未反映ログがある表は作成したコマンドで開いてください。空きの再利用だけでは本体ファイルの長さは縮みません。
-- `NX_INDEX_MIB` の総予算を 2 / 4 / 8 KiB の枠に配分します。保存済みの表で単一キーの照会が続くと、[本文を最大 4 系列で読む処理](bulk/wal-points.h)を使います。`NX_POINT_PARALLEL=0` で従来の読み出しに切り替えます。`NX_WAL_SERIAL=1` は書き戻し開始のたびに終了を待つ診断設定です。通常は 0 です。
-- [表の詰め直し](bulk/compact_tree.py)は専用の試験表に対する明示的な保守操作です。`wal-compact` を終了してから `.work/layout312/bin/python -B bulk/compact_tree.py 表ディレクトリ` を実行します。ログを反映し、表全体を新しい本体に再構築して公開し、旧本体を削除します。新旧の本体と構築用の一時領域が必要です。途中に別の変更があると公開を拒否します。中断後に残った一時ファイルの自動清掃は未実装です。
-- [比較と再起動照合](bulk/compact_probe.py)は旧版 `e84ecb4` をローカル履歴からビルドします。[複製後の検索](bulk/cold_points.py)は APFS の `clonefile` を必要とします。[同期の単独試験](bulk/sync_window.py)は一時ファイルだけに書き込みます。[集計](bulk/report_compact.py)は `bulk/out/compact` を入力とします。生ログはコミットしません。
+- `NX_INDEX_MIB` の総予算を 2 / 4 / 8 KiB の枠に配分します。保存済みの表で単一キーの照会が続くと、[本文を最大 4 系列で読む処理](src/engine/wal/wal-points.h)を使います。`NX_POINT_PARALLEL=0` で従来の読み出しに切り替えます。`NX_WAL_SERIAL=1` は書き戻し開始のたびに終了を待つ診断設定です。通常は 0 です。
+- [表の詰め直し](research/storage/compact_tree.py)は専用の試験表に対する明示的な保守操作です。`wal-compact` を終了してから `.work/layout312/bin/python -B -m research.storage.compact_tree 表ディレクトリ` を実行します。ログを反映し、表全体を新しい本体に再構築して公開し、旧本体を削除します。新旧の本体と構築用の一時領域が必要です。途中に別の変更があると公開を拒否します。中断後に残った一時ファイルの自動清掃は未実装です。
+- [比較と再起動照合](research/storage/compact_probe.py)は旧版 `e84ecb4` をローカル履歴からビルドします。[複製後の検索](research/storage/cold_points.py)は APFS の `clonefile` を必要とします。[同期の単独試験](research/wal/sync_window.py)は一時ファイルだけに書き込みます。[集計](tools/reporting/report_compact.py)は `out/compact` を入力とします。生ログはコミットしません。
 
 ```sh
 py=.work/layout312/bin/python
-"$py" -B bulk/build.py .work/sdk
-"$py" -B bulk/check_tree_wal.py .work/sdk
-"$py" -B bulk/check_managed.py
-"$py" -B bulk/check_compact.py
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m tests.recovery.check_tree_wal .work/sdk
+"$py" -B -m tests.integration.check_managed
+"$py" -B -m tests.recovery.check_compact
 ```
 
 ### 連続更新中の世代延長
 
 `kv-bulk wal-elastic` は `load-reuse` の表を使い、先行世代の書き戻し中だけ次の世代を延長します。取引ごとに WAL を同期し、変更バッファ 2 個の合計上限は 384 MiB です。未反映の WAL は `NWR5` です。別方式への変更や `compact_tree.py` での保守の前に、同じ方式で命令 9 の正常終了を確認してプロセスを終了してください。
 
-[比較と再実行手順](../naxus-docs/development/dbms/elastic-wal.md)・[世代境界と再生](../naxus-docs/adr/dbms/0020-elastic-wal.md)・[通常測定](bulk/elastic_probe.py)・[書き戻しを遅らせる対照試験](bulk/elastic_stall.py)
+[比較と再実行手順](../naxus-docs/development/dbms/elastic-wal.md)・[世代境界と再生](../naxus-docs/adr/dbms/0020-elastic-wal.md)・[通常測定](research/wal/elastic_probe.py)・[書き戻しを遅らせる対照試験](research/wal/elastic_stall.py)
 
 ### 連続挿入の入力と書き込み
 
-- [挿入処理](bulk/src/insert/insert-tree.nx)は葉の連続範囲をまとめてコピーし、[位置表を一括補正](bulk/src/insert/offsets.h)します。挿入時の WAL はヘッダーと本文をまとめて書き、取引ごとに同期します。
-- `wal-elastic` の挿入は [batch の読み取り専用マップ](bulk/src/insert/input.h)から専用領域にコピーします。命令を送る前に入力を完成させ、応答までは同じファイルを変更・切り詰めないでください。マップの途中で切り詰めるとプロセスが異常終了するおそれがあります。更新・削除は従来の pread を使います。
-- [比較と再実行手順](../naxus-docs/development/dbms/ingest.md)の `baseline` は 6243fed に[同じ計時](bulk/ingest-timing.patch)を加えた比較元と、pread を使う中間版を作ります。[再生試験](bulk/check_ingest.py)は baseline と現行版の両方が必要です。
+- [挿入処理](src/engine/insert/insert-tree.nx)は葉の連続範囲をまとめてコピーし、[位置表を一括補正](src/engine/insert/offsets.h)します。挿入時の WAL はヘッダーと本文をまとめて書き、取引ごとに同期します。
+- `wal-elastic` の挿入は [batch の読み取り専用マップ](src/engine/insert/input.h)から専用領域にコピーします。命令を送る前に入力を完成させ、応答までは同じファイルを変更・切り詰めないでください。マップの途中で切り詰めるとプロセスが異常終了するおそれがあります。更新・削除は従来の pread を使います。
+- [比較と再実行手順](../naxus-docs/development/dbms/ingest.md)の `baseline` は 6243fed に[同じ計時](research/storage/ingest-timing.patch)を加えた比較元と、pread を使う中間版を作ります。[再生試験](tests/regression/check_ingest.py)は baseline と現行版の両方が必要です。
 
 ### 更新の葉と WAL 追記
 
-[更新の実装](bulk/src/update/update-tree.nx)は回収可能な表の葉をコピーし、変更する行の参照を置換します。[更新専用の入出力](bulk/src/update/io.h)では `wal-elastic` で入力を読み取り専用マップからコピーし、WAL ヘッダーと本文を一括追記して取引ごとに同期します。挿入と同じく応答まで batch を変更・切り詰めないでください。マップ中の切り詰めは異常終了の原因になります。
+[更新の実装](src/engine/update/update-tree.nx)は回収可能な表の葉をコピーし、変更する行の参照を置換します。[更新専用の入出力](src/engine/update/io.h)では `wal-elastic` で入力を読み取り専用マップからコピーし、WAL ヘッダーと本文を一括追記して取引ごとに同期します。挿入と同じく応答まで batch を変更・切り詰めないでください。マップ中の切り詰めは異常終了の原因になります。
 
-[実測と手順](../naxus-docs/development/dbms/update.md)・[測定コード](bulk/update_probe.py)・[保存結果の照合](bulk/check_update_state.py)・[新旧の WAL 再生](bulk/check_update.py)。比較元は 6243fed と a3d45ef です。先に `bulk/build.py .work/sdk` と `bulk/update_probe.py controls` を実行します。
+[実測と手順](../naxus-docs/development/dbms/update.md)・[測定コード](research/storage/update_probe.py)・[保存結果の照合](tests/regression/check_update_state.py)・[新旧の WAL 再生](tests/regression/check_update.py)。比較元は 6243fed と a3d45ef です。先に `tools/build/build.py .work/sdk` と `research/storage/update_probe.py controls` を実行します。
 
 ## 削除の WAL と事前確保
 
-wal-elastic の削除は [専用の追記処理](bulk/src/delete/io.h) でヘッダーと本文を一緒に書きます。同期は取引ごとに行います。macOS の [物理領域の事前確保](bulk/wal-reserve.h) は既定で無効です。`NX_WAL_RESERVE_MIB=8` で空の WAL 1 本につき 8 MiB を要求します。指定範囲は 0〜32 です。
+wal-elastic の削除は [専用の追記処理](src/engine/delete/io.h) でヘッダーと本文を一緒に書きます。同期は取引ごとに行います。macOS の [物理領域の事前確保](src/engine/wal/wal-reserve.h) は既定で無効です。`NX_WAL_RESERVE_MIB=8` で空の WAL 1 本につき 8 MiB を要求します。指定範囲は 0〜32 です。
 
-[実測と手順](../naxus-docs/development/dbms/reserve.md)・[3 条件の比較](bulk/reserve_probe.py)・[再生と異常停止](bulk/check_reserve.py)・[共通の入出力処理を使った比較](bulk/io-probe/measure.py)。旧版のビルドには 0b93e04 の履歴が必要です。
+[実測と手順](../naxus-docs/development/dbms/reserve.md)・[3 条件の比較](research/storage/reserve_probe.py)・[再生と異常停止](tests/regression/check_reserve.py)・[共通の入出力処理を使った比較](research/io-probe/measure.py)。旧版のビルドには 0b93e04 の履歴が必要です。
 
 ## macOS と Ubuntu Server での比較
 
-[両環境の実測と比較条件](../naxus-docs/development/dbms/platform.md)・[Ubuntu VM の操作](bulk/ubuntu-vm.sh)・[Linux ビルド](bulk/linux-build.sh)・[測定と集計](bulk/platform_probe.py)。
+[両環境の実測と比較条件](../naxus-docs/development/dbms/platform.md)・[Ubuntu VM の操作](tools/build/ubuntu-vm.sh)・[Linux ビルド](tools/build/linux-build.sh)・[測定と集計](benchmarks/workloads/platform_probe.py)。
 
-対象は bulk の多段索引と wal-elastic です。Apple Silicon Mac 上の SDK で Naxus の LLVM IR を生成し、同じ SDK のランタイムの C ソースとともに Ubuntu Server 24.04 arm64 へ転送します。Ubuntu の Clang が Linux 用の ELF を生成します。Mac 用の実行ファイル、コンパイラ本体、SSH 秘密鍵は転送しません。
+対象は統合エンジンの多段索引と wal-elastic です。Apple Silicon Mac 上の SDK で Naxus の LLVM IR を生成し、同じ SDK のランタイムの C ソースとともに Ubuntu Server 24.04 arm64 へ転送します。Ubuntu の Clang が Linux 用の ELF を生成します。Mac 用の実行ファイル、コンパイラ本体、SSH 秘密鍵は転送しません。
 
 事前に Homebrew の QEMU、.work/sdk、.work/layout312、Mac 側の PostgreSQL 19.0 を用意します。リポジトリ直下から実行します。新規作成時のみ create と setup を使います。作成済みの VM では start から始め、setup を省きます。SSH は localhost の 22429 番だけで受け付けます。ディスクと鍵を置く .work/ubuntu は Git の対象外です。元イメージは差分ディスクの参照先なので VM と一緒に保持します。
 
 ```sh
-sh bulk/ubuntu-vm.sh create
-sh bulk/ubuntu-vm.sh start
-sh bulk/ubuntu-vm.sh setup
-sh bulk/ubuntu-vm.sh build
-sh bulk/ubuntu-vm.sh test
-sh bulk/ubuntu-vm.sh measure
-sh bulk/ubuntu-vm.sh stop
-.work/layout312/bin/python -B bulk/platform_probe.py measure
-.work/layout312/bin/python -B bulk/platform_probe.py report
+sh tools/build/ubuntu-vm.sh create
+sh tools/build/ubuntu-vm.sh start
+sh tools/build/ubuntu-vm.sh setup
+sh tools/build/ubuntu-vm.sh build
+sh tools/build/ubuntu-vm.sh test
+sh tools/build/ubuntu-vm.sh measure
+sh tools/build/ubuntu-vm.sh stop
+.work/layout312/bin/python -B -m benchmarks.workloads.platform_probe measure
+.work/layout312/bin/python -B -m benchmarks.workloads.platform_probe report
 ```
 
-生の測定値は bulk/out/platform、CSV は bulk/out/reports に保存します。同名の結果は更新されます。Ubuntu で直接操作するときは `sh bulk/ubuntu-vm.sh ssh` を使い、ゲストで `export PATH="$HOME/pg19/bin:$PATH"` を実行します。VM は 4 vCPU、8 GiB、最大 64 GiB の仮想ディスクを使用します。ホストの空き領域には余裕を持たせてください。測定後、停止中に `sh bulk/ubuntu-vm.sh trim` を実行すると、空き領域の通知を有効にして一度起動し、ゲストの fstrim が終了したら停止します。
+生の測定値は out/platform、CSV は out/reports に保存します。同名の結果は更新されます。Ubuntu で直接操作するときは `sh tools/build/ubuntu-vm.sh ssh` を使い、ゲストで `export PATH="$HOME/pg19/bin:$PATH"` を実行します。VM は 4 vCPU、8 GiB、最大 64 GiB の仮想ディスクを使用します。ホストの空き領域には余裕を持たせてください。測定後、停止中に `sh tools/build/ubuntu-vm.sh trim` を実行すると、空き領域の通知を有効にして一度起動し、ゲストの fstrim が終了したら停止します。
 
 ## WAL と書き戻しの同期
 
-[両 OS の比較と連続試験](../naxus-docs/development/dbms/sync.md)・[短期比較](bulk/sync_probe.py)・[長時間試験](bulk/sync_soak.py)・[集計](bulk/report_sync.py)。
+[両 OS の比較と連続試験](../naxus-docs/development/dbms/sync.md)・[短期比較](research/wal/sync_probe.py)・[長時間試験](research/wal/sync_soak.py)・[集計](tools/reporting/report_sync.py)。
 
 wal-elastic の `NX_WAL_SYNC_POLICY` は 0 で従来の並行同期、1 で fsync の相互排他、2 でさらに Linux の挿入が世代を切り替えたときにデータを先に書き戻します。既定値は 0 です。Mac では 1 と 2 の同期方法は同じです。Linux 限定の 3 は挿入の世代を 4 MiB 書き込むごとに先行書き出しを行います。4 ではさらに 4 MiB ごとの所要時間に 384 MiB/s 相当の下限を設けます。いずれも応答前の WAL 同期を維持します。
 
 前節の VM を作成済みで停止している状態から、次の順に実行します。試験の途中で止まった場合は、同じ実行ファイル・設定・測定条件のときだけ `--resume` で完了した試行を再利用できます。両試験とも同名の生データを更新します。
 
 ```sh
-cd bulk
-sh ubuntu-vm.sh start
-sh ubuntu-vm.sh build
-sh ubuntu-vm.sh ssh 'cd bulk && export PATH="$HOME/pg19/bin:$PATH" && python3 -Bu sync_probe.py && python3 -Bu sync_soak.py --variants ordered pg'
-sh ubuntu-vm.sh ssh 'cd bulk && NX_WAL_SYNC_POLICY=2 python3 -B check_linux.py'
-sh ubuntu-vm.sh stop
-sh ubuntu-vm.sh trim
-sh ubuntu-vm.sh start
-sh ubuntu-vm.sh ssh 'cd bulk && NX_WAL_SYNC_POLICY=3 python3 -B check_linux.py && python3 -Bu sync_probe.py --groups && python3 -Bu sync_soak.py --variants base groups'
-sh ubuntu-vm.sh stop
-sh ubuntu-vm.sh trim
-sh ubuntu-vm.sh start
-sh ubuntu-vm.sh ssh 'cd bulk && NX_WAL_SYNC_POLICY=4 python3 -B check_linux.py && python3 -Bu sync_soak.py --variants paced --sizes 10000000 && python3 -Bu sync_probe.py --paced && python3 -Bu sync_soak.py --variants paced --sizes 100000 1000000'
-sh ubuntu-vm.sh stop
-sh ubuntu-vm.sh trim
-sh ubuntu-vm.sh start
-sh ubuntu-vm.sh ssh 'cd bulk && python3 -Bu sync_soak.py --repeat'
-sh ubuntu-vm.sh ssh 'cd bulk && tar cf - out/sync/Linux-*.json out/sync/repeat/Linux-*.json' | tar xf -
-sh ubuntu-vm.sh stop
-sh ubuntu-vm.sh trim
-py=../.work/layout312/bin/python
-"$py" -Bu sync_probe.py
-"$py" -Bu sync_soak.py
-NX_WAL_SYNC_POLICY=2 NX_WAL_RESERVE_MIB=8 "$py" -B check_tree_wal.py ../.work/sdk
-"$py" -B report_sync.py
+sh tools/build/ubuntu-vm.sh start
+sh tools/build/ubuntu-vm.sh build
+sh tools/build/ubuntu-vm.sh ssh 'cd dbms && export PATH="$HOME/pg19/bin:$PATH" && python3 -Bu -m research.wal.sync_probe && python3 -Bu -m research.wal.sync_soak --variants ordered pg'
+sh tools/build/ubuntu-vm.sh ssh 'cd dbms && NX_WAL_SYNC_POLICY=2 python3 -B -m tests.integration.check_linux'
+sh tools/build/ubuntu-vm.sh stop
+sh tools/build/ubuntu-vm.sh trim
+sh tools/build/ubuntu-vm.sh start
+sh tools/build/ubuntu-vm.sh ssh 'cd dbms && NX_WAL_SYNC_POLICY=3 python3 -B -m tests.integration.check_linux && python3 -Bu -m research.wal.sync_probe --groups && python3 -Bu -m research.wal.sync_soak --variants base groups'
+sh tools/build/ubuntu-vm.sh stop
+sh tools/build/ubuntu-vm.sh trim
+sh tools/build/ubuntu-vm.sh start
+sh tools/build/ubuntu-vm.sh ssh 'cd dbms && NX_WAL_SYNC_POLICY=4 python3 -B -m tests.integration.check_linux && python3 -Bu -m research.wal.sync_soak --variants paced --sizes 10000000 && python3 -Bu -m research.wal.sync_probe --paced && python3 -Bu -m research.wal.sync_soak --variants paced --sizes 100000 1000000'
+sh tools/build/ubuntu-vm.sh stop
+sh tools/build/ubuntu-vm.sh trim
+sh tools/build/ubuntu-vm.sh start
+sh tools/build/ubuntu-vm.sh ssh 'cd dbms && python3 -Bu -m research.wal.sync_soak --repeat'
+sh tools/build/ubuntu-vm.sh ssh 'cd dbms && tar cf - out/sync/Linux-*.json out/sync/repeat/Linux-*.json' | tar xf -
+sh tools/build/ubuntu-vm.sh stop
+sh tools/build/ubuntu-vm.sh trim
+py=.work/layout312/bin/python
+"$py" -Bu -m research.wal.sync_probe
+"$py" -Bu -m research.wal.sync_soak
+NX_WAL_SYNC_POLICY=2 NX_WAL_RESERVE_MIB=8 "$py" -B -m tests.recovery.check_tree_wal .work/sdk
+"$py" -B -m tools.reporting.report_sync
 ```
 
 ## DBMS 性能比較基盤
 
-リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
+リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `research/probes/` と分けています。
 
 [Docker での再実行手順](benchmarks/README.md)に従い、PostgreSQL、MySQL、Oracle AI Database Free で同じ記事 10 万件を検証できます。2026-12-23 に各製品で 2 回、2 接続の更新競合、ロールバック、古い版による更新の拒否を確認し、正常停止と再起動の後に全行・全列が期待値と一致しました。
 
@@ -823,29 +849,29 @@ NX_WAL_SYNC_POLICY=2 NX_WAL_RESERVE_MIB=8 "$py" -B check_tree_wal.py ../.work/sd
 macOS arm64、Python 3、Xcode Command Line Tools と Naxus 製開発 SDK を使用します。リポジトリ直下で SDK のルートを指定します。
 
 ```sh
-python3 -B probes/io/check.py .work/sdk
+python3 -B research/probes/io/check.py .work/sdk
 ```
 
 別の環境では `.work/sdk` を開発 SDK のパスに置き換えてください。SDK は Git 管理外です。作成方法は隣の [ワークスペース手順](../naxus/README.ja.md#naxus-製開発版のワークスペース) を参照してください。
 
-[試験プログラム](probes/io/src/main.nx)は `@naxus/io` で入力を新規ファイルへコピーします。[実行スクリプト](probes/io/check.py)が SDK の確認、型検査、Debug・Release ビルドを行い、各入力を個別の一時ディレクトリで検証します。0、1、4095、4096、4097、12289 バイトの全件で終了コードとバイト列の一致を確認します。4096 は現在の読込バッファの長さです。DB のページサイズは未定です。
+[試験プログラム](research/probes/io/src/main.nx)は `@naxus/io` で入力を新規ファイルへコピーします。[実行スクリプト](research/probes/io/check.py)が SDK の確認、型検査、Debug・Release ビルドを行い、各入力を個別の一時ディレクトリで検証します。0、1、4095、4096、4097、12289 バイトの全件で終了コードとバイト列の一致を確認します。4096 は現在の読込バッファの長さです。DB のページサイズは未定です。
 
 ## 保存形式の比較試験
 
 Python 3.9 以降を使用します。次の順で実行してください。
 
 ```sh
-python3 -B probes/layout/check.py .work/sdk
-python3 -B probes/layout/space.py
+python3 -B research/probes/layout/check.py .work/sdk
+python3 -B research/probes/layout/space.py
 ```
 
-[check.py](probes/layout/check.py) が同じ入力から連続形式と 4・8・16 KiB のページ形式を生成します。Native のコピー処理で新規保存し、別プロセスの [Naxus 検証プログラム](probes/layout/src/main.nx) が全件を復元して、元のキーと値から別形式で作った期待値と照合します。終了コード 2 は構造不正、3 は期待値との不一致です。値の 1 バイトだけを変えた例は、両形式とも期待値との照合で初めて検出できます。
+[check.py](research/probes/layout/check.py) が同じ入力から連続形式と 4・8・16 KiB のページ形式を生成します。Native のコピー処理で新規保存し、別プロセスの [Naxus 検証プログラム](research/probes/layout/src/main.nx) が全件を復元して、元のキーと値から別形式で作った期待値と照合します。終了コード 2 は構造不正、3 は期待値との不一致です。値の 1 バイトだけを変えた例は、両形式とも期待値との照合で初めて検出できます。
 
-[space.py](probes/layout/space.py) は初期配置の空き領域を変え、1 件の更新が他のページに影響せず収まるかを調べます。先に生成した Debug・Release の両方を使います。ファイル長と再配置による差分を調べる試験です。実機の部分書込量や DBMS の処理速度は測定しません。
+[space.py](research/probes/layout/space.py) は初期配置の空き領域を変え、1 件の更新が他のページに影響せず収まるかを調べます。先に生成した Debug・Release の両方を使います。ファイル長と再配置による差分を調べる試験です。実機の部分書込量や DBMS の処理速度は測定しません。
 
 ## PostgreSQL のバイナリ COPY を使った復号試験
 
-[Naxus Native の検証プログラム](probes/decode/src/main.nx)で、同じ入力から数値 2 列だけを復元する場合、本文の位置と長さも保持する場合、本文を独立した領域にコピーする場合を比較します。M29.1.2 に向けた小規模な試験です。製品の保存形式は未決定です。
+[Naxus Native の検証プログラム](research/probes/decode/src/main.nx)で、同じ入力から数値 2 列だけを復元する場合、本文の位置と長さも保持する場合、本文を独立した領域にコピーする場合を比較します。M29.1.2 に向けた小規模な試験です。製品の保存形式は未決定です。
 
 macOS arm64、Python 3.9 以降、開発 SDK を使います。リポジトリ直下で以下を実行します。既存の PostgreSQL 比較環境がある場合は、実サーバーとの照合を先に実行できます。
 
@@ -858,18 +884,18 @@ macOS arm64、Python 3.9 以降、開発 SDK を使います。リポジトリ�
     pg_compose up -d pg
     trap 'pg_compose stop pg' EXIT
     until pg_compose exec -T pg pg_isready -U postgres -d lab; do sleep 1; done
-    python3 -B probes/decode/check.py .work/sdk --postgres
+    python3 -B research/probes/decode/check.py .work/sdk --postgres
 )
 ```
 
-[試験スクリプト](probes/decode/check.py)はオプションを付けずに実行すると Docker を使いません。`--postgres` では、専用の PostgreSQL で定数の SELECT から 3 列と 2 列の COPY を生成します。表の作成・更新は行いません。いずれも Debug・Release で既知の入力、往復変換、数値列の抽出、途中切断や長さの異常を確認します。
+[試験スクリプト](research/probes/decode/check.py)はオプションを付けずに実行すると Docker を使いません。`--postgres` では、専用の PostgreSQL で定数の SELECT から 3 列と 2 列の COPY を生成します。表の作成・更新は行いません。いずれも Debug・Release で既知の入力、往復変換、数値列の抽出、途中切断や長さの異常を確認します。
 
 ```sh
-python3 -B probes/decode/check.py .work/sdk --bench
-python3 -B probes/decode/report.py RUN_ID
+python3 -B research/probes/decode/check.py .work/sdk --bench
+python3 -B research/probes/decode/report.py RUN_ID
 ```
 
-`--bench` は正しさの検査後、Release で 2 試行の実行時間と別走行のピーク RSS を記録します。RUN_ID は各試行の最後に出る共通の数値です。[集計スクリプト](probes/decode/report.py)は `probes/decode/out/` の `samples-RUN_ID-1.csv`、`samples-RUN_ID-2.csv` と同じ番号の `rss` ファイルを検査し、集計表を出力します。
+`--bench` は正しさの検査後、Release で 2 試行の実行時間と別走行のピーク RSS を記録します。RUN_ID は各試行の最後に出る共通の数値です。[集計スクリプト](research/probes/decode/report.py)は `research/probes/decode/out/` の `samples-RUN_ID-1.csv`、`samples-RUN_ID-2.csv` と同じ番号の `rss` ファイルを検査し、集計表を出力します。
 
 試験範囲はヘッダー拡張・フラグ・NULL を含まない `(int4, int4, bytea)` の 4,096 バイト以内です。出力先のバイト列を入力と独立に照合します。復号ループの計測には構造検査と数値列の検算を含め、プロセス起動、ファイル入出力、再符号化は含めません。入力全体がメモリにあり、圧縮、文字列解析、永続化は扱いません。
 
@@ -878,39 +904,39 @@ python3 -B probes/decode/report.py RUN_ID
 macOS arm64 で同じ開発 SDK を使います。Docker は不要です。`--bench` を省くと Debug・Release の検算だけを実行します。実測では最大で約 3.2 GiB の常駐メモリを使いました。
 
 ```sh
-python3 -B probes/decode-scale/check.py .work/sdk --bench
-python3 -B probes/decode-scale/report.py
+python3 -B research/probes/decode-scale/check.py .work/sdk --bench
+python3 -B research/probes/decode-scale/report.py
 ```
 
-[Native 側](probes/decode-scale/src/main.nx)で 128 バイトの行を 10 万、100 万、1,000 万件生成します。前節と同じ列型で本文は 106 バイトです。行の境界を一定にし、ストリームのヘッダーと終端を省いています。数値だけを取り出す場合、本文の位置も保持する場合、本文までコピーする場合で、順次と無作為の全件走査を比べます。出力領域は 256 行ごとに再利用します。
+[Native 側](research/probes/decode-scale/src/main.nx)で 128 バイトの行を 10 万、100 万、1,000 万件生成します。前節と同じ列型で本文は 106 バイトです。行の境界を一定にし、ストリームのヘッダーと終端を省いています。数値だけを取り出す場合、本文の位置も保持する場合、本文までコピーする場合で、順次と無作為の全件走査を比べます。出力領域は 256 行ごとに再利用します。
 
-[実行手順](probes/decode-scale/check.py)では入力の代表例を Python の `struct.pack` と照合し、65,537 件で長さの破損、範囲外の行、再利用後の古い参照を検査します。Release の全件照合と予熱を済ませ、疑似端末に届く開始・終了の出力間を計時します。別起動で `/usr/bin/time -l` の最大 RSS を記録します。`probes/decode-scale/out/` の `samples.csv` と `memory.csv` は再測定時に上書きします。[再集計](probes/decode-scale/report.py)では 216 件の時間と 9 件のメモリ測定に欠落や重複がないことを確認します。リストの拡張回数は SDK の容量規則からの推計です。
+[実行手順](research/probes/decode-scale/check.py)では入力の代表例を Python の `struct.pack` と照合し、65,537 件で長さの破損、範囲外の行、再利用後の古い参照を検査します。Release の全件照合と予熱を済ませ、疑似端末に届く開始・終了の出力間を計時します。別起動で `/usr/bin/time -l` の最大 RSS を記録します。`research/probes/decode-scale/out/` の `samples.csv` と `memory.csv` は再測定時に上書きします。[再集計](research/probes/decode-scale/report.py)では 216 件の時間と 9 件のメモリ測定に欠落や重複がないことを確認します。リストの拡張回数は SDK の容量規則からの推計です。
 
 ## 行検索と列走査の比較
 
 ```sh
-python3 -B probes/search/check.py .work/sdk
+python3 -B research/probes/search/check.py .work/sdk
 ```
 
-[Native 試験](probes/search/src/main.nx)は同じ整数 8 列の表を行順、列順、128 行ごとの列順にメモリ上に配置します。主キーの逐次検索・二分探索、位置が既知の行の取得、単一列集計、条件付き集計、全列走査を区別します。[実行スクリプト](probes/search/check.py)で独立した期待値と照合し、Release の計測結果を `probes/search/out/samples.csv` に出力します。起動とデータ生成は計測から除外します。ファイルからの検索や索引の性能は未測定です。
+[Native 試験](research/probes/search/src/main.nx)は同じ整数 8 列の表を行順、列順、128 行ごとの列順にメモリ上に配置します。主キーの逐次検索・二分探索、位置が既知の行の取得、単一列集計、条件付き集計、全列走査を区別します。[実行スクリプト](research/probes/search/check.py)で独立した期待値と照合し、Release の計測結果を `research/probes/search/out/samples.csv` に出力します。起動とデータ生成は計測から除外します。ファイルからの検索や索引の性能は未測定です。
 
 ## テーブルごとに行指向と列指向を選ぶ試験
 
-[Native の検証用コード](probes/table/src/main.nx)は、作成時に一つの形式を指定し、再度開く際にファイルのヘッダーから読み取ります。[測定結果と採用条件](../naxus-docs/development/dbms/table-layout.md)を参照してください。固定長の数値 8 列に対して、本文なしと 512 バイトの本文ありを比較します。専用の試験ファイルを使い、既存の `kv-bulk` の形式は変えません。
+[Native の検証用コード](research/probes/table/src/main.nx)は、作成時に一つの形式を指定し、再度開く際にファイルのヘッダーから読み取ります。[測定結果と採用条件](../naxus-docs/development/dbms/table-layout.md)を参照してください。固定長の数値 8 列に対して、本文なしと 512 バイトの本文ありを比較します。専用の試験ファイルを使い、既存の `kv-bulk` の形式は変えません。
 
 macOS arm64、検証済みの SDK、Python 3.12、`pg_config` が PostgreSQL 19 を指す環境を使います。DuckDB は前回の比較と同じ版です。2 番目の試験は一時ディレクトリに PostgreSQL の専用クラスタと各表を作り、終了時に破棄します。PostgreSQL は共有メモリとローカルの Unix ソケットを使います。大きい表の作成と WAL のため、開始時に数十 GB の空き容量を確保してください。
 
 ```sh
 python3.12 -m venv .work/layout312
 .work/layout312/bin/python -m pip install duckdb==2.0.1
-.work/layout312/bin/python -B probes/table/check.py .work/sdk
-.work/layout312/bin/python -B probes/table/compare.py --repeats 16 --out probes/table/out/series1
-.work/layout312/bin/python -B probes/table/report.py probes/table/out/series1 > probes/table/out/table-layout.csv
+.work/layout312/bin/python -B research/probes/table/check.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/compare.py --repeats 16 --out research/probes/table/out/series1
+.work/layout312/bin/python -B research/probes/table/report.py research/probes/table/out/series1 > research/probes/table/out/table-layout.csv
 ```
 
-- [check.py](probes/table/check.py) は Debug と Release の両方で全件検査、キーの境界、繰り返し更新、再読込、破損時の拒否を確認します。ファイル内の固定長データと整列済みキーを [C の入出力層](probes/table/io.c)でメモリにマップします。基本試験の位置計算、検索、集計、更新は Native Naxus で行います。後述の WAL 改善版では範囲内の点数合計を C 側でまとめて処理します。
-- [compare.py](probes/table/compare.py) は 10 万・100 万・1,000 万件の各条件で実行順を交替し、予熱を含む全計測を CSV、実行計画と容量を JSON に保存します。予備試験には `--sizes 10000 --repeats 1 --out probes/table/out/smoke` を使えます。
-- [report.py](probes/table/report.py) は 3 規模、本文の有無、4 者で試行番号・入力・実行順の偏りを検査します。予熱 2 回を除き、8 の倍数の測定を集計します。更新の対象ページ数はファイル位置から計算した値です。
+- [check.py](research/probes/table/check.py) は Debug と Release の両方で全件検査、キーの境界、繰り返し更新、再読込、破損時の拒否を確認します。ファイル内の固定長データと整列済みキーを [C の入出力層](research/probes/table/io.c)でメモリにマップします。基本試験の位置計算、検索、集計、更新は Native Naxus で行います。後述の WAL 改善版では範囲内の点数合計を C 側でまとめて処理します。
+- [compare.py](research/probes/table/compare.py) は 10 万・100 万・1,000 万件の各条件で実行順を交替し、予熱を含む全計測を CSV、実行計画と容量を JSON に保存します。予備試験には `--sizes 10000 --repeats 1 --out research/probes/table/out/smoke` を使えます。
+- [report.py](research/probes/table/report.py) は 3 規模、本文の有無、4 者で試行番号・入力・実行順の偏りを検査します。予熱 2 回を除き、8 の倍数の測定を集計します。更新の対象ページ数はファイル位置から計算した値です。
 - Naxus の更新は一時表の直接上書きと同期までです。複数行の原子性や障害時の復旧は提供しません。SQL の計画作成や結果の変換も含まないため、既存 DB との数値は参考値です。
 
 ### 公開記事の部分索引と全件走査の比較
@@ -918,90 +944,90 @@ python3.12 -m venv .work/layout312
 上の `check.py` でビルドした後に実行します。結果は[公開率 0.1% の再測定](../naxus-docs/development/dbms/public-index.md)にまとめています。
 
 ```sh
-.work/layout312/bin/python -B probes/table/public_probe.py --repeats 24 --out probes/table/out/public
-.work/layout312/bin/python -B probes/table/public_report.py probes/table/out/public > probes/table/out/public-index.csv
+.work/layout312/bin/python -B research/probes/table/public_probe.py --repeats 24 --out research/probes/table/out/public
+.work/layout312/bin/python -B research/probes/table/public_report.py research/probes/table/out/public > research/probes/table/out/public-index.csv
 ```
 
-- [対象ファイル](probes/table/src/main.nx)のディレクトリで `table-probe index` を実行すると、保存済みの公開状態を確認し、該当する ID と点数をキー順にファイル末尾に追加して同期します。再度開くと、公開記事の集計はこの索引を使用します。従来の索引なしの表は全件走査できます。全件の合計値は保存しません。
+- [対象ファイル](research/probes/table/src/main.nx)のディレクトリで `table-probe index` を実行すると、保存済みの公開状態を確認し、該当する ID と点数をキー順にファイル末尾に追加して同期します。再度開くと、公開記事の集計はこの索引を使用します。従来の索引なしの表は全件走査できます。全件の合計値は保存しません。
 - 索引は 1 件 8 バイト、末尾の形式・件数・検査値・版は計 16 バイトです。開くときに長さと検査値を確認します。索引作成は専用の試験ファイルに対して 1 回だけ行い、他の読者・書き手と重ねません。途中で失敗した表は試験用データから作り直してください。更新試験は ID・点数・公開状態を変えない 5 列が対象です。
-- [public_probe.py](probes/table/public_probe.py) は前回と同じ PostgreSQL・DuckDB の索引条件と、専用索引を追加した条件を比較します。Naxus の両形式は、同じファイルから索引を使用する場合と全件を走査する場合を切り替えます。短い内部時間を測る 256 回の反復と、接続済みの状態から 1 回の結果を受け取る時間は別の試験です。予備試験は `--sizes 10000 --repeats 1 --out probes/table/out/index-smoke` を指定できます。
-- [public_report.py](probes/table/public_report.py) は 3 規模・本文ありなし・各条件の 4 回の予熱と 24 の倍数の測定を検査し、試行数、得点合計、実行順、計測時間、両形式の追加バイト数を照合してから集計します。
+- [public_probe.py](research/probes/table/public_probe.py) は前回と同じ PostgreSQL・DuckDB の索引条件と、専用索引を追加した条件を比較します。Naxus の両形式は、同じファイルから索引を使用する場合と全件を走査する場合を切り替えます。短い内部時間を測る 256 回の反復と、接続済みの状態から 1 回の結果を受け取る時間は別の試験です。予備試験は `--sizes 10000 --repeats 1 --out research/probes/table/out/index-smoke` を指定できます。
+- [public_report.py](research/probes/table/public_report.py) は 3 規模・本文ありなし・各条件の 4 回の予熱と 24 の倍数の測定を検査し、試行数、得点合計、実行順、計測時間、両形式の追加バイト数を照合してから集計します。
 
 ### 公開率ごとの集計と、表・索引の同時確定
 
 [公開率と更新の追試](../naxus-docs/development/dbms/public-changes.md)の手順です。前節と同じ SDK・仮想環境・PostgreSQL を使います。ファイルの複製は macOS の APFS を前提にしています。計測は順に実行してください。
 
 ```sh
-.work/layout312/bin/python -B probes/table/check.py .work/sdk
-.work/layout312/bin/python -B probes/table/check_snapshots.py .work/sdk
-.work/layout312/bin/python -B probes/table/selectivity.py
-.work/layout312/bin/python -B probes/table/report_changes.py rates probes/table/out/selectivity > probes/table/out/selectivity.csv
-.work/layout312/bin/python -B probes/table/mutation_probe.py .work/sdk
-.work/layout312/bin/python -B probes/table/report_changes.py edits probes/table/out/mutations > probes/table/out/mutations.csv
-.work/layout312/bin/python -B probes/table/publication_cost.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/check.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/check_snapshots.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/selectivity.py
+.work/layout312/bin/python -B research/probes/table/report_changes.py rates research/probes/table/out/selectivity > research/probes/table/out/selectivity.csv
+.work/layout312/bin/python -B research/probes/table/mutation_probe.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/report_changes.py edits research/probes/table/out/mutations > research/probes/table/out/mutations.csv
+.work/layout312/bin/python -B research/probes/table/publication_cost.py .work/sdk
 ```
 
-- [selectivity.py](probes/table/selectivity.py) は本文 512 B の表を使い、同じ巡で公開記事の全件走査と部分索引、PostgreSQL と DuckDB を比較します。公開率ごとに測定前にテストデータを作り直し、全索引項目を独立に検査します。0.1% は 1 回の集計と 256 回の反復も測ります。短い試験には `--sizes 10000 --rates 1 900 --rounds 2 --out probes/table/out/rates-smoke` を指定できます。
-- [変更処理](probes/table/src/main.nx)の `edit` は、作成済みの専用表に対してのみ使います。標準入力は件数（1〜4,096 件）、その後に ID、状態、点数を空白区切りで並べ、最後に入力を閉じます。ID は昇順・重複不可、状態は 0 が非公開、1 が公開、2 が論理削除です。点数は 0〜96 で、削除時は 0 です。削除済みの行は再編集できません。
-- [ファイルの確定処理](probes/table/publish.h)は同じ試験ディレクトリの `.table-staging` を作業用に予約し、前回の未確定ファイルを次の書き込み時に破棄します。通常の `index` や 5 列の直接更新と同時に実行しません。変更後の表は公開記事の集計と再編集のみを対象とし、全行の存在を仮定する従来の読込処理や直接更新は拒否します。
-- [check_snapshots.py](probes/table/check_snapshots.py) は専用ビルドで 6 工程に強制終了を注入し、保持中の読み手・再読込・再更新を検査します。[mutation_probe.py](probes/table/mutation_probe.py) は通常ビルドで 32 件の変更を一括確定し、公開切替、点数の更新、削除を各 120 回測ります。短い試験には `--sizes 100000 --rounds 2 --out probes/table/out/mutation-smoke` を指定できます。[report_changes.py](probes/table/report_changes.py) は標準の 3 規模と試行数の結果を検査して集計します。
-- [publication_cost.py](probes/table/publication_cost.py) は別の計測用ビルドで、3 規模で通常測定と同じ順序・同じ対象に対して Naxus の変更処理を再実行します。予熱 2 巡と測定 24 巡の結果から、試行別に `out/phase-samples-件数.csv`、各工程の平均を `out/phase-cost.csv` に出力します。
+- [selectivity.py](research/probes/table/selectivity.py) は本文 512 B の表を使い、同じ巡で公開記事の全件走査と部分索引、PostgreSQL と DuckDB を比較します。公開率ごとに測定前にテストデータを作り直し、全索引項目を独立に検査します。0.1% は 1 回の集計と 256 回の反復も測ります。短い試験には `--sizes 10000 --rates 1 900 --rounds 2 --out research/probes/table/out/rates-smoke` を指定できます。
+- [変更処理](research/probes/table/src/main.nx)の `edit` は、作成済みの専用表に対してのみ使います。標準入力は件数（1〜4,096 件）、その後に ID、状態、点数を空白区切りで並べ、最後に入力を閉じます。ID は昇順・重複不可、状態は 0 が非公開、1 が公開、2 が論理削除です。点数は 0〜96 で、削除時は 0 です。削除済みの行は再編集できません。
+- [ファイルの確定処理](research/probes/table/publish.h)は同じ試験ディレクトリの `.table-staging` を作業用に予約し、前回の未確定ファイルを次の書き込み時に破棄します。通常の `index` や 5 列の直接更新と同時に実行しません。変更後の表は公開記事の集計と再編集のみを対象とし、全行の存在を仮定する従来の読込処理や直接更新は拒否します。
+- [check_snapshots.py](research/probes/table/check_snapshots.py) は専用ビルドで 6 工程に強制終了を注入し、保持中の読み手・再読込・再更新を検査します。[mutation_probe.py](research/probes/table/mutation_probe.py) は通常ビルドで 32 件の変更を一括確定し、公開切替、点数の更新、削除を各 120 回測ります。短い試験には `--sizes 100000 --rounds 2 --out research/probes/table/out/mutation-smoke` を指定できます。[report_changes.py](research/probes/table/report_changes.py) は標準の 3 規模と試行数の結果を検査して集計します。
+- [publication_cost.py](research/probes/table/publication_cost.py) は別の計測用ビルドで、3 規模で通常測定と同じ順序・同じ対象に対して Naxus の変更処理を再実行します。予熱 2 巡と測定 24 巡の結果から、試行別に `out/phase-samples-件数.csv`、各工程の平均を `out/phase-cost.csv` に出力します。
 
 ### WAL 先行同期と変更ページの並行書き戻し
 
-[固定長表の遅延診断](../naxus-docs/development/dbms/tree-wal.md#固定長表の更新と復旧)には `wal_probe.py --trace` を使用します。[診断用の時計](probes/table/trace.h)はこのビルドだけに含まれます。診断用の `NT_TOUCH=1` で、入力の検査前に対象の ID・点数・公開状態を読みます。先読みも取引の計測区間に入ります。[集計](probes/table/report_trace.py)は各工程と再起動時の内訳を別々の CSV に出力します。
+[固定長表の遅延診断](../naxus-docs/development/dbms/tree-wal.md#固定長表の更新と復旧)には `wal_probe.py --trace` を使用します。[診断用の時計](research/probes/table/trace.h)はこのビルドだけに含まれます。診断用の `NT_TOUCH=1` で、入力の検査前に対象の ID・点数・公開状態を読みます。先読みも取引の計測区間に入ります。[集計](research/probes/table/report_trace.py)は各工程と再起動時の内訳を別々の CSV に出力します。
 
 [比較結果](../naxus-docs/development/dbms/background-checkpoint.md)と[保存・再開手順の設計](../naxus-docs/adr/dbms/0016-background-checkpoint.md)を参照してください。前節と同じ macOS の SDK・仮想環境・ローカル PostgreSQL を使います。[初版](../naxus-docs/development/dbms/table-wal.md)の比較用にコミット `53ba8db` がローカル履歴に必要です。スクリプトはこの版のソースを `git show` で一時ディレクトリに取り出し、同じ SDK でビルドします。
 
 ```sh
-.work/layout312/bin/python -B probes/table/check_wal.py .work/sdk
-.work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk
-.work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk --reverse --out probes/table/out/background-reverse
-.work/layout312/bin/python -B probes/table/wal_probe.py .work/sdk --current-only --out probes/table/out/background-current
-.work/layout312/bin/python -B probes/table/report_wal.py times probes/table/out/background > probes/table/out/background-times.csv
-.work/layout312/bin/python -B probes/table/report_wal.py costs probes/table/out/background > probes/table/out/background-costs.csv
-.work/layout312/bin/python -B probes/table/report_wal.py events probes/table/out/background > probes/table/out/background-events.csv
-.work/layout312/bin/python -B probes/table/checkpoint_pressure.py .work/sdk
-.work/layout312/bin/python -B probes/table/reopen_wal.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/check_wal.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/wal_probe.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/wal_probe.py .work/sdk --reverse --out research/probes/table/out/background-reverse
+.work/layout312/bin/python -B research/probes/table/wal_probe.py .work/sdk --current-only --out research/probes/table/out/background-current
+.work/layout312/bin/python -B research/probes/table/report_wal.py times research/probes/table/out/background > research/probes/table/out/background-times.csv
+.work/layout312/bin/python -B research/probes/table/report_wal.py costs research/probes/table/out/background > research/probes/table/out/background-costs.csv
+.work/layout312/bin/python -B research/probes/table/report_wal.py events research/probes/table/out/background > research/probes/table/out/background-events.csv
+.work/layout312/bin/python -B research/probes/table/checkpoint_pressure.py .work/sdk
+.work/layout312/bin/python -B research/probes/table/reopen_wal.py .work/sdk
 ```
 
-- [試験サーバー](probes/table/src/main.nx)の `wal` は専用ディレクトリで作成した未編集の部分索引付き表を占有します。[WAL](probes/table/wal.h)と[書き戻し](probes/table/checkpoint.h)は `table.wal`、`table.pages`、`table.pool` を元表と同じ場所に保持します。作業用に `.pages.next` と `.wal.next` を使用します。元表単独のコピーには変更が含まれません。旧版の保存済みページとの互換性はなく、旧版の検証には当時のバイナリを使います。
+- [試験サーバー](research/probes/table/src/main.nx)の `wal` は専用ディレクトリで作成した未編集の部分索引付き表を占有します。[WAL](research/probes/table/wal.h)と[書き戻し](research/probes/table/checkpoint.h)は `table.wal`、`table.pages`、`table.pool` を元表と同じ場所に保持します。作業用に `.pages.next` と `.wal.next` を使用します。元表単独のコピーには変更が含まれません。旧版の保存済みページとの互換性はなく、旧版の検証には当時のバイナリを使います。
 - 4 KiB の変更ページは既定で 4,096 枚、次の変更で 3,072 枚を超える前に書き戻しを開始します。試験用の `NT_FRAMES` で上限を変えられます。ログが残った表は同じ上限で開いてください。範囲の二分探索は Naxus、ページごとの点数読取と加算は C の `nt_span` が担当します。
-- [check_wal.py](probes/table/check_wal.py) は同じ ID の再更新、書き戻し中の停止、ページの破損、変更分の出力量、ページ境界を検査します。[checkpoint_pressure.py](probes/table/checkpoint_pressure.py) は上限を 96 枚に下げた連続更新、[reopen_wal.py](probes/table/reopen_wal.py) は 1,000 万件で書き戻し前後各 16 回の起動を確認します。
-- [wal_probe.py](probes/table/wal_probe.py) は一時クラスタと行・列の新旧 4 表を作り、試行ごとの CSV と実行計画・検算・書き戻し情報の JSON を出力します。動作確認は `--sizes 100000 --rounds 3 --out probes/table/out/background-smoke` を指定します。[report_wal.py](probes/table/report_wal.py) は 3 規模で各操作 120 回の検査と集計を行います。順番を反転した回は `probes/table/out/background-reverse`、旧版の表を外して現行版と PostgreSQL だけで比較した回は `probes/table/out/background-current` を入力にして集計します。
+- [check_wal.py](research/probes/table/check_wal.py) は同じ ID の再更新、書き戻し中の停止、ページの破損、変更分の出力量、ページ境界を検査します。[checkpoint_pressure.py](research/probes/table/checkpoint_pressure.py) は上限を 96 枚に下げた連続更新、[reopen_wal.py](research/probes/table/reopen_wal.py) は 1,000 万件で書き戻し前後各 16 回の起動を確認します。
+- [wal_probe.py](research/probes/table/wal_probe.py) は一時クラスタと行・列の新旧 4 表を作り、試行ごとの CSV と実行計画・検算・書き戻し情報の JSON を出力します。動作確認は `--sizes 100000 --rounds 3 --out research/probes/table/out/background-smoke` を指定します。[report_wal.py](research/probes/table/report_wal.py) は 3 規模で各操作 120 回の検査と集計を行います。順番を反転した回は `research/probes/table/out/background-reverse`、旧版の表を外して現行版と PostgreSQL だけで比較した回は `research/probes/table/out/background-current` を入力にして集計します。
 
 ## 主キー索引を共通にしたファイル配置の比較
 
 次の順で実行します。最後の試験は最初の試験でビルドした Release バイナリを使用します。
 
 ```sh
-python3 -B probes/disk/check.py .work/sdk
-python3 -B probes/disk/report.py
-python3 -B probes/disk/reuse.py
+python3 -B research/probes/disk/check.py .work/sdk
+python3 -B research/probes/disk/report.py
+python3 -B research/probes/disk/reuse.py
 ```
 
-[check.py](probes/disk/check.py) は 8,192 行の合成データを一時ディレクトリに作ります。行全体をまとめる方式、数値 4 列をまとめて本文から分離する方式、数値を列ごとに分ける方式を比較します。初期状態と更新・削除後に、主キー検索、本文を省いた取得、単一列集計、条件付き集計を検算します。更新後は別プロセスの [Naxus 検証プログラム](probes/disk/src/main.nx)でも索引と全行を照合します。
+[check.py](research/probes/disk/check.py) は 8,192 行の合成データを一時ディレクトリに作ります。行全体をまとめる方式、数値 4 列をまとめて本文から分離する方式、数値を列ごとに分ける方式を比較します。初期状態と更新・削除後に、主キー検索、本文を省いた取得、単一列集計、条件付き集計を検算します。更新後は別プロセスの [Naxus 検証プログラム](research/probes/disk/src/main.nx)でも索引と全行を照合します。
 
-[reuse.py](probes/disk/reuse.py) は行形式で本文の拡大と復元を 8 回繰り返し、移動先を末尾に限る場合と、既存ページの空きを再利用する場合を比較します。論理データを毎回元に戻し、ファイル長と書込量の変化を調べます。
+[reuse.py](research/probes/disk/reuse.py) は行形式で本文の拡大と復元を 8 回繰り返し、移動先を末尾に限る場合と、既存ページの空きを再利用する場合を比較します。論理データを毎回元に戻し、ファイル長と書込量の変化を調べます。
 
-位置指定の読み書きには [Python の試験用実装](probes/disk/layout.py)を使います。時間には Python の処理が含まれます。バイト数は `pread` と `pwrite` の転送量です。主キー索引はメモリ上に置き、OS キャッシュの破棄や永続化の同期は行いません。結果は `probes/disk/out/` の `disk.csv`、`summary.csv`、`reuse.csv` に出力します。
+位置指定の読み書きには [Python の試験用実装](research/probes/disk/layout.py)を使います。時間には Python の処理が含まれます。バイト数は `pread` と `pwrite` の転送量です。主キー索引はメモリ上に置き、OS キャッシュの破棄や永続化の同期は行いません。結果は `research/probes/disk/out/` の `disk.csv`、`summary.csv`、`reuse.csv` に出力します。
 
 ## Apple Silicon での GPU 予備試験
 
 Metal デバイスを利用できる macOS arm64 で実行します。合成データだけを使用します。
 
 ```sh
-sh probes/gpu/run.sh build
-python3 -B probes/gpu/pages.py
-sh probes/gpu/run.sh measure
-sh probes/gpu/run.sh report
+sh research/probes/gpu/run.sh build
+python3 -B research/probes/gpu/pages.py
+sh research/probes/gpu/run.sh measure
+sh research/probes/gpu/run.sh report
 ```
 
-- [ページ読込](probes/gpu/pages.mm)では、上記の 36 条件で更新・削除したファイルを再生成します。GPU が索引とページから数値を読み、CPU が件数、金額、カウンター、条件付き金額を合計し、Python の期待値と照合します。
-- [列集計](probes/gpu/aggregate.mm)では、CPU 単独、CPU 並列、Metal の共有バッファを再利用する場合、毎回入力をコピーする場合の時間を比較します。条件付き集計では CPU の NEON 命令を使います。金額は 100 万未満の非負整数で、部分和の上限を試験データに合わせています。
-- [結合順序](probes/gpu/plans.mm)では、先頭の表を固定し、残る 5〜10 表を並べるコストを合成統計から計算します。CPU と GPU の全探索、CPU で部分集合の結果を再利用する動的計画法を比較します。実際の結合処理は含みません。
+- [ページ読込](research/probes/gpu/pages.mm)では、上記の 36 条件で更新・削除したファイルを再生成します。GPU が索引とページから数値を読み、CPU が件数、金額、カウンター、条件付き金額を合計し、Python の期待値と照合します。
+- [列集計](research/probes/gpu/aggregate.mm)では、CPU 単独、CPU 並列、Metal の共有バッファを再利用する場合、毎回入力をコピーする場合の時間を比較します。条件付き集計では CPU の NEON 命令を使います。金額は 100 万未満の非負整数で、部分和の上限を試験データに合わせています。
+- [結合順序](research/probes/gpu/plans.mm)では、先頭の表を固定し、残る 5〜10 表を並べるコストを合成統計から計算します。CPU と GPU の全探索、CPU で部分集合の結果を再利用する動的計画法を比較します。実際の結合処理は含みません。
 
-`measure` は各試験を 3 回起動し、`probes/gpu/out/` に CSV を保存します。`report` は [集計結果](probes/gpu/aggregate.py)と[計画のコスト](probes/gpu/plans.py)を Python で独立に検算し、中央値をマイクロ秒で表示します。GPU の応答時間は命令の準備、完了待ち、CPU での最終集計を含みます。ファイル読込、初回コンパイル、バッファ確保は計測外です。
+`measure` は各試験を 3 回起動し、`research/probes/gpu/out/` に CSV を保存します。`report` は [集計結果](research/probes/gpu/aggregate.py)と[計画のコスト](research/probes/gpu/plans.py)を Python で独立に検算し、中央値をマイクロ秒で表示します。GPU の応答時間は命令の準備、完了待ち、CPU での最終集計を含みます。ファイル読込、初回コンパイル、バッファ確保は計測外です。
 
 ## M29.1.1 の検証結果
 

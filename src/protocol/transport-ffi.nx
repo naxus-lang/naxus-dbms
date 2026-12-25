@@ -1,0 +1,12 @@
+extern "C" function db_accept(): u64;
+extern "C" function db_role(): u64;
+extern "C" function db_operation(): u64;
+extern "C" function db_prepare(): u64;
+extern "C" function db_reply(ok: u64): void;
+extern "C" function db_send(): u64;
+extern "C" function db_receive(): u64;
+extern "C" function db_expected_token(): u64;
+extern "C" function db_expected_seq(): u64;
+extern "C" function db_reply_token(): u64;
+extern "C" function db_reply_seq(): u64;
+extern "C" function db_output(): u64;

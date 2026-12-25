@@ -1,0 +1,15 @@
+// 0 denies access. The integrated engine uses 4 for TX_VIEW and 5 for TX_APPLY.
+class Access {
+  constructor() {}
+  session(role: int, operation: int): int {
+    if (role == 1) {
+      if (operation == 5) { return 4; }
+      return 0;
+    }
+    if (role != 2) { return 0; }
+    if (operation == 5) { return 4; }
+    if (operation < 6) { return 0; }
+    if (operation > 8) { return 0; }
+    return 5;
+  }
+}
