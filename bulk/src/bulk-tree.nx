@@ -1,11 +1,13 @@
+import { bk_article_load_page } from './article/io.nx';
+import { Article } from './article/article.nx';
 import { TreeReader } from './tree-reader.nx';
 import { Buffers } from './buffers.nx';
-import { bk_managed, bk_extent, bk_open, bk_stage, bk_replay, bk_write, bk_take, bk_end, bk_resume } from './io-ffi.nx';
+import { bk_article_branch, bk_managed, bk_extent, bk_open, bk_stage, bk_replay, bk_write, bk_take, bk_end, bk_resume } from './io-ffi.nx';
 
 // Bottom-up construction. Each level holds only its current page.
 // Offsets are staged above the payload and compacted when sealing a node.
 class BulkTree {
-  constructor(private buf: Buffers, private reader: TreeReader) {}
+  constructor(private article: Article, private buf: Buffers, private reader: TreeReader) {}
 
   // Store each value with its own checksum. The leaf retains the key,
   // absolute payload offset and original size, including empty values.
@@ -17,6 +19,10 @@ class BulkTree {
     this.buf.put(37, key + 6, 4, 12);
     this.buf.put(37, key + 10, 8, pos);
     this.buf.put(37, key + 18, 4, len);
+    if (this.article.indexed()) {
+      let tag = this.buf.get(36, 0, 1) * 128 + this.buf.get(36, 1, 1);
+      this.buf.put(37, key + 19, 1, tag);
+    }
     return key + 22;
   }
 
@@ -27,8 +33,12 @@ class BulkTree {
     if (code != 0) { return double(code); }
     if (mode > 10) { bk_managed(); }
     if (this.buf.header() == false) { return 2.0; }
+    let articles = this.article.active();
     let size = this.buf.frame();
     for (; size > 0; ) {
+      if (articles) {
+        if (this.article.inputRow(size) == false) { return 2.0; }
+      }
       let len = this.reference(0, 0, this.buf.get(0, 2, 4));
       bk_stage(u64(37), u64(len));
       bk_take(u64(size));
@@ -44,6 +54,7 @@ class BulkTree {
   }
 
   seal(level: int, n: int, end: int): int {
+    bk_article_load_page(u64(level), u64(n));
     return this.sealAt(level + 3, level, n, end);
   }
 
@@ -55,6 +66,12 @@ class BulkTree {
     this.buf.move(s, end, s, 70000, n * 4);
     let bytes = end + n * 4 + 4;
     return int(bk_extent(u64(s), u64(bytes), u64(this.buf.extent(bytes)), u64(level)));
+  }
+
+  articleIndexed(): boolean { return this.article.indexed(); }
+
+  branchSize(slot: int, bytes: int): int {
+    return int(bk_article_branch(u64(slot), u64(bytes)));
   }
 
   // Seal a nonempty node, propagating its minimum key and file extent.
@@ -80,7 +97,7 @@ class BulkTree {
     this.buf.put(s + 1, 70000 + counts[up] * 4, 4, pos);
     this.buf.move(s + 1, pos, s, p, 4 + keySize);
     this.buf.put(s + 1, pos + 4 + keySize, 8, offset);
-    this.buf.put(s + 1, pos + 12 + keySize, 4, bytes);
+    this.buf.put(s + 1, pos + 12 + keySize, 4, this.branchSize(s, bytes));
     ends[up] = pos + 16 + keySize;
     counts[up] = counts[up] + 1;
     counts[level] = 0;

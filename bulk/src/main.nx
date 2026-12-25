@@ -1,3 +1,4 @@
+import { Article } from './article/article.nx';
 import { Process } from '@naxus/process/process';
 import { InsertTree } from './insert/insert-tree.nx';
 import { UpdateTree } from './update/update-tree.nx';
@@ -7,7 +8,7 @@ import { TreeReader } from './tree-reader.nx';
 import { bk_open, bk_wal_open, bk_wal_next } from './io-ffi.nx';
 
 class App {
-  constructor(private process: Process, private tree: BulkTree, private reader: TreeReader, private insertTree: InsertTree,
+  constructor(private article: Article, private process: Process, private tree: BulkTree, private reader: TreeReader, private insertTree: InsertTree,
               private updateTree: UpdateTree,
               private deleteTree: DeleteTree) {}
   mutate(mode: int): double {
@@ -35,6 +36,24 @@ class App {
   run() {
     let args = this.process.args();
     if (args.length() != 1) { return 1.0; }
+    if (args[0] == "article-load-paired") {
+      this.article.createPairedIndex();
+      this.article.enable();
+      return this.tree.createSplit(11);
+    }
+    if (args[0] == "article-load") {
+      this.article.createIndex();
+      this.article.enable();
+      return this.tree.createSplit(11);
+    }
+    if (args[0] == "article-load-plain") {
+      this.article.enable();
+      return this.tree.createSplit(11);
+    }
+    if (args[0] == "article-apply") {
+      this.article.enable();
+      return this.serve(5);
+    }
     if (args[0] == "wal") { return this.serve(0); }
     if (args[0] == "wal-elastic") { return this.serve(3); }
     if (args[0] == "wal-compact") { return this.serve(2); }

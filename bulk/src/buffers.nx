@@ -1,4 +1,4 @@
-import { bk_retire, bk_get, bk_set, bk_move, bk_compare, bk_need, bk_take, bk_out } from './io-ffi.nx';
+import { bk_reference_size, bk_retire, bk_get, bk_set, bk_move, bk_compare, bk_need, bk_take, bk_out } from './io-ffi.nx';
 
 // Slot 0 is the unconsumed COPY stream, 1 holds the previous key, 2 the
 // header/footer. Slots 3..18 each hold one node at the corresponding level.
@@ -38,12 +38,16 @@ class Buffers {
     if (this.managed()) { bk_retire(u64(pos), u64(this.extent(bytes))); }
   }
 
+  referenceSize(slot: int, at: int): int {
+    return int(bk_reference_size(u64(slot), u64(at)));
+  }
+
   retireValue(key: int, limit: int): boolean {
     if (this.managed()) {
       let ref = key + 4 + this.get(3, key, 4);
       if (this.get(3, ref, 4) != 12) { return false; }
       let pos = this.get(3, ref + 4, 8);
-      let bytes = this.get(3, ref + 12, 4) + 4;
+      let bytes = this.referenceSize(3, ref + 12) + 4;
       if (bytes > 65540) { return false; }
       if (pos < 0) { return false; }
       if (pos > limit - bytes) { return false; }

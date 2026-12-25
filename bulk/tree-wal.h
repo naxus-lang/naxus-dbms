@@ -290,6 +290,22 @@ static U open_log(Generation *g, int d, const char *name) {
 #include "src/view/session.h"
 #include "src/compare/value.h"
 
+// Validate the one explicit transaction *before* truncating the data file.
+// A damaged newer slot without evidence of an interrupted write is fatal.
+static void check_pair_log(Generation *g) {
+    unsigned char h[RECORD];
+    if (g->log_bytes<RECORD) exit(2);
+    read_at(g->fd,h,RECORD,0);
+    U kind = unpack(h+4,4), n = unpack(h+32,4);
+    if (memcmp(h,"NWR5",4) || (kind!=10 && kind!=11) ||
+        unpack(h+44,4)!=crc32(0,h,44) || unpack(h+8,8)!=token ||
+        unpack(h+16,8)!=durable_seq || durable_seq==UINT64_MAX ||
+        unpack(h+24,8)!=durable_seq+1 || n<30 || n>WIRE || g->log_bytes!=RECORD+n)
+        exit(2);
+    read_at(g->fd,wire,n,RECORD);
+    if (unpack(h+36,4)!=crc32(0,wire,(uInt)n)) exit(2);
+}
+
 U bk_wal_open(U reuse) {
     if (reuse>=TX_VIEW) {
         session = reuse;
@@ -314,11 +330,12 @@ U bk_wal_open(U reuse) {
     int err = snapshot(1);
     if (err) return err;
     if (managed_wal) {
+        if (article_index && session!=TX_VIEW && !(session==TX_APPLY && article_input)) return 2;
         if (!recycling || unpack(footer_bytes+4,4)!=3 ||
             unpack(footer_bytes+48,4)!=crc32(0,footer_bytes,48)) return 2;
         if (pinned && !session) return 9;
         if (flock(store,(pinned ? LOCK_SH : LOCK_EX)|LOCK_NB)) return 9;
-        if (durable_seq && !has_log()) return 2;
+        if ((durable_seq || pair_damaged) && !has_log()) return 2;
         seq = durable_seq;
     } else {
         if (head_bytes != HEAD || recycling) return 2;
@@ -334,6 +351,13 @@ U bk_wal_open(U reuse) {
     int d = open("wal.d",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
     if (d < 0) return 7;
     U a = open_log(generations,d,"a"), b = open_log(generations+1,d,"b");
+    if (pair_fd>=0) {
+        if (generations[0].log_bytes && generations[1].log_bytes) return 2;
+        if (pair_damaged) check_pair_log(generations[0].log_bytes ? generations : generations+1);
+        // A process may have died after a complete slot write but before
+        // fsync. Persist the selected image before discarding its redo.
+        if ((generations[0].log_bytes || generations[1].log_bytes) && syncfd(pair_fd)) return 7;
+    }
     if (close(d) || ftruncate(store,size)) return 7;
     active = a <= b ? generations : generations+1;
     active->base = position();
@@ -566,6 +590,7 @@ U bk_wal_next(void) {
         if (k < 0) exit(7);
         if (!k) {
             join_cut();
+            if (pair_fd>=0 && close(pair_fd)) exit(7);
             if (close(store) || close(dir)) exit(7);
             for (int i=0; i<2; ++i) {
                 if (close(generations[i].fd)) exit(7);

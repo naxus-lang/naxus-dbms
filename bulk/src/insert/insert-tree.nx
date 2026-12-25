@@ -1,3 +1,4 @@
+import { bk_article_run, bk_article_add } from '../article/io.nx';
 import { bk_insert_offsets } from './offsets.nx';
 import { Buffers } from '../buffers.nx';
 import { TreeReader } from '../tree-reader.nx';
@@ -29,7 +30,7 @@ class InsertTree {
     let key = this.buf.get(s, p, 4);
     this.buf.move(s, 72000, s, p, key + 4);
     this.buf.put(s, 72004 + key, 8, at);
-    this.buf.put(s, 72012 + key, 4, end + n * 4 + 4);
+    this.buf.put(s, 72012 + key, 4, this.writer.branchSize(s, end + n * 4 + 4));
     state[h] = 0;
     state[h + 16] = 16;
     return this.add(h + 1, s, 72000, key + 16, state);
@@ -51,6 +52,7 @@ class InsertTree {
     let end = state[h + 16];
     this.buf.put(s, 70000 + state[h] * 4, 4, end);
     this.buf.move(s, end, src, at, bytes);
+    bk_article_add(u64(h), u64(state[h]));
     state[h] = state[h] + 1;
     state[h + 16] = end + bytes;
     return true;
@@ -106,6 +108,7 @@ class InsertTree {
     if (after + count * 4 + 4 > 16384) { fits = false; }
     if (fits) {
       this.buf.move(dst, pos, s, from, limit - from);
+      bk_article_run(u64(h), u64(state[h]), u64(first), u64(stop), u64(n));
       let target = 70000 + state[h] * 4;
       if (pos == from) {
         this.buf.move(dst, target, s, end + first * 4, (stop - first) * 4);
@@ -169,6 +172,7 @@ class InsertTree {
     if (bytes > 16384) { split = true; }
     if (split == false) {
       if (this.buf.split()) {
+        if (this.writer.articleIndexed()) { return this.mergeRuns(n, end, items, lo, hi, state); }
         if (hi - lo <= 8) { return this.mergeRuns(n, end, items, lo, hi, state); }
       }
     }
@@ -233,7 +237,7 @@ class InsertTree {
         if (key < 0) { return 2; }
         let len = this.buf.get(s, key, 4);
         let child = this.buf.get(s, key + 4 + len, 8);
-        let size = this.buf.get(s, key + 12 + len, 4);
+        let size = this.buf.referenceSize(s, key + 12 + len);
         if (child < 0) { return 2; }
         if (child > this.buf.limit(pos) - size) { return 2; }
         let stop = hi;

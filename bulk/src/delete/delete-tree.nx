@@ -1,3 +1,4 @@
+import { bk_article_run, bk_article_add } from '../article/io.nx';
 import { Buffers } from '../buffers.nx';
 import { TreeReader } from '../tree-reader.nx';
 import { BulkTree } from '../bulk-tree.nx';
@@ -28,7 +29,7 @@ class DeleteTree {
     let key = this.buf.get(s, p, 4);
     this.buf.move(s, 72000, s, p, key + 4);
     this.buf.put(s, 72004 + key, 8, at);
-    this.buf.put(s, 72012 + key, 4, end + n * 4 + 4);
+    this.buf.put(s, 72012 + key, 4, this.writer.branchSize(s, end + n * 4 + 4));
     state[h] = 0;
     state[h + 16] = 16;
     return this.add(h + 1, s, 72000, key + 16, state);
@@ -50,6 +51,7 @@ class DeleteTree {
     let end = state[h + 16];
     this.buf.put(s, 70000 + state[h] * 4, 4, end);
     this.buf.move(s, end, src, at, bytes);
+    bk_article_add(u64(h), u64(state[h]));
     state[h] = state[h] + 1;
     state[h + 16] = end + bytes;
     return true;
@@ -91,6 +93,7 @@ class DeleteTree {
     if (after + count * 4 + 4 > 16384) { fits = false; }
     if (fits) {
       this.buf.move(dst, pos, s, from, limit - from);
+      bk_article_run(u64(h), u64(state[h]), u64(first), u64(stop), u64(n));
       let target = 70000 + state[h] * 4;
       if (pos == from) {
         this.buf.move(dst, target, s, end + first * 4, (stop - first) * 4);
@@ -147,6 +150,24 @@ class DeleteTree {
         return this.single(n, end, items[lo], state);
       }
     }
+    // Carry each surviving interval with its public slots. Deleted keys
+    // never enter the destination, even when several share one leaf.
+    if (this.writer.articleIndexed()) {
+      let first = 0;
+      for (let k = lo; k < hi; k = k + 1) {
+        let at = this.locate(3, end, n, items[k]);
+        if (at < first) { return 2; }
+        if (at == n) { return 11; }
+        let key = this.reader.record(3, end, at, n);
+        if (key < 0) { return 2; }
+        if (this.batch.compare(items[k], 3, key) != 0) { return 11; }
+        if (this.buf.retireValue(key, this.buf.limit(0)) == false) { return 2; }
+        let err = this.span(0, end, n, first, at, state);
+        if (err != 0) { return err; }
+        first = at + 1;
+      }
+      return this.span(0, end, n, first, n, state);
+    }
     let j = lo;
     for (let i = 0; i < n; i = i + 1) {
       let key = this.reader.record(3, end, i, n);
@@ -200,7 +221,7 @@ class DeleteTree {
         if (key < 0) { return 2; }
         let len = this.buf.get(s, key, 4);
         let child = this.buf.get(s, key + 4 + len, 8);
-        let size = this.buf.get(s, key + 12 + len, 4);
+        let size = this.buf.referenceSize(s, key + 12 + len);
         if (child < 0) { return 2; }
         if (child > this.buf.limit(pos) - size) { return 2; }
         let stop = hi;

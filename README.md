@@ -4,6 +4,147 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.5 記事の型とクエリ
+
+[記事の制約・計画選択・絞り込み](bulk/src/article/article.nx)を Native で実行します。[実行例](bulk/check_articles.py)と[検証結果・未達事項](../naxus-docs/development/dbms/articles.md)を参照してください。専用ディレクトリで次の入口を使います。[公開記事の部分索引と操作別の比較](../naxus-docs/development/dbms/article-index.md)に、保存形式と正式採用を保留している理由があります。
+
+- `article-load` は公開記事の部分索引を持つ試験形式 NXA2 / NXA3 を作ります。汎用 KV の変更コマンドはこの形式に書き込めません。従来形式の作成は `article-load-plain` です。旧形式を自動変換する処理はありません。
+- `article-load-paired` は[2 世代の管理ファイルを使う検証用の表](../naxus-docs/adr/dbms/0024-paired-article-head.md)を新規作成します。公開記事の索引は `article-load` と同じです。NXD1 形式は旧版で開けません。通常の確定は管理ファイルの古い側だけを書き換えます。領域の拡張時は従来のファイル置換を行います。更新には `article-apply`、検索には `tx-view` を使います。
+- いずれの取込も昇順の 2 列バイナリ COPY を受けます。キーは ID（4 バイト、1〜2,147,483,647）、値は公開状態（1 バイト、0 または 1）、点数（1 バイト、0〜96）、改訂番号（4 バイト、0〜2,147,483,647）、本文（0〜512 バイト）を連結します。整数はビッグエンディアンです。
+- `article-apply` は下記の `tx-apply` と同じ取引形式です。挿入・更新は記事全体、削除はキーと空の値を渡します。型・範囲の違反は終了値 2 です。成功時に取引の処理時間 `transaction_ns` も返します。
+- `tx-view` の指示 5 に、計画（0 自動、1 全件、2 範囲）、公開条件（0 非公開、1 公開、2 両方）、最低点の各 1 バイトと、ID 下限・上限の各 4 バイトを続けます。両端と最低点を含みます。点数降順、同点は ID 昇順で COPY を返します。結果の行データ合計が 64 MiB を超えると終了値 6 です。標準エラーに計画と理由、訪問行数 `visited`、本文取得件数 `bodies`、計画・実行時間の JSON、続いて通常の行数等の JSON が出ます。新形式の公開検索は自動で `public` を選びます。全件指定は比較のため全本文を取得し、範囲指定は葉の属性を先に調べます。
+
+macOS arm64、開発 SDK、PostgreSQL 19.0 の `pg_config` を使います。回帰試験は規模別に `out/articles` と `out/articles-indexed` を上書きします。既存の KV 比較は別に実行します。
+
+```sh
+cd bulk
+py=../.work/layout312/bin/python
+"$py" -B build.py ../.work/sdk
+"$py" -B check_articles.py
+"$py" -B check_article_index.py
+"$py" -B article_plan_probe.py
+"$py" -B article_regression.py
+"$py" -B article_regression.py --indexed
+```
+
+### 常駐時の比較と復旧
+
+[混在負荷・メモリ・復旧の結果](../naxus-docs/development/dbms/article-soak.md)と[既存 KV の回帰調査](../naxus-docs/development/dbms/kv-attribution.md)を参照してください。上記のビルド後に `bulk` で実行します。macOS の libproc と PostgreSQL 19.0 の libpq を使います。強制停止は試験で起動した専用プロセスと一時クラスタだけが対象です。
+
+```sh
+"$py" -B article_index_bench.py
+"$py" -B article_soak.py
+"$py" -B report_article_soak.py
+"$py" -B article_recovery.py
+"$py" -B article_paced.py
+"$py" -B kv_attribution.py
+"$py" -B kv_cut_profile.py
+```
+
+`article_index_bench.py` は主キーのみと公開記事の部分索引ありを両 DB で比べます。挿入・更新・削除は各 1 行を別々に確定し、公開検索までを 1 組とします。既定では各 5,000 組を 2 回、結果は `out/article-index` です。
+
+[公開記事索引の差分更新](../naxus-docs/development/dbms/article-delta.md)は、挿入と削除では残る区間を移し、更新では公開対象の出入りを反映します。両 DB に部分索引を作成し、再構築との比較には `"$py" -B article_index_bench.py --rebuild`、遅い書き込みの内訳には `"$py" -B article_delta_profile.py` を個別に実行します。比較用の変更と計測処理を一時コピーに限定し、結果を `out/article-delta` に保存します。
+
+[同期の対照試験](../naxus-docs/development/dbms/article-sync.md)は `"$py" -B article_sync_probe.py` と `"$py" -B report_article_sync.py` の順に実行します。PG を挟む試験は `"$py" -B article_sync_pg.py` です。出力先は `out/article-sync` です。同じ操作を両方式に順番に渡すため、通常の速度比較と分けてください。
+
+[明示取引の確定処理の比較](../naxus-docs/development/dbms/article-commit.md)では、一時コピーで単独操作の受信と WAL 追記、同期書き戻しの実行スレッド、管理ファイルの一時名を変えます。通常版の応答条件は変わりません。下記は `bulk` で個別に実行します。全規模の比較では初期表を 8 か所に複製します。1,000 万件では試験用に約 60 GiB の空き領域を使用しました。
+
+```sh
+"$py" -B check_article_commit.py
+"$py" -B article_commit_probe.py
+"$py" -B article_commit_phases.py
+"$py" -B article_commit_probe.py --report-only --require-pg all
+```
+
+結果は `out/article-commit` に保存します。最後のコマンドは 3 案併用時の中央値・p95・p99 のいずれかが PG より長ければ終了値 1 を返します。以前の単独 KV との経路比較と保存先の入替試験は、上記資料に手順を記載しています。
+
+`article_soak.py` は各規模で 3 万組を 4 回、`article_paced.py` は主キーのみの 10 万件で毎秒 200 組を 5 分間実行します。結果を `out/article-soak` に保存し、中央値・p95・p99 のどれかが PG より遅い場合は終了値 1 を返します。各試験は個別に実行してください。`article_recovery.py` は検算による WAL 増加を分離する PG 単独の追試です。KV の結果は `out/kv-attribution` に保存されます。計測用の常駐バイナリは一時コピーから作成し、通常のコマンドの排他・応答条件を変えません。
+
+### 管理ファイルを 2 世代で再利用する試験
+
+[更新 p99 の内訳と PostgreSQL との比較](../naxus-docs/development/dbms/article-head.md)を参照してください。上記のビルド後に `bulk` で順に実行します。通常の計測と診断用ビルドは別の巡で走ります。出力は `out/article-head` です。1,000 万件では一時表を含め約 40 GiB を使用しました。
+
+```sh
+"$py" -B check_article_head.py
+"$py" -B article_head_bench.py
+"$py" -B article_head_io.py
+"$py" -B article_head_pg.py
+"$py" -B report_article_head.py
+"$py" -B article_head_bench.py --report-only --require-pg
+```
+
+`article_head_io.py` は直前の測定で作った診断用バイナリを使います。`article_head_pg.py` は専用クラスタで書き込み中とチェックポイント時の同期回数を分けて調べます。前回の試行データを含める場合は `report_article_head.py` に `--history out/article-commit/rotated-10000000-50-4.json` を追加します。最後の判定は通常計測の中央値、p95、p99 のどれかが PG より長ければ終了値 1 です。既存 KV の回帰試験は引き続き別に実行します。変更前の計測用バイナリが残っている場合は `"$py" -B article_head_kv.py out/article-commit/base` で変更後の `out/article-head/base` と交互に KV を実行できます。
+
+### WAL の同期と記事表の書き戻しを分ける試験
+
+[確定時の待ち時間と復旧の調査](../naxus-docs/development/dbms/article-wal.md)では、専用バイナリと一時表に限定して WAL の同期後に応答します。最大 64 取引ごとの本体書き戻しはその取引の応答時間に含めます。実験用 WAL は通常版と互換性がありません。既存の表には使用しません。通常版をビルド後に `bulk` で実行します。
+
+```sh
+"$py" -B check_article_wal.py
+"$py" -B article_wal_probe.py
+"$py" -B article_wal_probe.py --rounds 159
+"$py" -B article_wal_probe.py --report-only --require-pg
+```
+
+出力は `out/article-wal` です。最後の判定は既定の測定で中央値・p95・p99 のいずれかが PG より長ければ終了値 1 です。
+
+### 確定世代の接続間共有とバックグラウンド書き戻し
+
+[比較結果と復旧試験](../naxus-docs/development/dbms/article-background.md)・[設計判断](../naxus-docs/adr/dbms/0025-article-background.md)。通常版をビルドした後に `bulk` で実行します。試験専用の NXA 表、NWX1 ログ、書き手 1 接続・読み手 2 接続を使います。通常のコマンドの動作は変更しません。
+
+```sh
+"$py" -B check_article_background.py
+"$py" -B article_background.py
+"$py" -B article_background.py --rounds 160
+"$py" -B article_contention.py
+"$py" -B article_background_recovery.py
+"$py" -B article_background.py --report-only --require-pg
+"$py" -B article_background.py --report-only --rounds 160 --require-pg
+"$py" -B article_contention.py --report-only --require-pg
+```
+
+出力は `out/article-background` です。同時要求と復旧の試験には直前に作成した計測用バイナリが必要です。最後の 3 行は独立した性能判定で、各測定の中央値・p95・p99 のどれかが PostgreSQL より長ければ終了値 1 です。
+
+### 公開記事の検索 p99 と確定済みの値の参照
+
+[区間計測・操作別の比較](../naxus-docs/development/dbms/article-read.md)・[設計判断](../naxus-docs/adr/dbms/0026-article-public-cache.md)。上と同じ環境で実行します。全件取得後に専用スレッドを起動する版は `out/article-read-lazy`、`--workers --eager` で最初から起動する版は `out/article-read-workers` に出力します。`--unprimed` では出力先にも `-unprimed` が付きます。比較用に `--workers` と `--eager` の両方を省くと、受付順を変える案を `out/article-read` に出力します。
+
+```sh
+"$py" -B check_article_read.py
+"$py" -B article_read_profile.py
+"$py" -B article_read_profile.py --warm
+"$py" -B article_read_profile.py --warm --improved
+"$py" -B article_read.py --workers
+"$py" -B article_read.py --workers --eager
+"$py" -B article_read.py --workers --eager --rounds 160
+"$py" -B article_read.py --workers --eager --unprimed
+"$py" -B article_contention.py --read --workers --eager
+"$py" -B article_read.py --workers --unprimed
+"$py" -B article_contention.py --read --workers
+"$py" -B article_read.py --workers --report-only --require-pg
+"$py" -B article_read.py --workers --eager --rounds 160 --report-only --require-pg
+"$py" -B article_read.py --workers --unprimed --report-only --require-pg
+"$py" -B article_contention.py --read --workers --report-only --require-pg
+```
+
+最後の 4 行は独立した回帰判定です。いずれも中央値・p95・p99 のうち 1 指標でも PostgreSQL より長ければ終了値 1 です。区間計測は macOS の同一時計を使います。`--improved` は最初からスレッドを起動する試作です。
+
+### 全件の事前読込なしで公開記事の本文を保持する試験
+
+[検証結果](../naxus-docs/development/dbms/article-demand.md)・[設計判断](../naxus-docs/adr/dbms/0027-article-demand.md)。通常版をビルドした後、上と同じ環境で `bulk` から実行します。従来版は全件取得後に切り替える版です。どの方式にも全件の準備検索を送りません。
+
+```sh
+"$py" -B check_article_demand.py
+"$py" -B article_read.py --demand ranges
+"$py" -B article_read.py --demand packed
+"$py" -B article_contention.py --demand packed
+"$py" -B article_read.py --demand packed --rounds 160
+"$py" -B article_read.py --demand prefix
+"$py" -B article_contention.py --demand prefix
+```
+
+`ranges` は取得済み区間だけを保持します。`packed` では初期登録時に公開行の本文をまとめて配置し、`prefix` はさらに検索範囲の先頭が取得済みならその部分を再利用します。結果は `out/article-demand-方式名` に出力します。各比較コマンドに `--report-only --require-pg` を追加すると保存結果から再判定し、中央値・p95・p99 のどれかが PostgreSQL より長ければ終了値 1 です。
+
 ## M29.2〜4 の統合版
 
 現行の入口は [bulk](bulk/src/main.nx) です。[統合結果と回帰試験](../naxus-docs/development/dbms/integration.md) に実行手順と制約をまとめました。旧試作の `transactions` とは保存形式が異なります。
@@ -874,4 +1015,4 @@ sh probes/gpu/run.sh report
 
 ## 次の工程
 
-M29.5 では、[M29.4 の並行実行](../naxus-docs/development/dbms/concurrency.md)と[多段索引の比較](../naxus-docs/development/dbms/bulk.md)を踏まえ、記事のデータ型・制約、登録、条件検索、並べ替え、更新、削除と実行計画を検証します。
+M29.5 の[記事クエリ](../naxus-docs/development/dbms/articles.md)で、公開記事の絞り込みと混在取引の性能を継続して確認します。正式採用には同等の条件で PostgreSQL と同等以上の性能が必要です。

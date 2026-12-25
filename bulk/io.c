@@ -58,7 +58,12 @@ static U read_time, write_time;
 #include <signal.h>
 static void boundary(const char *name) {
     const char *point = getenv("NX_BULK_KILL");
-    if (point && !strcmp(point,name)) kill(getpid(), SIGKILL);
+    if (point && !strcmp(point,name)) {
+        // A worker can return from kill before the signal takes effect.
+        // Do not issue another write across a fault-injection boundary.
+        if (kill(getpid(),SIGKILL)) _exit(7);
+        for (;;) pause();
+    }
 }
 #else
 #define boundary(name) ((void)0)
@@ -86,6 +91,7 @@ static void data_name(void) {
 enum { FOOT=52, ENTRY=16, PREFIX=HEAD+FOOT, MAX_EXTENT=66048 };
 static int recycling, pinned, wal_enabled, managed_wal, compact_wal;
 static U durable_seq;
+static int article_index, article_input, article_selective;
 static void cache_forget(U pos);
 static U committed, reclaimed, retired, free_bytes, added;
 static U ready_at, flushed_at, synced_at, head_at, before_at, renamed_at, done_at;
@@ -200,14 +206,14 @@ static U allocate(const unsigned char *data, U reserve) {
     return pos;
 }
 
-static void load_extents(int h, const unsigned char *b, U total, int writable) {
-    U extra = !memcmp(b,"NXH3",4) ? 8 : 0;
+static void load_extents(int h, const unsigned char *b, U total, int writable, U offset) {
+    U extra = b[3]=='3' ? 8 : 0;
     if (total < PREFIX+extra || (total-PREFIX-extra)%ENTRY ||
         total > PREFIX+extra+ENTRY*(1ULL<<26)) exit(2);
     U n = total-HEAD;
     unsigned char *p = malloc(n);
     if (!p) exit(7);
-    if (pread(h,p,n,HEAD) != (ssize_t)n ||
+    if (pread(h,p,n,offset+HEAD) != (ssize_t)n ||
         unpack(b+28,4) != crc32(crc32(0,b,28),p,(uInt)n)) exit(2);
     memcpy(footer_bytes,p,FOOT);
     if (extra) {
@@ -238,7 +244,7 @@ static unsigned char *encode_extents(U seq, U *bytes) {
     U prefix = PREFIX+(seq ? 8 : 0);
     unsigned char *p = malloc(prefix+count*ENTRY);
     if (!p) exit(7);
-    memcpy(p,seq ? "NXH3" : "NXH2",4);
+    memcpy(p,article_index ? (seq ? "NXA3" : "NXA2") : (seq ? "NXH3" : "NXH2"),4);
     if (seq) pack(p+PREFIX,8,seq);
     pack(p+4,8,token);
     pack(p+12,8,size);
@@ -280,6 +286,10 @@ static int save_extents(int fd) {
     return err;
 }
 
+typedef struct { U start, used, calls, largest, slept, longest, at, pos, bytes; } Pacer;
+static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos);
+#include "src/transaction/paired-head.h"
+
 // Pin both the file descriptor and its committed length. Replacement may
 // unlink an old name between opens. Retry only if the descriptor changed.
 static int snapshot(int writable) {
@@ -297,9 +307,15 @@ static int snapshot(int writable) {
             size = st.st_size;
             return 0;
         }
+        U offset = 0, total = st.st_size;
+        if (!memcmp(b,"NXD1",4)) {
+            if (!writable || !managed_wal) { close(h); return 2; }
+            offset = select_pair(h,&st,b,&total);
+        }
         U limit = unpack(b+12,8);
-        int managed = !memcmp(b,"NXH2",4) || (managed_wal && !memcmp(b,"NXH3",4));
-        U total = st.st_size;
+        article_index = !memcmp(b,"NXA2",4) || !memcmp(b,"NXA3",4);
+        if (article_index && !managed_wal) { article_index = 0; close(h); return 2; }
+        int managed = article_index || !memcmp(b,"NXH2",4) || (managed_wal && !memcmp(b,"NXH3",4));
         if ((!managed && (total != HEAD || memcmp(b,"NXH1",4) ||
              unpack(b+28,4) != crc32(0,b,28) || limit < 72)) ||
             limit > INT64_MAX-FOOT || unpack(b+20,8) != ~limit) {
@@ -340,7 +356,7 @@ static int snapshot(int writable) {
             }
             committed = limit;
             TRACE(lat.load_start = nanos());
-            load_extents(h,b,total,writable);
+            load_extents(h,b,total,writable,offset);
             TRACE(lat.map_time = nanos()-lat.load_start);
             // For the diagnostic control, still load, retire and publish
             // ranges. Only the allocation cursors skip the old free list.
@@ -462,9 +478,9 @@ U bk_resume(void) {
     return 0;
 }
 
-typedef struct { U start, used, calls, largest, slept, longest, at, pos, bytes; } Pacer;
-static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos);
 static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
+    if (pair_stride && map && bytes<=pair_stride-PAIR_TAG)
+        return publish_pair(map,bytes,p);
     unsigned char b[HEAD] = {'N','X','H','1'};
     pack(b+4,8,token);
     pack(b+12,8,limit);
@@ -474,7 +490,9 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     int h = mkstemp(temp);
     if (h < 0) return 7;
     pending = 1;
-    if (map) {
+    if (pair_stride) {
+        if (initialize_pair(h,map,bytes)) return 7;
+    } else if (map) {
         write_paced(p,h,map,bytes,0);
     } else if (recycling ? save_extents(h) : write(h,b,HEAD) != HEAD) return 7;
     if (HEAD_SYNC(h) || close(h)) return 7;
@@ -566,10 +584,15 @@ void bk_move(U dst, U offset, U src, U at, U n) {
 int bk_compare(U left, U a, U right, U b, U n) {
     return memcmp(ptr(left,a,n), ptr(right,b,n), n);
 }
+#include "src/article/index.h"
+#include "src/update/directory.h"
 // Caller includes the final four checksum bytes in each on-disk length.
 U bk_extent(U s, U bytes, U reserve, U together) {
     if (!s || bytes < 4 || reserve < bytes || reserve > MAX_EXTENT) exit(2);
     unsigned char *data = ptr(s,0,bytes);
+#ifdef NX_FAULTS
+    if (article_index && s>=19 && s<=34) verify_directory(s,data,bytes,together);
+#endif
     bk_set(s,bytes-4,4,crc32(0,data,(uInt)bytes-4));
 #ifdef NX_PROFILE
     U t = nanos();
@@ -626,7 +649,7 @@ U bk_read(U s, U offset, U bytes) {
     // lookup does not need the whole window. Never exceed the snapshot.
     if (s == 36) {
         if (offset < window || offset+bytes > window+available) {
-            if (next_read && offset == next_read) {
+            if (!(article_selective && mode==5) && next_read && offset == next_read) {
                 window = offset;
                 available = size-offset < CHUNK ? size-offset : CHUNK;
                 fetch(sequential,window,available);
@@ -712,3 +735,4 @@ U bk_end(U rows, U height, U leaves, U blocks) {
             (unsigned long long)reads, (unsigned long long)transferred);
     return 0;
 }
+#include "src/article/output.h"

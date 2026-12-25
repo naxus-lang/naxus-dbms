@@ -1,0 +1,13 @@
+extern "C" function bk_article_enable(): void;
+extern "C" function bk_article_active(): u64;
+extern "C" function bk_article_timer(): void;
+extern "C" function bk_article_plan(rangePlan: u64, forced: u64): void;
+extern "C" function bk_article_save(score: u64, id: u64, size: u64): void;
+extern "C" function bk_article_flush(score: u64): void;
+extern "C" function bk_article_done(visited: u64, bodies: u64): void;
+extern "C" function bk_article_indexed(): u64;
+extern "C" function bk_article_create(): void;
+extern "C" function bk_article_paired(): void;
+extern "C" function bk_article_load_page(level: u64, count: u64): void;
+extern "C" function bk_article_run(level: u64, base: u64, first: u64, stop: u64, count: u64): void;
+extern "C" function bk_article_add(level: u64, position: u64): void;

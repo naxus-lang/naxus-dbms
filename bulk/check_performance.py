@@ -25,10 +25,13 @@ def results(folder, size, engine):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sizes",type=int,nargs="+",choices=probe.SIZES,default=probe.SIZES)
+    parser.add_argument("--out",type=Path,default=probe.ROOT/"out/regression",help="separate regression output directory")
     parser.add_argument("--baseline",type=Path,help="previous platform or regression directory")
     parser.add_argument("--report-only",action="store_true",help="audit saved measurements")
     args = parser.parse_args()
-    probe.OUT = probe.ROOT/"out/regression"
+    probe.OUT = args.out.resolve()
+    if probe.OUT == (probe.ROOT/"out/platform").resolve():
+        parser.error("preserve platform measurements")
     if args.baseline and args.baseline.resolve()==probe.OUT.resolve():
         parser.error("use a separate baseline directory")
     if not args.report_only:

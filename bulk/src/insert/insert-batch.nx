@@ -1,9 +1,10 @@
+import { Article } from '../article/article.nx';
 import { Buffers } from '../buffers.nx';
 import { bk_take } from '../io-ffi.nx';
 
 // Only offsets move during sorting. Row bodies stay in slot 35.
 class InsertBatch {
-  constructor(private buf: Buffers) {}
+  constructor(private article: Article, private buf: Buffers) {}
 
   compare(at: int, slot: int, key: int): int {
     return this.buf.compare(35, at + 6, this.buf.get(35, at + 2, 4),
@@ -43,8 +44,12 @@ class InsertBatch {
     if (this.buf.header() == false) { return 2; }
     let tmp = new List<int> {};
     let pos = 0;
+    let articles = this.article.active();
     let bytes = this.buf.frame();
     for (; bytes > 0; ) {
+      if (articles) {
+        if (this.article.inputRow(bytes) == false) { return 2; }
+      }
       if (keys.length() >= 65536) { return 6; }
       if (pos + bytes > 67108864) { return 6; }
       this.buf.move(35, pos, 0, 0, bytes);

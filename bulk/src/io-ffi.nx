@@ -21,3 +21,5 @@ extern "C" function bk_point(slot: u64, at: u64, key: u64, pos: u64, n: u64): u6
 extern "C" function bk_out(slot: u64, at: u64, n: u64): void;
 extern "C" function bk_wal_open(reuse: u64): u64;
 extern "C" function bk_wal_next(): u64;
+extern "C" function bk_reference_size(slot: u64, at: u64): u64;
+extern "C" function bk_article_branch(slot: u64, size: u64): u64;

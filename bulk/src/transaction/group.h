@@ -2,6 +2,7 @@
 // placement during redo even when the reader that pinned the root is gone.
 enum { TX_GROUP=10, TX_APPEND=11, TX_MAX=64 };
 static unsigned char *group;
+static U transaction_start;
 static U group_bytes, group_at, group_left, group_mode, group_crc;
 
 static int receive_bytes(unsigned char *p, U n, int allow_eof) {
@@ -57,7 +58,14 @@ static U session_next(void) {
     if (session==TX_VIEW) {
         if (!receive_bytes(h,1,1)) return 0;
         mode = h[0];
-        if (mode==4) length = receive_block(wire,WIRE);
+        if (mode==5) {
+            // hint, publication, minimum score, inclusive lower and upper IDs
+            memset(wire,0,18);
+            receive_bytes(wire,3,0);
+            receive_bytes(wire+6,4,0);
+            receive_bytes(wire+14,4,0);
+            length = 18;
+        } else if (mode==4) length = receive_block(wire,WIRE);
         else if (mode!=3) exit(2);
         return mode;
     }
@@ -83,6 +91,7 @@ static U session_next(void) {
         n = receive_block(group,WIRE);
     }
     if (receive_bytes(h,1,1)) exit(2);
+    transaction_start = wal_clock();
     before = seq;
     return begin_group(pinned ? TX_APPEND : TX_GROUP,n);
 }
@@ -107,7 +116,8 @@ static U finish_operation(U crc) {
         log_edit(group_crc);
         checkpoint();
         join_cut();
-        fprintf(stderr,"{\"committed\":%llu,\"token\":%llu}\n",seq,token);
+        fprintf(stderr,"{\"committed\":%llu,\"token\":%llu,\"transaction_ns\":%llu}\n",
+                seq,token,wal_clock()-transaction_start);
         session_done = 1;
     }
     free(group);

@@ -289,7 +289,7 @@ static void cache_read(unsigned char *out, U pos, U n) {
     }
     ++times.misses;
     wal_fetch(out,pos,n);
-    if (mode!=4) return;
+    if (mode!=4 && !(mode==5 && article_selective)) return;
     if (victim->length) ++times.evictions;
     *victim = (Tag){pos,n,++age};
     memcpy(c->bytes+(victim-c->tags)*c->width,out,n);
