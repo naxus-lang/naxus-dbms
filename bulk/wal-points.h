@@ -1,7 +1,9 @@
 // Naxus has already validated both endpoints, the key and its reference.
 // On a fully saved generation, collect independent value reads only.
 // No worker touches the mutable arenas, the index cache or stdout.
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#endif
 enum { POINTS=128, LANES=4, MAX_VALUE=4096 };
 typedef struct {
     U pos, key, len, start, ns;
@@ -22,13 +24,36 @@ static void read_lane(void *context, size_t lane) {
     }
 }
 
+#ifdef __linux__
+static void *point_thread(void *arg) {
+    read_lane(NULL,*(size_t *)arg);
+    return NULL;
+}
+static void parallel_lanes(void) {
+    pthread_t workers[LANES-1];
+    size_t ids[LANES-1], n=0;
+    for (size_t i=1;i<LANES;i++) {
+        ids[n]=i;
+        if (!pthread_create(&workers[n],NULL,point_thread,&ids[n])) ++n;
+        else read_lane(NULL,i);
+    }
+    read_lane(NULL,0);
+    while (n) if (pthread_join(workers[--n],NULL)) _exit(7);
+}
+#endif
+
 static void flush_points(void) {
     if (!queued) return;
     U start = wal_clock();
     if (queued<LANES) {
         for (U i=0; i<queued; ++i) read_lane(NULL,i);
-    } else dispatch_apply_f(LANES,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
+    }
+#ifdef __linux__
+    else parallel_lanes();
+#else
+    else dispatch_apply_f(LANES,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),
                             NULL,read_lane);
+#endif
     times.fetch += wal_clock()-start;
     times.parallel += queued;
     for (U i=0; i<queued; ++i) {

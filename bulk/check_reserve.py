@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 from build import build, ROOT
 from check_bulk import pack, require
 from compare_tree_wal import client
-from reserve_probe import OUT
 
 
 def verify(exe,prior,folder,fail=False,kill=None):
@@ -58,6 +57,7 @@ def verify(exe,prior,folder,fail=False,kill=None):
 
 
 if __name__=="__main__":
+    from reserve_probe import OUT
     with TemporaryDirectory() as tmp:
         project = Path(tmp)
         shutil.copytree(ROOT/"src",project/"src")

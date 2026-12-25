@@ -3,11 +3,28 @@
 // One immutable generation can be written back while its successor grows.
 #include <pthread.h>
 #include <stdatomic.h>
+#ifdef __linux__
+struct rusage_info_v2 { U ri_diskio_bytesread, ri_diskio_byteswritten; };
+static struct rusage_info_v2 initial_io;
+static int sample_io(struct rusage_info_v2 *v) {
+    char buf[1024];
+    int fd = open("/proc/self/io",O_RDONLY|O_CLOEXEC);
+    if (fd<0) return 0;
+    ssize_t n = read(fd,buf,sizeof(buf)-1);
+    close(fd);
+    if (n<=0) return 0;
+    buf[n]=0;
+    char *a=strstr(buf,"\nread_bytes: "), *b=strstr(buf,"\nwrite_bytes: ");
+    return a && b && sscanf(a," read_bytes: %llu",&v->ri_diskio_bytesread)==1 &&
+           sscanf(b," write_bytes: %llu",&v->ri_diskio_byteswritten)==1;
+}
+#else
 #include <libproc.h>
 static struct rusage_info_v2 initial_io;
 static int sample_io(struct rusage_info_v2 *v) {
     return !proc_pid_rusage(getpid(),RUSAGE_INFO_V2,(rusage_info_t *)v);
 }
+#endif
 enum { RECORD=48, CUT=32*CHUNK, ARENA=128*CHUNK, WIRE=BATCH_BYTES+21 };
 // Reserve a header immediately before the payload for single-write records.
 static unsigned char frame[64+WIRE];
@@ -45,8 +62,17 @@ static struct {
     U read_at, read_pos, read_bytes, io_ok, deferred;
 } times;
 
+#ifdef __linux__
+static U wal_cpu(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)) _exit(7);
+    return (U)ts.tv_sec*1000000000+ts.tv_nsec;
+}
+static U wal_clock(void) { return nanos(); }
+#else
 static U wal_clock(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static U wal_cpu(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+#endif
 static void trace_read(U start, U ns, U pos, U bytes) {
     ++times.calls;
     if (ns > times.longest) {

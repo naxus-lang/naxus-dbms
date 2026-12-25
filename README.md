@@ -593,6 +593,28 @@ wal-elastic の削除は [専用の追記処理](bulk/src/delete/io.h) でヘッ
 
 [実測と手順](../naxus-docs/development/dbms/reserve.md)・[3 条件の比較](bulk/reserve_probe.py)・[再生と異常停止](bulk/check_reserve.py)・[共通の入出力処理を使った比較](bulk/io-probe/measure.py)。旧版のビルドには 0b93e04 の履歴が必要です。
 
+## macOS と Ubuntu Server での比較
+
+[両環境の実測と比較条件](../naxus-docs/development/dbms/platform.md)・[Ubuntu VM の操作](bulk/ubuntu-vm.sh)・[Linux ビルド](bulk/linux-build.sh)・[測定と集計](bulk/platform_probe.py)。
+
+対象は bulk の多段索引と wal-elastic です。Apple Silicon Mac 上の SDK で Naxus の LLVM IR を生成し、同じ SDK のランタイムの C ソースとともに Ubuntu Server 24.04 arm64 へ転送します。Ubuntu の Clang が Linux 用の ELF を生成します。Mac 用の実行ファイル、コンパイラ本体、SSH 秘密鍵は転送しません。
+
+事前に Homebrew の QEMU、.work/sdk、.work/layout312、Mac 側の PostgreSQL 19.0 を用意します。リポジトリ直下から実行します。新規作成時のみ create と setup を使います。作成済みの VM では start から始め、setup を省きます。SSH は localhost の 22429 番だけで受け付けます。ディスクと鍵を置く .work/ubuntu は Git の対象外です。元イメージは差分ディスクの参照先なので VM と一緒に保持します。
+
+```sh
+sh bulk/ubuntu-vm.sh create
+sh bulk/ubuntu-vm.sh start
+sh bulk/ubuntu-vm.sh setup
+sh bulk/ubuntu-vm.sh build
+sh bulk/ubuntu-vm.sh test
+sh bulk/ubuntu-vm.sh measure
+sh bulk/ubuntu-vm.sh stop
+.work/layout312/bin/python -B bulk/platform_probe.py measure
+.work/layout312/bin/python -B bulk/platform_probe.py report
+```
+
+生の測定値は bulk/out/platform、CSV は bulk/out/reports に保存します。同名の結果は更新されます。Ubuntu で直接操作するときは `sh bulk/ubuntu-vm.sh ssh` を使い、ゲストで `export PATH="$HOME/pg19/bin:$PATH"` を実行します。VM は 4 vCPU、8 GiB、最大 64 GiB の仮想ディスクを使用します。ホストの空き領域には余裕を持たせてください。測定後、停止中に `sh bulk/ubuntu-vm.sh trim` を実行すると、空き領域の通知を有効にして一度起動し、ゲストの fstrim が終了したら停止します。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。

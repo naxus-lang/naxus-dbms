@@ -31,7 +31,7 @@ def workload(n, run, batch, apply, verify):
     return records,edits
 
 
-def pg_trial(n,run,burst=False):
+def pg_trial(n,run,burst=False,*,observe=True):
     with cluster() as db:
         d = db.root
         src,batch,result = d/"base",d/"batch",d/"verify"
@@ -44,7 +44,7 @@ def pg_trial(n,run,burst=False):
             verify_keys(db,True,result,keys,want)
             return len(want)
         watch = None
-        if burst:
+        if burst and observe:
             from io_watch import Watch
             watch = Watch()
             watch.start(d,db.pg/db.sql("SELECT pg_relation_filepath('kv')"))

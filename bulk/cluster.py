@@ -71,7 +71,7 @@ class Cluster:
 
 @contextmanager
 def cluster():
-    root = Path(mkdtemp(prefix="nxbulk-", dir="/private/tmp"))
+    root = Path(mkdtemp(prefix="nxbulk-", dir="/tmp" if os.uname().sysname=="Linux" else "/private/tmp"))
     db = Cluster(root)
     try:
         db.init()
