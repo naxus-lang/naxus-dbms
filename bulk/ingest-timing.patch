@@ -1,0 +1,25 @@
+--- tree-wal.h
++++ tree-wal.h
+@@ -37,0 +38 @@
++    U setup, opening, stat, copying, closing;
+@@ -372,0 +374 @@
++            "\"setup_ns\":%llu,\"open_ns\":%llu,\"stat_ns\":%llu,\"copy_ns\":%llu,\"close_ns\":%llu,"
+@@ -380,0 +383 @@
++            times.setup,times.opening,times.stat,times.copying,times.closing,
+@@ -470,0 +474,2 @@
++        U t = wal_clock();
++        times.setup = t-times.start;
+@@ -471,0 +477 @@
++        U opened = wal_clock();
+@@ -472,0 +479 @@
++        U checked = wal_clock();
+@@ -474,0 +482 @@
++        U copied = wal_clock();
+@@ -476 +484,6 @@
+-        times.input = wal_clock()-times.start;
++        U done = wal_clock();
++        times.input = done-times.start;
++        times.opening = opened-t;
++        times.stat = checked-opened;
++        times.copying = copied-checked;
++        times.closing = done-copied;

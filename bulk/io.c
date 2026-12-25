@@ -511,6 +511,8 @@ static unsigned char *ptr(U s, U p, U n) {
     if (s == BATCH) return changes+p;
     return (s ? pages[s] : input+begin)+p;
 }
+#include "src/insert/offsets.h"
+
 // A single temporary stream lets a non-seekable bulk import place its
 // entire index after the values. It is neither published nor reused.
 void bk_stage(U s, U bytes) {

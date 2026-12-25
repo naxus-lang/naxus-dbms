@@ -1,3 +1,4 @@
+import { bk_insert_offsets } from './offsets.nx';
 import { Buffers } from '../buffers.nx';
 import { TreeReader } from '../tree-reader.nx';
 import { BulkTree } from '../bulk-tree.nx';
@@ -109,13 +110,9 @@ class InsertTree {
       if (pos == from) {
         this.buf.move(dst, target, s, end + first * 4, (stop - first) * 4);
       } else {
-        for (let k = first; k < stop; k = k + 1) {
-          let at = this.buf.get(s, end + k * 4, 4);
-          if (at < from) { return 2; }
-          if (at >= limit) { return 2; }
-          this.buf.put(dst, target, 4, pos + at - from);
-          target = target + 4;
-        }
+        let ok = bk_insert_offsets(u64(s), u64(end + first * 4), u64(target),
+                                   u64(stop - first), u64(from), u64(limit), u64(pos));
+        if (int(ok) == 0) { return 2; }
       }
       state[h] = count;
       state[h + 16] = after;
@@ -135,34 +132,31 @@ class InsertTree {
     return 0;
   }
 
-  single(n: int, end: int, item: int, state: List<int>): int {
-    let at = this.locate(3, end, n, item);
-    if (at < 0) { return 2; }
-    let exists = false;
-    if (at < n) {
-      let key = this.reader.record(3, end, at, n);
-      if (key < 0) { return 2; }
-      exists = this.batch.compare(item, 3, key) == 0;
+  // Sorted new keys have nondecreasing lower bounds. Copy the untouched
+  // runs once, including an empty run for consecutive keys in the same gap.
+  mergeRuns(n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
+    let first = 0;
+    for (let j = lo; j < hi; j = j + 1) {
+      let item = items[j];
+      let at = this.locate(3, end, n, item);
+      if (at < first) { return 2; }
+      if (at < n) {
+        let key = this.reader.record(3, end, at, n);
+        if (key < 0) { return 2; }
+        if (this.batch.compare(item, 3, key) == 0) { return 5; }
+      }
+      let err = this.span(0, end, n, first, at, state);
+      if (err != 0) { return err; }
+      if (this.row(item, state) == false) { return 6; }
+      first = at;
     }
-    if (exists) { return 5; }
-    let err = this.span(0, end, n, 0, at, state);
-    if (err != 0) { return err; }
-    if (this.row(item, state) == false) { return 6; }
-    return this.span(0, end, n, at, n, state);
+    return this.span(0, end, n, first, n, state);
   }
 
   leaf(n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
     // When an insert spills one old leaf into two, split at a row
     // boundary near the middle. The hard byte limit always takes priority.
     state[34] = 129;
-    if (this.buf.split()) {
-      if (hi - lo == 1) {
-        let fits = true;
-        if (n == 128) { fits = false; }
-        if (end + (n + 1) * 4 + 26 + this.buf.get(35, items[lo] + 2, 4) > 16384) { fits = false; }
-        if (fits) { return this.single(n, end, items[lo], state); }
-      }
-    }
     let total = n + hi - lo;
     let bytes = end + total * 4 + 4;
     for (let k = lo; k < hi; k = k + 1) {
@@ -173,6 +167,11 @@ class InsertTree {
     }
     let split = total > 128;
     if (bytes > 16384) { split = true; }
+    if (split == false) {
+      if (this.buf.split()) {
+        if (hi - lo <= 8) { return this.mergeRuns(n, end, items, lo, hi, state); }
+      }
+    }
     if (split) {
       if (bytes <= 32768) {
         if (total <= 256) { state[34] = (total + 1) / 2; }
