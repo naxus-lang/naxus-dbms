@@ -1,0 +1,28 @@
+--- tree-wal.h
++++ tree-wal.h
+@@ -41,0 +42 @@
++    U header_ns, payload_ns, combined_ns, wal_calls;
+@@ -71 +72,2 @@
+-static void write_at(int fd, const unsigned char *p, U n, U at) {
++static U write_at(int fd, const unsigned char *p, U n, U at) {
++    U calls = 0;
+@@ -72,0 +75 @@
++        ++calls;
+@@ -79,0 +83 @@
++    return calls;
+@@ -332 +336,2 @@
+-        write_at(active->fd,wire-RECORD,RECORD+length,active->log_bytes);
++        times.wal_calls = write_at(active->fd,wire-RECORD,RECORD+length,active->log_bytes);
++        times.combined_ns = wal_clock()-t;
+@@ -334,2 +339,5 @@
+-        write_at(active->fd,h,RECORD,active->log_bytes);
+-        write_at(active->fd,wire,length,active->log_bytes+RECORD);
++        times.wal_calls = write_at(active->fd,h,RECORD,active->log_bytes);
++        U middle = wal_clock();
++        times.header_ns = middle-t;
++        times.wal_calls += write_at(active->fd,wire,length,active->log_bytes+RECORD);
++        times.payload_ns = wal_clock()-middle;
+@@ -386,0 +395 @@
++            "\"header_ns\":%llu,\"payload_ns\":%llu,\"combined_ns\":%llu,\"wal_calls\":%llu,"
+@@ -395,0 +405 @@
++            times.header_ns,times.payload_ns,times.combined_ns,times.wal_calls,

@@ -155,12 +155,46 @@ class UpdateTree {
     return this.span(0, end, n, at, n, state);
   }
 
+  // The key and 12-byte reference width are invariant. Copy the verified
+  // leaf into the replacement slot once and patch only changed references.
+  replaceRefs(n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
+    if (n == 0) { return 11; }
+    this.buf.move(19, 16, 3, 16, end - 16);
+    this.buf.move(19, 70000, 3, end, n * 4);
+    let limit = this.buf.limit(0);
+    let first = 0;
+    for (let j = lo; j < hi; j = j + 1) {
+      let item = items[j];
+      let at = this.locate(3, end, n, item);
+      if (at < first) { return 2; }
+      if (at == n) { return 11; }
+      let key = this.reader.record(3, end, at, n);
+      if (key < 0) { return 2; }
+      if (this.batch.compare(item, 3, key) != 0) { return 11; }
+      if (this.buf.retireValue(key, limit) == false) { return 2; }
+      let len = this.buf.get(3, key, 4);
+      let dest = key + 8 + len;
+      if (this.buf.get(35, item + 6 + len, 4) == 12) {
+        this.buf.move(19, dest, 35, item + 10 + len, 12);
+      } else {
+        let size = this.writer.reference(35, item, len);
+        if (size != len + 22) { return 2; }
+        this.buf.move(19, dest, 37, 10 + len, 12);
+      }
+      first = at + 1;
+    }
+    state[0] = n;
+    state[16] = end;
+    return 0;
+  }
+
   leaf(n: int, end: int, items: List<int>, lo: int, hi: int, state: List<int>): int {
     state[34] = 129;
+    if (this.buf.managed()) {
+      if (state[0] == 0) { return this.replaceRefs(n, end, items, lo, hi, state); }
+    }
     if (this.buf.split()) {
-      if (hi - lo == 1) {
-        return this.single(n, end, items[lo], state);
-      }
+      if (hi - lo == 1) { return this.single(n, end, items[lo], state); }
     }
     let j = lo;
     for (let i = 0; i < n; i = i + 1) {

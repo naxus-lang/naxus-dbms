@@ -9,7 +9,7 @@ static int sample_io(struct rusage_info_v2 *v) {
     return !proc_pid_rusage(getpid(),RUSAGE_INFO_V2,(rusage_info_t *)v);
 }
 enum { RECORD=48, CUT=32*CHUNK, ARENA=128*CHUNK, WIRE=BATCH_BYTES+21 };
-// Reserve a header immediately before the payload for single-write inserts.
+// Reserve a header immediately before the payload for single-write records.
 static unsigned char frame[64+WIRE];
 static unsigned char *const wire = frame+64;
 _Static_assert(RECORD <= 64, "record header prefix");
@@ -39,6 +39,7 @@ static atomic_int worker_done;
 static pthread_t worker;
 static struct {
     U setup, opening, stat, copying, closing;
+    U header_ns, payload_ns, combined_ns, wal_calls;
     U start, cpu, input, fetch, longest, calls, join, launch, append, sync;
     U hits, misses, evictions, bypass, staged, parallel;
     U read_at, read_pos, read_bytes, io_ok, deferred;
@@ -68,8 +69,10 @@ static void read_at(int fd, unsigned char *p, U n, U at) {
 }
 #include "src/insert/input.h"
 
-static void write_at(int fd, const unsigned char *p, U n, U at) {
+static U write_at(int fd, const unsigned char *p, U n, U at) {
+    U calls = 0;
     while (n) {
+        ++calls;
         ssize_t k = pwrite(fd,p,n,at);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) _exit(7);
@@ -77,7 +80,10 @@ static void write_at(int fd, const unsigned char *p, U n, U at) {
         n -= k;
         at += k;
     }
+    return calls;
 }
+
+#include "src/update/io.h"
 
 static ssize_t wal_input(unsigned char *p) {
     U n = length-consumed;
@@ -329,10 +335,17 @@ static void log_edit(U delta_crc) {
 #endif
     if (mode == 6) {
         memcpy(wire-RECORD,h,RECORD);
-        write_at(active->fd,wire-RECORD,RECORD+length,active->log_bytes);
+        times.wal_calls = write_at(active->fd,wire-RECORD,RECORD+length,active->log_bytes);
+        times.combined_ns = wal_clock()-t;
+    } else if (elastic && mode == 7) {
+        times.wal_calls = append_update(active->fd,active->log_bytes,h);
+        times.combined_ns = wal_clock()-t;
     } else {
-        write_at(active->fd,h,RECORD,active->log_bytes);
-        write_at(active->fd,wire,length,active->log_bytes+RECORD);
+        times.wal_calls = write_at(active->fd,h,RECORD,active->log_bytes);
+        U middle = wal_clock();
+        times.header_ns = middle-t;
+        times.wal_calls += write_at(active->fd,wire,length,active->log_bytes+RECORD);
+        times.payload_ns = wal_clock()-middle;
     }
     active->log_bytes += RECORD+length;
     U written = wal_clock();
@@ -384,6 +397,7 @@ static U wal_end(U rows, U height) {
     U rd = ok ? io.ri_diskio_bytesread-initial_io.ri_diskio_bytesread : 0;
     U wr = ok ? io.ri_diskio_byteswritten-initial_io.ri_diskio_byteswritten : 0;
     fprintf(stderr,"{\"mode\":%llu,\"rows\":%llu,\"levels\":%llu,\"start\":%llu,\"ns\":%llu,"
+            "\"header_ns\":%llu,\"payload_ns\":%llu,\"combined_ns\":%llu,\"wal_calls\":%llu,"
             "\"setup_ns\":%llu,\"open_ns\":%llu,\"stat_ns\":%llu,\"copy_ns\":%llu,\"close_ns\":%llu,"
             "\"cpu_ns\":%llu,\"input_ns\":%llu,\"read_ns\":%llu,\"max_read_ns\":%llu,"
             "\"preads\":%llu,\"reads\":%llu,\"append_ns\":%llu,\"sync_ns\":%llu,"
@@ -393,6 +407,7 @@ static U wal_end(U rows, U height) {
             "\"evictions\":%llu,\"bypass\":%llu,\"parallel\":%llu,"
             "\"read_at\":%llu,\"read_pos\":%llu,\"read_bytes\":%llu,"
             "\"io_ok\":%llu,\"disk_read\":%llu,\"disk_write\":%llu,\"deferred\":%llu}\n",mode,rows,height,times.start,stop-times.start,
+            times.header_ns,times.payload_ns,times.combined_ns,times.wal_calls,
             times.setup,times.opening,times.stat,times.copying,times.closing,
             cpu,times.input,times.fetch,times.longest,times.calls,reads,times.append,times.sync,
             times.join,times.launch,size-physical_start,mode>=6 && mode<=8 ? length+RECORD : 0,
@@ -492,6 +507,7 @@ U bk_wal_next(void) {
         U checked = wal_clock();
         length = st.st_size;
         if (elastic && mode == 6) insert_input(f,wire,length);
+        else if (elastic && mode == 7) update_input(f,wire,length);
         else read_at(f,wire,length,0);
         U copied = wal_clock();
         if (close(f)) exit(7);

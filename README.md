@@ -581,6 +581,12 @@ py=.work/layout312/bin/python
 - `wal-elastic` の挿入は [batch の読み取り専用マップ](bulk/src/insert/input.h)から専用領域にコピーします。命令を送る前に入力を完成させ、応答までは同じファイルを変更・切り詰めないでください。マップの途中で切り詰めるとプロセスが異常終了するおそれがあります。更新・削除は従来の pread を使います。
 - [比較と再実行手順](../naxus-docs/development/dbms/ingest.md)の `baseline` は 6243fed に[同じ計時](bulk/ingest-timing.patch)を加えた比較元と、pread を使う中間版を作ります。[再生試験](bulk/check_ingest.py)は baseline と現行版の両方が必要です。
 
+### 更新の葉と WAL 追記
+
+[更新の実装](bulk/src/update/update-tree.nx)は回収可能な表の葉をコピーし、変更する行の参照を置換します。[更新専用の入出力](bulk/src/update/io.h)では `wal-elastic` で入力を読み取り専用マップからコピーし、WAL ヘッダーと本文を一括追記して取引ごとに同期します。挿入と同じく応答まで batch を変更・切り詰めないでください。マップ中の切り詰めは異常終了の原因になります。
+
+[実測と手順](../naxus-docs/development/dbms/update.md)・[測定コード](bulk/update_probe.py)・[保存結果の照合](bulk/check_update_state.py)・[新旧の WAL 再生](bulk/check_update.py)。比較元は 6243fed と a3d45ef です。先に `bulk/build.py .work/sdk` と `bulk/update_probe.py controls` を実行します。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
