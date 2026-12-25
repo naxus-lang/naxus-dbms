@@ -84,6 +84,8 @@ static U write_at(int fd, const unsigned char *p, U n, U at) {
 }
 
 #include "src/update/io.h"
+#include "src/delete/io.h"
+#include "wal-reserve.h"
 
 static ssize_t wal_input(unsigned char *p) {
     U n = length-consumed;
@@ -176,14 +178,17 @@ static void *write_cut(void *arg) {
     U published = wal_clock();
     if (ftruncate(g->fd,0) || syncfd(g->fd)) _exit(8);
     boundary("wal-reset");
+    Reservation reserve = reserve_log(g->fd);
+    boundary("wal-reserved");
     U end = wal_clock();
     fprintf(stderr,"{\"cut\":%llu,\"bytes\":%llu,\"start\":%llu,\"end\":%llu,"
             "\"write_ns\":%llu,\"sync_ns\":%llu,\"publish_ns\":%llu,\"reset_ns\":%llu,"
             "\"chunks\":%llu,\"largest\":%llu,\"sleep_ns\":%llu,\"head_bytes\":%llu,"
+            "\"reserve_bytes\":%llu,\"reserve_errno\":%llu,\"reserve_ns\":%llu,"
             "\"max_write_ns\":%llu,\"write_at\":%llu,\"write_pos\":%llu,\"write_bytes\":%llu}\n",
             g->cut,g->length,t,end,written-t,synced-written,published-synced,end-published,
             p.calls,p.largest,p.slept,g->manifest ? g->manifest_bytes : (U)HEAD,
-            p.longest,p.at,p.pos,p.bytes);
+            reserve.bytes,reserve.error,reserve.ns,p.longest,p.at,p.pos,p.bytes);
     atomic_store(&worker_done,1);
     return NULL;
 }
@@ -230,6 +235,12 @@ static U open_log(Generation *g, int d, const char *name) {
     g->bytes = malloc(arena_limit);
     if (!g->bytes) exit(7);
     g->log_bytes = st.st_size;
+    if (!g->log_bytes && reserve_bytes) {
+        Reservation r = reserve_log(g->fd);
+        initial_reserve += r.bytes;
+        initial_errors += r.error != 0;
+        ++initial_attempts;
+    }
     if (g->log_bytes < RECORD) return UINT64_MAX;
     unsigned char h[RECORD];
     read_at(g->fd,h,RECORD,0);
@@ -240,6 +251,8 @@ U bk_wal_open(U reuse) {
     managed_wal = !!reuse;
     compact_wal = reuse>=2;
     elastic = reuse==3;
+    initial_reserve = initial_errors = initial_attempts = 0;
+    reserve_bytes = elastic ? setting("NX_WAL_RESERVE_MIB",0,32)*CHUNK : 0;
     arena_limit = elastic ? ARENA+HIGH_WATER-CUT : ARENA;
     replay_start = wal_clock();
     dir = open(".",O_RDONLY|O_DIRECTORY);
@@ -339,6 +352,9 @@ static void log_edit(U delta_crc) {
         times.combined_ns = wal_clock()-t;
     } else if (elastic && mode == 7) {
         times.wal_calls = append_update(active->fd,active->log_bytes,h);
+        times.combined_ns = wal_clock()-t;
+    } else if (elastic && mode == 8) {
+        times.wal_calls = append_delete(active->fd,active->log_bytes,h);
         times.combined_ns = wal_clock()-t;
     } else {
         times.wal_calls = write_at(active->fd,h,RECORD,active->log_bytes);
@@ -461,8 +477,9 @@ U bk_wal_next(void) {
             }
             recovering = 0;
             fprintf(stderr,"{\"ready\":%llu,\"replayed\":%llu,\"size\":%llu,\"seq\":%llu,"
+                    "\"reserve_target\":%llu,\"reserved\":%llu,\"attempts\":%llu,\"errors\":%llu,"
                     "\"cache_bytes\":%llu,\"chunk_bytes\":%llu,\"rate\":%llu}\n",
-                    wal_clock()-replay_start,replayed,size,seq,cache_budget,chunk_bytes,rate);
+                    wal_clock()-replay_start,replayed,size,seq,reserve_bytes,initial_reserve,initial_attempts,initial_errors,cache_budget,chunk_bytes,rate);
             reset_command();
         }
         unsigned char cmd;

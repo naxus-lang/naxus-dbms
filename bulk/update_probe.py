@@ -42,7 +42,9 @@ def verify(d):
         return
     for x in d["samples"]:
         check(sum(x[k+"_ns"] for k in ("setup","open","stat","copy","close"))==x["input_ns"],x)
-        combined = x["op"]=="insert" or (d["variant"]=="new" and x["op"]=="update")
+        # Binaries with allocation diagnostics also join delete records.
+        combined = x["op"]=="insert" or (d["variant"]=="new" and
+                     (x["op"]=="update" or "reserve_target" in d["settings"]))
         check(x["wal_calls"] >= (1 if combined else 2),x)
         check((x["header_ns"]==x["payload_ns"]==0) if combined else x["combined_ns"]==0,x)
         check(x["header_ns"]+x["payload_ns"]+x["combined_ns"]<=x["append_ns"],x)

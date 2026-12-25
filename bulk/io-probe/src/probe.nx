@@ -1,0 +1,5 @@
+extern "C" function probe_begin(): u64;
+extern "C" function probe_start(i: u64): void;
+extern "C" function probe_write(): void;
+extern "C" function probe_sync(): void;
+extern "C" function probe_finish(): void;

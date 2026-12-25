@@ -30,11 +30,13 @@ def baseline(sdk,revision=PRIOR,destination=OLD_EXE):
         (root/"out/release/kv-bulk").replace(destination)
 
 
-def native_trial(n,run,engine,workload,*,service=None,binary=None,repack=None,observe=None):
+def native_trial(n,run,engine,workload,*,service=None,binary=None,repack=None,observe=None,reserve_mib=0):
     old = engine=="prior"
     command = service or ("wal" if old else "wal-reuse")
     exe = binary or (OLD_EXE if old else EXE)
     env = {k:v for k,v in os.environ.items() if not k.startswith(("NX_WAL_","NX_INDEX_"))}
+    if reserve_mib:
+        env["NX_WAL_RESERVE_MIB"] = str(reserve_mib)
     if engine=="serial":
         env["NX_WAL_SERIAL"] = "1"
     if engine in ("unpaced","whole"):

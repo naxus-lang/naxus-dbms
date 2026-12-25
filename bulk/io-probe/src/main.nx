@@ -1,0 +1,15 @@
+import { probe_begin, probe_start, probe_write, probe_sync, probe_finish } from './probe.nx';
+class App {
+  loop(): int {
+    let count = int(probe_begin());
+    for (let i = 0; i < count; i = i + 1) {
+      probe_start(u64(i));
+      probe_write();
+      probe_sync();
+    }
+    probe_finish();
+    return 0;
+  }
+
+  run() { return double(this.loop()); }
+}

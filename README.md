@@ -587,6 +587,12 @@ py=.work/layout312/bin/python
 
 [実測と手順](../naxus-docs/development/dbms/update.md)・[測定コード](bulk/update_probe.py)・[保存結果の照合](bulk/check_update_state.py)・[新旧の WAL 再生](bulk/check_update.py)。比較元は 6243fed と a3d45ef です。先に `bulk/build.py .work/sdk` と `bulk/update_probe.py controls` を実行します。
 
+## 削除の WAL と事前確保
+
+wal-elastic の削除は [専用の追記処理](bulk/src/delete/io.h) でヘッダーと本文を一緒に書きます。同期は取引ごとに行います。macOS の [物理領域の事前確保](bulk/wal-reserve.h) は既定で無効です。`NX_WAL_RESERVE_MIB=8` で空の WAL 1 本につき 8 MiB を要求します。指定範囲は 0〜32 です。
+
+[実測と手順](../naxus-docs/development/dbms/reserve.md)・[3 条件の比較](bulk/reserve_probe.py)・[再生と異常停止](bulk/check_reserve.py)・[共通の入出力処理を使った比較](bulk/io-probe/measure.py)。旧版のビルドには 0b93e04 の履歴が必要です。
+
 ## DBMS 性能比較基盤
 
 リポジトリ直下で `sh benchmarks/lab.sh all` を実行すると、更新、再起動後の照合、集計、DB 内部時間の測定を行い、JSON と Markdown を `benchmarks/out/` に保存します。測定用の依存は `benchmarks/` にまとめ、技術調査用の `probes/` と分けています。
