@@ -1024,6 +1024,12 @@ python3 -B research/probes/disk/reuse.py
 
 位置指定の読み書きには [Python の試験用実装](research/probes/disk/layout.py)を使います。時間には Python の処理が含まれます。バイト数は `pread` と `pwrite` の転送量です。主キー索引はメモリ上に置き、OS キャッシュの破棄や永続化の同期は行いません。結果は `research/probes/disk/out/` の `disk.csv`、`summary.csv`、`reuse.csv` に出力します。
 
+## Metal での結合順序探索と実行（M29.8）
+
+macOS arm64 で `sh research/probes/query/run.sh` を実行します。[研究用の試験](research/probes/query/probe.mm)は、合成列を使って 4〜11 表の結合、単純検索、絞り込み、集計を比較します。CPU 動的計画法・並列全探索と Metal 全探索を[独立に検算](tests/research/check_query.py)します。製品の永続表には接続しません。
+
+先頭に表示する一時ディレクトリに試行別 CSV と中央値（µs）を保存します。標準実行は Metal 必須で、続いて予算制限と CPU 単独を検査します。引数 `auto` はデバイス取得不能時に CPU へ切り替え、`cpu` は Metal を初期化しません。
+
 ## Apple Silicon での GPU 予備試験
 
 Metal デバイスを利用できる macOS arm64 で実行します。合成データだけを使用します。
