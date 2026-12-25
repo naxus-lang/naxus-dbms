@@ -4,6 +4,18 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.2〜4 の統合版
+
+現行の入口は [bulk](bulk/src/main.nx) です。[統合結果と回帰試験](../naxus-docs/development/dbms/integration.md) に実行手順と制約をまとめました。旧試作の `transactions` とは保存形式が異なります。
+
+DB 専用ディレクトリで `kv-bulk load-reuse` に昇順のバイナリ COPY を渡してから以下を実行します。数値は符号なしビッグエンディアン、ブロックは 4 バイトの長さとそのバイト数の本体です。標準エラーの JSON から `ready` のある行を読み、`token` と `seq` を 64 ビット整数として保持します。
+
+- [tx-view](bulk/src/view/session.h) は標準入力の 1 バイトの指示を EOF まで受けます。3 は全件、4 は続く COPY ブロックの各行を下限・上限とする両端を含む範囲です。点検索では両端を同じキーにします。指示ごとに標準出力へ COPY を返します。
+- [tx-apply と tx-commit](bulk/src/transaction/group.h) は `token` と `seq` 各 8 バイト、取引ブロック 1 個、EOF を受けます。取引本体は操作数 4 バイト（1〜64）と、各操作の番号 1 バイトおよび COPY ブロックです。6 は挿入、7 は更新、8 は削除（空の値）です。取引本体は最大 64 MiB + 21 バイトです。前者は全体を排他し、後者は並行準備後に再照合します。
+- [tx-replace-if](bulk/src/compare/value.h) は期待行と更新行の COPY ブロック各 1 個と EOF を受けます。両方とも同じキーの 1 行に限ります。
+
+更新成功時は標準エラーに `committed` と `token` を出力し、終了値 0 を返します。9 はロック競合、10 は世代または値の不一致、4 は比較対象の不在、11 は更新・削除対象の不在、5 は重複です。応答喪失時は再読込して反映を確認します。[実行例と障害試験](bulk/check_transactions.py)および[性能回帰](bulk/check_performance.py)を参照してください。
+
 ## M29.1.2 キーと値の変換
 
 [変換処理](codec/src/kv-copy.nx)を Native で実装しました。比較相手が同じ入力を独立に生成できるように、PostgreSQL のバイナリ COPY のうち、キーと値がともに `bytea` の 2 列を扱います。製品用のディスク形式は未決定です。[PostgreSQL との違いと試験結果](../naxus-docs/development/dbms/kv-copy.md)を参照してください。

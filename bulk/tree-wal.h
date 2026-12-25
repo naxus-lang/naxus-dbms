@@ -287,7 +287,14 @@ static U open_log(Generation *g, int d, const char *name) {
     return unpack(h+16,8);
 }
 
+#include "src/view/session.h"
+#include "src/compare/value.h"
+
 U bk_wal_open(U reuse) {
+    if (reuse>=TX_VIEW) {
+        session = reuse;
+        reuse = 3;
+    }
     managed_wal = !!reuse;
     compact_wal = reuse>=2;
     elastic = reuse==3;
@@ -309,7 +316,8 @@ U bk_wal_open(U reuse) {
     if (managed_wal) {
         if (!recycling || unpack(footer_bytes+4,4)!=3 ||
             unpack(footer_bytes+48,4)!=crc32(0,footer_bytes,48)) return 2;
-        if (pinned || flock(store,LOCK_EX|LOCK_NB)) return 9;
+        if (pinned && !session) return 9;
+        if (flock(store,(pinned ? LOCK_SH : LOCK_EX)|LOCK_NB)) return 9;
         if (durable_seq && !has_log()) return 2;
         seq = durable_seq;
     } else {
@@ -340,6 +348,9 @@ static const char *record_type(void) {
     return managed_wal ? "NWR3" : "NWL1";
 }
 
+static void log_edit(U delta_crc);
+#include "src/transaction/group.h"
+
 static U next_record(void) {
     unsigned char h[RECORD];
     while (active->log_bytes-log_pos >= RECORD) {
@@ -350,7 +361,8 @@ static U next_record(void) {
         length = unpack(h+32,4);
         expected_crc = unpack(h+40,4);
         if (memcmp(h,record_type(),4) || unpack(h+44,4) != crc32(0,h,44) ||
-            unpack(h+8,8) != token || mode < 6 || mode > 8 || length > WIRE ||
+            unpack(h+8,8) != token ||
+            ((mode < 6 || mode > 8) && !(elastic && (mode==TX_GROUP || mode==TX_APPEND))) || length > WIRE ||
             length < 21 || expected_end <= before || expected_end-before > ARENA ||
             (managed_wal && expected_end-before!=1) ||
             (last_end && last_end != before)) exit(2);
@@ -361,6 +373,12 @@ static U next_record(void) {
         last_end = expected_end;
         if (expected_end <= active->base) continue;
         if (before != position()) exit(2);
+        if (mode==TX_GROUP || mode==TX_APPEND) {
+            group = malloc(length);
+            if (!group) exit(7);
+            memcpy(group,wire,length);
+            return begin_group(mode,length);
+        }
         return mode;
     }
     // Discard a torn last record or an already-published generation.
@@ -430,8 +448,9 @@ static U wal_end(U rows, U height) {
         U crc = crc32(allocation_crc,active->bytes+staged_start,(uInt)times.staged);
         if (managed_wal) {
             committed = size;
-            if (++seq==0) return 6;
             crc = crc32(crc,footer_bytes,FOOT);
+            if (group_mode) return finish_operation(crc);
+            if (++seq==0) return 6;
         }
         if (recovering) {
             if (position() != expected_end || crc != expected_crc) return 2;
@@ -454,6 +473,10 @@ static U wal_end(U rows, U height) {
             checkpoint();
             if (serial_write) join_cut();
         }
+    } else if (comparing) {
+        comparing = 0;
+        if (!rows) return 4;
+        return different || compared!=expected_bytes ? 10 : 0;
     } else if (fflush(stdout)) return 7;
     U stop = wal_clock(), cpu = wal_cpu()-times.cpu;
     struct rusage_info_v2 io;
@@ -501,6 +524,7 @@ static void reset_command(void) {
 U bk_wal_next(void) {
     for (;;) {
         reset_command();
+        if (group_left) return group_next();
         if (recovering) {
             if (next_record()) return mode;
             if (!second && other(active)->log_bytes) {
@@ -519,19 +543,25 @@ U bk_wal_next(void) {
                 continue;
             }
             if (active->log_bytes && syncfd(active->fd)) exit(7);
-            if (active->length+generation_folded >= CUT || active->log_bytes >= CUT) {
+            if (session || recovered_group || active->length+generation_folded >= CUT || active->log_bytes >= CUT) {
                 checkpoint();
                 join_cut();
             }
             recovering = 0;
-            fprintf(stderr,"{\"ready\":%llu,\"replayed\":%llu,\"size\":%llu,\"seq\":%llu,"
+            if (session) start_session();
+            fprintf(stderr,"{\"ready\":%llu,\"token\":%llu,\"replayed\":%llu,\"size\":%llu,\"seq\":%llu,"
                     "\"sync_policy\":%llu,\"reserve_target\":%llu,\"reserved\":%llu,\"attempts\":%llu,\"errors\":%llu,"
                     "\"cache_bytes\":%llu,\"chunk_bytes\":%llu,\"rate\":%llu}\n",
-                    wal_clock()-replay_start,replayed,size,seq,sync_policy,reserve_bytes,initial_reserve,initial_attempts,initial_errors,cache_budget,chunk_bytes,rate);
+                    wal_clock()-replay_start,token,replayed,size,seq,sync_policy,reserve_bytes,initial_reserve,initial_attempts,initial_errors,cache_budget,chunk_bytes,rate);
             reset_command();
         }
         unsigned char cmd;
-        ssize_t k = read(STDIN_FILENO,&cmd,1);
+        if (session && !session_done) {
+            times.start = wal_clock();
+            times.cpu = wal_cpu();
+            if (session_next()) return mode;
+        }
+        ssize_t k = session ? 0 : read(STDIN_FILENO,&cmd,1);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0) exit(7);
         if (!k) {

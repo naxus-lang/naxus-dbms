@@ -649,6 +649,7 @@ U bk_read(U s, U offset, U bytes) {
 }
 #include "wal-points.h"
 void bk_out(U s, U at, U n) {
+    if (comparing) { compare_output(ptr(s,at,n),n); return; }
     if (queued) flush_points();
     if (fwrite(ptr(s,at,n),1,n,stdout) != n) exit(7);
 }

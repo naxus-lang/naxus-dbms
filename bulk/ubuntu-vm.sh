@@ -81,7 +81,7 @@ case "${1:-}" in
     remote 'mkdir -p codec; cat >codec/check.py' <../codec/check.py
     ;;
   test)
-    remote 'set -e; cd bulk; for t in bulk edits managed compact linux; do python3 -B check_$t.py; done'
+    remote 'set -e; cd bulk; for t in bulk edits managed compact linux transactions; do python3 -B check_$t.py; done'
     ;;
   measure)
     remote 'cd bulk && PATH=$HOME/pg19/bin:$PATH python3 -Bu platform_probe.py measure'
