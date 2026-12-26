@@ -539,9 +539,12 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     MARK(prepared);
     boundary("head");
 #if defined(NX_SQL) && defined(NX_FAULTS)
-    // At this instant the complete NWR5, suffix and both heads coexist.
-    const char *gate=getenv("NX_PREVIEW_PEAK");
-    if (branch_peer>=0 && gate) {
+    // After WAL and data sync, before replacing the head. A private file
+    // may commit several times before the generation under test.
+    const char *gate=getenv(branch_peer>=0 ? "NX_PREVIEW_PEAK" : "NX_SQL_PEAK");
+    const char *at=getenv("NX_SQL_PEAK_SEQ");
+    if (gate && (!at || (map && bytes>=PREFIX+8 && map[3]=='3' &&
+                         unpack(map+PREFIX,8)==strtoull(at,NULL,10)))) {
         int f=open(gate,O_CREAT|O_EXCL|O_WRONLY,0600);
         if (f<0 || dprintf(f,"%d %d\n",getpid(),getppid())<0 || close(f)) _exit(7);
         for (int i=0;!access(gate,F_OK);++i) {
