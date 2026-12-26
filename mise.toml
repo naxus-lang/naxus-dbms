@@ -22,6 +22,11 @@ depends = ["build-sql"]
 run = '''
 set -eu
 py=.work/layout312/bin/python
+"$py" -B -m tests.unit.check_sql_tokens
+"$py" -B -m tests.server.check_sql_access
+"$py" -B -m tests.server.check_sql_compat
+"$py" -B -m tests.recovery.check_sql_interrupt .work/sdk
+"$py" -B -m tests.recovery.check_sql_preview_interrupt .work/sdk
 "$py" -B -m tests.concurrency.check_sql_branch .work/sdk
 "$py" -B -m tests.server.check_sql_preview .work/sdk
 "$py" -B -m tests.server.check_sql_compare .work/sdk

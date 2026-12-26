@@ -1,5 +1,6 @@
 """Run with the original M29.9.3 executable as the first argument."""
 from pathlib import Path
+import json
 import os
 import sys
 from tempfile import TemporaryDirectory
@@ -44,7 +45,28 @@ def migrate(exe, old, tmp):
         client.cli('drop table stock',ADMIN,1,3)
         client.cli('update stock set score=9 where id=2',WRITE,version=3)
         assert target.cli('select id from stock where score=9')['rows']==[[2]]
+        generation=target.cli(r'\dt')['generation']
+        # A migrated table must update the new index atomically across restarts.
+        script=tmp/'edit.sql'
+        script.write_text('update stock set score=11 where id=2;insert into stock values(3,1,11)')
+        command=[*target.args,'--json','--single-transaction','-f',script]
+        failed=json.loads(run(command,WRITE,1).stdout.splitlines()[-1])
+        assert failed['error']['code']=='DUPLICATE_KEY' and failed['confirmedCommits']==0
+    with target.serve():
+        assert target.cli(r'\dt')['generation']==generation
+        assert target.cli('select id from stock where score=9')['rows']==[[2]]
+        assert not target.cli('select id from stock where score=11')['rows']
+        script.write_text('update stock set score=11 where id=2;insert into stock values(3,3,11)')
+        commit=json.loads(run(command,WRITE).stdout.splitlines()[-1])
+        assert commit['confirmedCommits']==1 and commit['before']==generation
+        assert commit['generation']==generation | dict(seq=str(int(generation['seq'])+1))
+    with target.serve():
+        rows=target.cli('select id from stock where score=11')
+        assert rows['indexId']==1 and sorted(rows['rows'])==[[2],[3]]
+        assert rows['generation']==commit['generation']
+        assert not target.cli('select id from stock where score=9')['rows']
         target.cli('delete from stock',WRITE)
+    assert contents(source.path)==original
     with source.serve():
         assert source.cli('select * from stock',version=3)['rows']==[[None,1],[9,2]]
 

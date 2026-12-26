@@ -4,6 +4,12 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.9.7 SQL の権限・中断・復旧・互換性
+
+`mise run test-sql` で通常実行と隔離実行の権限、取引失敗、応答喪失、再起動を検査します。障害注入には専用の一時ビルドと DB を使います。旧版の実行ファイルを使う双方向接続と形式移行を含む[全回帰の再現手順](../naxus-docs/development/dbms/sql.md#m2997-権限中断復旧互換性)は別途記載しています。
+
+確定し得る要求の送信後に応答が失われた場合は `OUTCOME_UNKNOWN` です。自動再送せず、新しい接続で世代・定義・行を照合します。隔離実行での結果不明は隔離側の確定に限ります。
+
 ## M29.9.6.4 隔離領域の容量・実行期限・回収
 
 隔離実行の既定上限は一時ファイルの合計64 MiB、実行時間5分です。WAL と公開情報の置換中の一時ファイルも含みます。次の例では上限を8 MiB、10秒に下げます。
@@ -57,6 +63,11 @@ SQL 版は記事例と kv-bulk を含めず、既存の多段索引と WAL を�
 ```sh
 py=.work/layout312/bin/python
 "$py" -B -m tools.build.sql .work/sdk
+"$py" -B -m tests.unit.check_sql_tokens
+"$py" -B -m tests.server.check_sql_access
+"$py" -B -m tests.server.check_sql_compat
+"$py" -B -m tests.recovery.check_sql_interrupt .work/sdk
+"$py" -B -m tests.recovery.check_sql_preview_interrupt .work/sdk
 "$py" -B -m tests.concurrency.check_sql_branch .work/sdk
 "$py" -B -m tests.server.check_sql_preview .work/sdk
 "$py" -B -m tests.server.check_sql_compare .work/sdk
