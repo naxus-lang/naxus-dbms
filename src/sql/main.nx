@@ -1,14 +1,58 @@
 import { Process } from '@naxus/process/process';
 import { Select } from './select/select.nx';
-import { sql_start, sql_next, sql_finish } from './io.nx';
+import { TableSelect } from './select/table-select.nx';
+import { Store } from './storage/store.nx';
+import { Catalog } from './catalog/catalog.nx';
+import { CreateTable } from './create-table/create-table.nx';
+import { Insert } from './insert/insert.nx';
+import { Inspect } from './inspect/inspect.nx';
+import { sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_publish, sql_release, sql_serve } from './io.nx';
 
 class App {
-  constructor(private query: Select, private process: Process) {}
+  constructor(private query: Select, private process: Process, private store: Store,
+              private catalog: Catalog, private create: CreateTable, private insert: Insert,
+              private tableSelect: TableSelect, private inspect: Inspect) {}
+
+  execute(): int {
+    if (sql_access() < u64(1)) { return 16; }
+    if (sql_version() == u64(1)) { return this.query.execute(); }
+    let kind = int(sql_token());
+    if (kind == 263) {
+      if (sql_access() < u64(3)) { return 16; }
+      sql_advance();
+      return this.create.execute();
+    }
+    if (kind == 265) {
+      if (sql_access() < u64(2)) { return 16; }
+      sql_advance();
+      return this.insert.execute();
+    }
+    if (kind == 274) { return this.inspect.execute(true); }
+    if (kind == 275) {
+      sql_advance();
+      return this.inspect.execute(false);
+    }
+    if (kind == 256) {
+      let next = int(sql_peek());
+      if (next == 42) { sql_advance(); return this.tableSelect.execute(); }
+      if (next == 258) { sql_advance(); return this.tableSelect.execute(); }
+    }
+    return this.query.execute();
+  }
+
   run(): double {
     let mode = int(sql_start(u64(this.process.args().length())));
-    if (mode != 2) { return double(mode); }
+    if (mode < 100) { return double(mode); }
+    if (mode == 100) {
+      if (this.store.start(1) != 0) { return 1.0; }
+    }
+    let opened = this.catalog.reopen();
+    if (opened != 0) { return double(int(sql_start_error(u64(opened)))); }
+    if (sql_release() != u64(0)) { return 1.0; }
+    if (mode == 100) { return double(int(sql_publish())); }
+    if (sql_serve() != u64(0)) { return 1.0; }
     for (; sql_next() == u64(1); ) {
-      sql_finish(u64(this.query.execute()));
+      sql_finish(u64(this.execute()));
     }
     return 0.0;
   }

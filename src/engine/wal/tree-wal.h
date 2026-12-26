@@ -329,13 +329,18 @@ U bk_wal_open(U reuse) {
     if (flock(dir,LOCK_EX|LOCK_NB)) return errno == EWOULDBLOCK ? 9 : 7;
     int err = snapshot(1);
     if (err) return err;
+#ifdef NX_SQL
+    if (article_index || pair_fd>=0) return 2;
+#else
     if (channel>=0 && (!article_index || pair_fd>=0)) return 2;
+#endif
     if (managed_wal) {
         if (article_index && session!=TX_VIEW && !(session==TX_APPLY && article_input)) return 2;
         if (!recycling || unpack(footer_bytes+4,4)!=3 ||
             unpack(footer_bytes+48,4)!=crc32(0,footer_bytes,48)) return 2;
         if (pinned && !session) return 9;
-        if (flock(store,(pinned ? LOCK_SH : LOCK_EX)|LOCK_NB)) return 9;
+        if (flock(store,(pinned ? LOCK_SH : LOCK_EX)|LOCK_NB))
+            return errno==EWOULDBLOCK ? 9 : 7;
         if ((durable_seq || pair_damaged) && !has_log()) return 2;
         seq = durable_seq;
     } else {
@@ -536,6 +541,9 @@ U bk_wal_next(void) {
             }
             recovering = 0;
             if (session) start_session();
+#ifdef NX_SQL
+            sql_storage_ready(token,seq);
+#endif
             fprintf(stderr,"{\"ready\":%llu,\"token\":%llu,\"replayed\":%llu,\"size\":%llu,\"seq\":%llu,"
                     "\"sync_policy\":%llu,\"reserve_target\":%llu,\"reserved\":%llu,\"attempts\":%llu,\"errors\":%llu,"
                     "\"cache_bytes\":%llu,\"chunk_bytes\":%llu,\"rate\":%llu}\n",

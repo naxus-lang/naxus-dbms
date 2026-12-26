@@ -1,0 +1,15 @@
+// No secondary directory or domain-specific predicates on the SQL tree.
+// Reject unexpected requests for specialized operations.
+class RowPolicy {
+  constructor() {}
+  active(): boolean { return false; }
+  indexed(): boolean { return false; }
+  key(slot: int, at: int): boolean { return false; }
+  inputRow(bytes: int): boolean { return false; }
+  plan(): int { return -1; }
+  publicSlot(s: int, h: int, n: int, i: int): int { return -1; }
+  firstPublic(s: int, h: int, n: int, i: int): int { return -1; }
+  accepts(tag: int): boolean { return false; }
+  collect(s: int, at: int, size: int): int { return -1; }
+  emit(visited: int, bodies: int): void {}
+}

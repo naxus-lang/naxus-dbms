@@ -1,9 +1,9 @@
-import { Article } from '../../../examples/articles/article.nx';
+import { RowPolicy } from '../adapter/row-policy.nx';
 import { Buffers } from '../storage/buffers.nx';
 import { bk_reuse, bk_read, bk_size, bk_point, bk_out, bk_end, bk_take } from '../../platform/common/io-ffi.nx';
 
 class TreeReader {
-  constructor(private article: Article, private buf: Buffers) {}
+  constructor(private policy: RowPolicy, private buf: Buffers) {}
 
   // Each slot points to one COPY tuple (leaf) or a minimum key + extent (branch).
   record(s: int, end: int, at: int, n: int): int {
@@ -100,13 +100,13 @@ class TreeReader {
     let count = 0;
     let directory = stats[3] == 1;
     if (directory) {
-      begin = this.article.firstPublic(s, level, n, begin);
+      begin = this.policy.firstPublic(s, level, n, begin);
       if (begin < 0) { return -1; }
     }
     for (let j = begin; j < n; j = j + 1) {
       let i = j;
       if (directory) {
-        i = this.article.publicSlot(s, level, n, j);
+        i = this.policy.publicSlot(s, level, n, j);
         if (i < 0) { return -1; }
         if (i == n) { return count; }
       }
@@ -130,12 +130,12 @@ class TreeReader {
           if (stats[2] >= 0) {
             let fetch = true;
             if (stats[5] == 1) {
-              fetch = this.article.accepts(this.buf.get(s, key + 17 + len, 1));
+              fetch = this.policy.accepts(this.buf.get(s, key + 17 + len, 1));
             }
             if (fetch) {
               if (int(bk_read(u64(36), u64(offset), u64(size + 4))) != 1) { return -1; }
               stats[4] = stats[4] + 1;
-              let matched = this.article.collect(s, key, size);
+              let matched = this.policy.collect(s, key, size);
               if (matched < 0) { return -1; }
               stats[2] = stats[2] + matched;
             }
@@ -165,7 +165,7 @@ class TreeReader {
         if (child > this.buf.limit(pos) - size) { return -1; }
         let visit = true;
         if (directory) {
-          visit = this.article.accepts(this.buf.get(s, key + 13 + len, 1));
+          visit = this.policy.accepts(this.buf.get(s, key + 13 + len, 1));
         }
         if (visit) {
           let rows = this.walk(level - 1, child, size, key, lower, upper, stats);
@@ -278,12 +278,12 @@ class TreeReader {
     stats.add(0);
     let width = 0;
     if (mode == 5) {
-      width = this.article.plan();
+      width = this.policy.plan();
       if (width < 0) { return 2.0; }
       stats[2] = 0;
       // Only the forced scan bypasses predicate metadata for verification.
       if (this.buf.get(0, 0, 1) != 1) {
-        if (this.article.indexed()) { stats[5] = 1; }
+        if (this.policy.indexed()) { stats[5] = 1; }
       }
       if (width == 5) {
         stats[3] = 1;
@@ -323,7 +323,7 @@ class TreeReader {
     }
     if (mode == 5) {
       this.buf.emitHeader();
-      this.article.emit(total, stats[4]);
+      this.policy.emit(total, stats[4]);
       total = stats[2];
     }
     this.buf.put(2, 0, 2, 65535);

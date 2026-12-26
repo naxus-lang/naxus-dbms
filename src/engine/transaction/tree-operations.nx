@@ -1,0 +1,32 @@
+import { InsertTree } from '../insert/insert-tree.nx';
+import { UpdateTree } from '../update/update-tree.nx';
+import { DeleteTree } from '../delete/delete-tree.nx';
+import { TreeReader } from '../select/tree-reader.nx';
+import { bk_wal_open, bk_wal_next } from '../../platform/common/io-ffi.nx';
+
+class TreeOperations {
+  constructor(private reader: TreeReader, private insertTree: InsertTree,
+              private updateTree: UpdateTree, private deleteTree: DeleteTree) {}
+  mutate(mode: int): double {
+    if (mode == 6) { return this.insertTree.apply(); }
+    if (mode == 7) { return this.updateTree.apply(); }
+    if (mode == 8) { return this.deleteTree.apply(); }
+    return 2.0;
+  }
+
+  // Both redo and foreground mutations take the same validated tree path.
+  serve(reuse: int): double {
+    let status = int(bk_wal_open(u64(reuse)));
+    if (status != 0) { return double(status); }
+    let mode = int(bk_wal_next());
+    for (; mode > 0; ) {
+      let code = 0.0;
+      if (mode >= 6) { code = this.mutate(mode); }
+      else { code = this.reader.read(mode); }
+      if (code != 0.0) { return code; }
+      mode = int(bk_wal_next());
+    }
+    return 0.0;
+  }
+
+}

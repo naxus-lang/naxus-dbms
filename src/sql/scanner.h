@@ -1,5 +1,8 @@
 // Byte offsets are relative to the original UTF-8 statement.
-enum { SELECT_K=256, NUMBER, IDENT, AS_K, FROM_K, OTHER_SQL, BAD };
+enum { SELECT_K=256, NUMBER, IDENT, AS_K, FROM_K, OTHER_SQL, BAD,
+       CREATE_K, TABLE_K, INSERT_K, INTO_K, VALUES_K, INTEGER_K, PRIMARY_K,
+       KEY_K, NOT_K, NULL_K, WHERE_K, LIST_K, DESCRIBE_K, TOO_LONG };
+static int protocol=2;
 struct scanner {
     const char *s;
     size_t at, start;
@@ -44,10 +47,15 @@ static int lex(struct scanner *p) {
         if (word(p,"select")) return SELECT_K;
         if (word(p,"as")) return AS_K;
         if (word(p,"from")) return FROM_K;
+        if (protocol==2) {
+            const char *words[]={"create","table","insert","into","values","integer",
+                                 "primary","key","not","null","where",NULL};
+            for (int i=0;words[i];++i) if (word(p,words[i])) return CREATE_K+i;
+        }
         const char *other[]={"create","alter","drop","insert","update","delete","explain",
                              "begin","commit","rollback",NULL};
         for (int i=0;other[i];++i) if (word(p,other[i])) return OTHER_SQL;
-        return p->at-p->start<64 ? IDENT : BAD;
+        return p->at-p->start<64 ? IDENT : TOO_LONG;
     }
     if (c=='\'' || c=='"') {
         while (s[p->at]) {
@@ -72,4 +80,31 @@ void sql_advance(void) {
         for (size_t i=0;i<n;++i) labels[label][i]=tolower((unsigned char)scan.s[scan.start+i]);
         labels[label][n]=0;
     }
+}
+
+// Names are interned only for the lifetime of a single request.
+static char names[260][64];
+static unsigned name_count;
+static unsigned intern(const unsigned char *s, size_t n) {
+    if (!n || n>=64 || (!isalpha(s[0]) && s[0]!='_')) return 0;
+    char text[64];
+    for (size_t i=0;i<n;++i) {
+        if (!isalnum(s[i]) && s[i]!='_') return 0;
+        text[i]=(char)tolower(s[i]);
+    }
+    text[n]=0;
+    for (unsigned i=1;i<=name_count;++i) if (!strcmp(text,names[i])) return i;
+    if (name_count+1>=sizeof names/sizeof *names) return 0;
+    strcpy(names[++name_count],text);
+    return name_count;
+}
+uint64_t sql_name(void) {
+    if (scan.kind!=IDENT) return 0;
+    unsigned name=intern((const unsigned char *)scan.s+scan.start,scan.at-scan.start);
+    sql_advance();
+    return name;
+}
+uint64_t sql_peek(void) {
+    struct scanner p=scan;
+    return lex(&p);
 }

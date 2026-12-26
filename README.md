@@ -4,16 +4,23 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
-## M29.9.1 SQL と対話型 CLI
+## M29.9.2 空の SQL DB とユーザー定義表
 
-[SQL の操作と検証](../naxus-docs/development/dbms/sql.md)に起動例と API 形式があります。SQL 版は記事の例を含めずにビルドします。現時点では表を参照しない整数式の SELECT に対応します。
+[SQL の起動例、API v2 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
 
-macOS arm64、固定 SDK、json-c（Homebrew）、照合用 PostgreSQL 19 を使います。json-c の配置を変更する場合は JSON_C_PREFIX を指定します。
+`out/release/naxus-dbms init -d <dir>` でユーザー表0件の DB を作成します。`serve` の読取鍵に加え、変更鍵と管理鍵を別々に設定できます。対話、`-c`、`--json` で CREATE TABLE、単一行 INSERT、SELECT、表の一覧・定義参照が可能です。単一 INTEGER 主キーが必要です。変更結果が不明な場合は終了値2で停止します。自動再送はしません。
+
+SQL 版は記事例と kv-bulk を含めず、既存の多段索引と WAL を共用します。ビルドは macOS arm64、固定 SDK、Xcode コマンドラインツール、Homebrew の json-c を使います。配置は JSON_C_PREFIX で変更できます。比較試験のみ PostgreSQL 19 を使用します。
 
 ```sh
-.work/layout312/bin/python -B -m tools.build.sql .work/sdk
-.work/layout312/bin/python -B -m tests.server.check_sql
+py=.work/layout312/bin/python
+"$py" -B -m tools.build.sql .work/sdk
+"$py" -B -m tests.server.check_sql
+"$py" -B -m tests.server.check_sql_tables
+"$py" -B -m tests.recovery.check_sql_wal .work/sdk
 ```
+
+共有索引の独立検査には、旧版を障害注入用に一時ビルドする `"$py" -B -m tests.concurrency.check_sql_tree .work/sdk` を使用します。
 
 ## M29.7 記事 API と復元
 

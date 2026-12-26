@@ -17,6 +17,12 @@ description = "Build standalone SQL CLI and server"
 run = ".work/layout312/bin/python -B -m tools.build.sql .work/sdk"
 
 [tasks.test-sql]
-description = "Check Native SQL sessions and integer results against PostgreSQL"
+description = "Check SQL sessions, user tables, PostgreSQL results and crash recovery"
 depends = ["build-sql"]
-run = ".work/layout312/bin/python -B -m tests.server.check_sql"
+run = '''
+set -eu
+py=.work/layout312/bin/python
+"$py" -B -m tests.server.check_sql
+"$py" -B -m tests.server.check_sql_tables
+"$py" -B -m tests.recovery.check_sql_wal .work/sdk
+'''

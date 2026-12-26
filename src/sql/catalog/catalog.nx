@@ -1,0 +1,87 @@
+import { Store } from '../storage/store.nx';
+import { sql_token, sql_number, sql_advance, sql_meta, sql_find, sql_schema, sql_last_id, sql_check_definition, sql_check_count, sql_fields, sql_field, sql_flags } from '../io.nx';
+
+class Catalog {
+  constructor(private store: Store) {}
+
+  take(token: int): boolean {
+    if (int(sql_token()) != token) { return false; }
+    sql_advance();
+    return true;
+  }
+
+  end(): int {
+    if (this.take(59)) {
+      if (sql_token() != u64(0)) { return 1; }
+    }
+    if (sql_token() != u64(0)) { return 2; }
+    return 0;
+  }
+
+  // Biased INTEGER values preserve signed order in an unsigned big-endian key.
+  // The two negative sentinel values distinguish syntax from overflow.
+  literal(): int {
+    let minus = this.take(45);
+    if (minus == false) { this.take(43); }
+    if (sql_token() != u64(257)) { return -1; }
+    let magnitude = int(sql_number());
+    if (magnitude > 2147483648) { return -2; }
+    sql_advance();
+    if (minus) { return 2147483648 - magnitude; }
+    if (magnitude > 2147483647) { return -2; }
+    return 2147483648 + magnitude;
+  }
+
+  snapshot(): int {
+    let error = this.store.start(4);
+    if (error != 0) { return error; }
+    return int(sql_meta());
+  }
+
+  reopen(): int {
+    let error = this.snapshot();
+    if (error != 0) { return error; }
+    if (sql_check_count() != u64(0)) { return 6; }
+    for (let id = 1; id <= int(sql_last_id()); id = id + 1) {
+      if (sql_check_definition(u64(id)) != u64(0)) { return 6; }
+      if (this.validate() != 0) { return 6; }
+    }
+    return 0;
+  }
+
+  resolve(name: int): int {
+    if (name == 0) { return 1; }
+    let error = this.snapshot();
+    if (error != 0) { return error; }
+    return int(sql_find(u64(name)));
+  }
+
+  index(name: int): int {
+    for (let i = 0; i < int(sql_fields()); i = i + 1) {
+      if (sql_field(u64(i)) == u64(name)) { return i; }
+    }
+    return -1;
+  }
+
+  validate(): int {
+    let keys = 0;
+    for (let i = 0; i < int(sql_fields()); i = i + 1) {
+      if (this.index(int(sql_field(u64(i)))) != i) { return 6; }
+      if (sql_flags(u64(i)) == u64(2)) { keys = keys + 1; }
+    }
+    if (keys != 1) { return 6; }
+    return 0;
+  }
+
+  open(name: int): int {
+    let status = this.resolve(name);
+    if (status != 0) { return status; }
+    if (sql_schema() != u64(0)) { return 6; }
+    return this.validate();
+  }
+
+  commit(error: int): int {
+    if (error != 0) { return error; }
+    return this.store.start(6);
+  }
+}

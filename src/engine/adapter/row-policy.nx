@@ -1,0 +1,16 @@
+import { Article } from '../../../examples/articles/article.nx';
+
+// Legacy kv-bulk policy. The SQL target selects the plain KV policy instead.
+class RowPolicy {
+  constructor(private example: Article) {}
+  active(): boolean { return this.example.active(); }
+  indexed(): boolean { return this.example.indexed(); }
+  key(slot: int, at: int): boolean { return this.example.key(slot, at); }
+  inputRow(bytes: int): boolean { return this.example.inputRow(bytes); }
+  plan(): int { return this.example.plan(); }
+  publicSlot(s: int, h: int, n: int, i: int): int { return this.example.publicSlot(s, h, n, i); }
+  firstPublic(s: int, h: int, n: int, i: int): int { return this.example.firstPublic(s, h, n, i); }
+  accepts(tag: int): boolean { return this.example.accepts(tag); }
+  collect(s: int, at: int, size: int): int { return this.example.collect(s, at, size); }
+  emit(visited: int, bodies: int): void { this.example.emit(visited, bodies); }
+}

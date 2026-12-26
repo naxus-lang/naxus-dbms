@@ -1,4 +1,4 @@
-"""M29.9.1. Run with both Native binaries, no article fixtures or database files."""
+"""SQL expression regression, v1 read compatibility and v2 interactive CLI."""
 import json
 import os
 from pathlib import Path
@@ -37,6 +37,7 @@ def check(exe, directory, db):
         assert r.returncode == code and not r.stderr and secret not in r.stdout, r
         return json.loads(r.stdout)
 
+    sp.run([*args, "init"], check=True, timeout=5)
     with sp.Popen([*args, "serve"], stdin=sp.PIPE) as server:
         try:
             server.stdin.write(key)
@@ -69,9 +70,9 @@ def check(exe, directory, db):
                 ("select 2147483648", "NUMERIC_OUT_OF_RANGE"),
                 ("select -2147483648 / -1", "NUMERIC_OUT_OF_RANGE"),
                 ("select 2147483647*2147483647", "NUMERIC_OUT_OF_RANGE"),
-                ("select * from articles", "UNSUPPORTED"),
+                ("select * from articles", "UNKNOWN_TABLE"),
                 ("select 1 from arbitrary", "UNSUPPORTED"),
-                ("create table t(id integer)", "UNSUPPORTED"),
+                ("create table t(id integer)", "PERMISSION_DENIED"),
                 ("select "+"("*70+"1"+")"*70, "LIMIT_EXCEEDED"),
                 ("select "+",".join(["1"]*129), "LIMIT_EXCEEDED"),
                 ("select "+"1"*8192, "LIMIT_EXCEEDED"),
@@ -86,15 +87,17 @@ def check(exe, directory, db):
                 with s.makefile("rwb") as f:
                     assert receive(f)["ok"]
                     request = dict(v=1, id="1", op="execute", sql=sql)
-                    assert send(f, request) == expected
+                    assert send(f, request) == expected | {"v": 1}
                     for patch, error in [
-                        (dict(v=2), "UNSUPPORTED"), (dict(op="inspect"), "UNSUPPORTED"),
+                        (dict(v=3), "UNSUPPORTED"),
+                        (dict(sql="select * from articles"), "UNSUPPORTED"),
+                        (dict(sql="create table t(id integer primary key)"), "UNSUPPORTED"), (dict(op="inspect"), "UNSUPPORTED"),
                         (dict(sql="select 1\0;"), "INVALID_INPUT"),
                         (dict(sql="select 3/0"), "DIVISION_BY_ZERO"),
                         (dict(params=[]), "INVALID_INPUT"),
                     ]:
                         assert send(f, request | patch)["error"]["code"] == error
-                    assert send(f, request) == expected
+                    assert send(f, request) == expected | {"v": 1}
             stream = b"select (1\n+2); select /* ; */ 7; -- ;\n\\q\n"
             r = sp.run(args, input=key+stream, capture_output=True, timeout=5)
             assert r.returncode == 0 and r.stdout == b"?column?\n3\n(1 row)\n?column?\n7\n(1 row)\n", r
@@ -113,11 +116,11 @@ def check(exe, directory, db):
             finally:
                 os.close(master)
                 os.close(slave)
-            assert {p.name for p in directory.iterdir()} == {".sql.lock", "sql.sock"}
+            assert {p.name for p in directory.iterdir()} == {"SQL_FORMAT", "data", "sql.sock"}
         finally:
             server.terminate()
     assert cli("select 1", 1)["error"] == {"code":"TRANSPORT_ERROR", "retryable":True}
-    print(exe.parent.name, "SQL API, CLI, authentication, bounds, errors and empty directory OK")
+    print(exe.parent.name, "SQL API, CLI, authentication, bounds, errors and initialized directory OK")
 
 
 if __name__ == "__main__":

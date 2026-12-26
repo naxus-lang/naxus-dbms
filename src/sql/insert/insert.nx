@@ -1,0 +1,44 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { sql_name, sql_fields, sql_flags, sql_assign, sql_insert, sql_token } from '../io.nx';
+
+class Insert {
+  constructor(private catalog: Catalog) {}
+
+  execute(): int {
+    if (this.catalog.take(266) == false) { return 1; }
+    let table = int(sql_name());
+    if (table == 0) { return 1; }
+    if (this.catalog.take(267) == false) { return 2; }
+    if (this.catalog.take(40) == false) { return 1; }
+    let values = new List<int> {};
+    let more = true;
+    for (; more; ) {
+      if (values.length() >= 128) { return 3; }
+      if (this.catalog.take(272)) {
+        values.add(-1);
+      } else {
+        if (sql_token() == u64(261)) { return 2; }
+        let literal = this.catalog.literal();
+        if (literal == -1) { return 1; }
+        if (literal == -2) { return 4; }
+        values.add(literal);
+      }
+      more = this.catalog.take(44);
+    }
+    if (this.catalog.take(41) == false) { return 1; }
+    let end = this.catalog.end();
+    if (end != 0) { return end; }
+    let error = this.catalog.open(table);
+    if (error != 0) { return error; }
+    if (int(sql_fields()) != values.length()) { return 18; }
+    for (let i = 0; i < values.length(); i = i + 1) {
+      if (values[i] < 0) {
+        if (sql_flags(u64(i)) != u64(0)) { return 15; }
+        sql_assign(u64(i), u64(0), u64(1));
+      } else {
+        sql_assign(u64(i), u64(values[i]), u64(0));
+      }
+    }
+    return this.catalog.commit(int(sql_insert()));
+  }
+}

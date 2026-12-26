@@ -1,0 +1,54 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { sql_name, sql_fields, sql_flags, sql_project, sql_scan } from '../io.nx';
+
+class TableSelect {
+  constructor(private catalog: Catalog) {}
+
+  execute(): int {
+    let columns = new List<int> {};
+    if (this.catalog.take(42) == false) {
+      let more = true;
+      for (; more; ) {
+        if (columns.length() >= 128) { return 3; }
+        let name = int(sql_name());
+        if (name == 0) { return 1; }
+        columns.add(name);
+        more = this.catalog.take(44);
+      }
+    }
+    if (this.catalog.take(260) == false) { return 2; }
+    let table = int(sql_name());
+    if (table == 0) { return 1; }
+    let field = 0;
+    let low = 0;
+    let high = 4294967295;
+    if (this.catalog.take(273)) {
+      field = int(sql_name());
+      if (field == 0) { return 1; }
+      if (this.catalog.take(61) == false) { return 2; }
+      low = this.catalog.literal();
+      if (low == -1) { return 1; }
+      if (low == -2) { return 4; }
+      high = low;
+    }
+    let end = this.catalog.end();
+    if (end != 0) { return end; }
+    let error = this.catalog.open(table);
+    if (error != 0) { return error; }
+    if (field != 0) {
+      let key = this.catalog.index(field);
+      if (key < 0) { return 13; }
+      if (sql_flags(u64(key)) != u64(2)) { return 2; }
+    }
+    if (columns.length() == 0) {
+      for (let i = 0; i < int(sql_fields()); i = i + 1) { sql_project(u64(i)); }
+    } else {
+      for (let i = 0; i < columns.length(); i = i + 1) {
+        let index = this.catalog.index(columns[i]);
+        if (index < 0) { return 13; }
+        sql_project(u64(index));
+      }
+    }
+    return int(sql_scan(u64(low), u64(high)));
+  }
+}

@@ -1,4 +1,4 @@
-// One local SQL session per worker. No storage files are opened here.
+// One local SQL session per worker. Storage runs in disposable engine children.
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -28,9 +28,10 @@ typedef struct json_object Json;
 #define add json_object_array_add
 #define item json_object_array_get_idx
 enum { MAX_SQL=8192, MAX_FRAME=65536, KEY=32 };
-static int channel;
-static unsigned char secret[KEY];
-static Json *request, *columns, *row;
+static int channel=-1, role, statement, has_snapshot;
+static int enabled[3]={1,0,0};
+static unsigned char secret[3][KEY];
+static Json *request, *columns, *row, *rows;
 
 static int transfer(int fd, void *buf, size_t n, int send) {
     unsigned char *p=buf;
@@ -77,7 +78,7 @@ static const char *string_field(Json *obj, const char *key) {
 
 static Json *response(const char *id, const char *code) {
     Json *r=json_object_new_object();
-    put(r,"v",json_object_new_int(1));
+    put(r,"v",json_object_new_int(protocol));
     if (id) put(r,"id",str(id));
     put(r,"ok",json_object_new_boolean(!code));
     if (code) {
@@ -95,26 +96,88 @@ static int reply(Json *r) {
     return ok;
 }
 
+#include "storage/bridge.h"
+#include "catalog/codec.h"
+#include "inspect/metadata.h"
+
+uint64_t sql_start_error(uint64_t error) {
+    reap();
+    fprintf(stderr,"%s\n",error==BUSY ? "BUSY" : "STORAGE_ERROR");
+    return 1;
+}
+
+uint64_t sql_access(void) { return role; }
+uint64_t sql_version(void) { return protocol; }
 void sql_column(uint64_t biased) {
-    Json *c=json_object_new_object();
+    if (!row) {
+        row=json_object_new_array();
+        add(rows,row);
+    }
     const char *name=labels[json_object_array_length(row)];
-    put(c,"name",str(*name ? name : "?column?"));
-    put(c,"type",str("INTEGER"));
-    add(columns,c);
+    column(*name ? name : "?column?","INTEGER");
     add(row,json_object_new_int64((int64_t)biased-2147483648LL));
+}
+
+static Json *generation(Word seq) {
+    char t[24],s[24];
+    snprintf(t,sizeof t,"%llu",db_token);
+    snprintf(s,sizeof s,"%llu",seq);
+    Json *g=json_object_new_object();
+    put(g,"token",str(t));
+    put(g,"seq",str(s));
+    return g;
+}
+static int mutating(int kind) { return kind==INSERT_K || kind==CREATE_K; }
+
+static Json *success(void) {
+    Json *r=response(string_field(request,"id"),NULL);
+    if (mutating(statement)) {
+        put(r,"command",str(statement==CREATE_K ? "CREATE TABLE" : "INSERT"));
+        if (statement==INSERT_K) put(r,"affected",json_object_new_int(1));
+        put(r,"before",generation(base_seq));
+        put(r,"generation",generation(base_seq+1));
+    } else {
+        put(r,"columns",json_object_get(columns));
+        put(r,"rows",json_object_get(rows));
+        if (has_snapshot) put(r,"generation",generation(base_seq));
+    }
+    put(r,"tx",str("idle"));
+    return r;
+}
+static int fits(Json *r) {
+    return strlen(json_object_to_json_string_ext(r,JSON_C_TO_STRING_PLAIN))<=MAX_FRAME;
+}
+static int admit(void) {
+    Json *r=success();
+    int ok=fits(r);
+    json_object_put(r);
+    return ok;
 }
 
 uint64_t sql_next(void) {
     while ((request=receive_json())) {
         const char *id=string_field(request,"id"), *op=string_field(request,"op");
-        const char *sql=string_field(request,"sql");
+        const char *sql=string_field(request,"sql"), *table=string_field(request,"table");
         Json *v=get(request,"v");
+        int fields_in_request=json_object_object_length(request);
+        int inspect=0;
         const char *error=NULL;
+        protocol=json_object_get_int64(v)==2 ? 2 : 1;
         if (!id || !*id || strlen(id)>64 || !op || !json_object_is_type(v,json_type_int))
             error="INVALID_INPUT";
-        else if (json_object_get_int64(v)!=1 || strcmp(op,"execute")) error="UNSUPPORTED";
-        else if (!sql || json_object_object_length(request)!=4) error="INVALID_INPUT";
-        else if (strlen(sql)>MAX_SQL) error="LIMIT_EXCEEDED";
+        else if (json_object_get_int64(v)!=protocol) error="UNSUPPORTED";
+        else if (!strcmp(op,"execute")) {
+            if (!sql || fields_in_request!=4) error="INVALID_INPUT";
+            else if (strlen(sql)>MAX_SQL) error="LIMIT_EXCEEDED";
+        } else if (protocol==2 && !strcmp(op,"inspect")) {
+            if (fields_in_request==3) inspect=LIST_K;
+            else if (fields_in_request==4 && table && *table && strlen(table)<64) {
+                struct scanner p={.s=table};
+                if (lex(&p)==IDENT && !p.start && !table[p.at]) inspect=DESCRIBE_K;
+                else error="INVALID_INPUT";
+            }
+            else error="INVALID_INPUT";
+        } else error="UNSUPPORTED";
         if (error) {
             int ok=reply(response(id && strlen(id)<=64 ? id : NULL,error));
             json_object_put(request);
@@ -122,11 +185,15 @@ uint64_t sql_next(void) {
             continue;
         }
         columns=json_object_new_array();
-        row=json_object_new_array();
-        label=0;
+        rows=json_object_new_array();
+        row=NULL;
+        label=has_snapshot=0;
+        name_count=field_count=projected=0;
+        result_bytes=0;
         memset(labels,0,sizeof labels);
-        scan=(struct scanner){.s=sql};
-        sql_advance();
+        scan=(struct scanner){.s=inspect ? (table ? table : "") : sql,.kind=inspect};
+        if (!inspect) sql_advance();
+        statement=scan.kind;
         return 1;
     }
     return 0;
@@ -134,67 +201,103 @@ uint64_t sql_next(void) {
 
 void sql_finish(uint64_t code) {
     static const char *errors[]={NULL,"SYNTAX_ERROR","UNSUPPORTED","LIMIT_EXCEEDED",
-                                 "NUMERIC_OUT_OF_RANGE","DIVISION_BY_ZERO"};
-    Json *r=response(string_field(request,"id"),errors[code]);
-    if (code) {
-        if (code<=3) put(get(r,"error"),"byteOffset",json_object_new_int64(scan.start));
-        json_object_put(columns);
-        json_object_put(row);
-    } else {
-        Json *rows=json_object_new_array();
-        add(rows,row);
-        put(r,"columns",columns);
-        put(r,"rows",rows);
-        put(r,"tx",str("idle"));
+        "NUMERIC_OUT_OF_RANGE","DIVISION_BY_ZERO","INTERNAL_ERROR","GENERATION_CONFLICT",
+        "BUSY","OUTCOME_UNKNOWN","DUPLICATE_KEY","UNKNOWN_TABLE","DUPLICATE_TABLE",
+        "UNKNOWN_COLUMN","DUPLICATE_COLUMN","NOT_NULL","PERMISSION_DENIED",
+        "INVALID_DEFINITION","COLUMN_COUNT_MISMATCH","CANCELLED"};
+    if (reap() && !code) code=INTERNAL;
+    if (code>=sizeof errors/sizeof *errors) code=INTERNAL;
+    if (scan.kind==TOO_LONG && (code==1 || code==2)) code=LIMIT;
+    Json *r=NULL;
+    if (!code) {
+        r=success();
+        if (!fits(r)) {
+            json_object_put(r);
+            code=mutating(statement) ? UNKNOWN : LIMIT;
+        }
     }
+    if (code) {
+        r=response(string_field(request,"id"),errors[code]);
+        if (code<=3 && !has_snapshot) put(get(r,"error"),"byteOffset",json_object_new_int64(scan.start));
+        if (mutating(statement)) put(r,"outcome",str(code==UNKNOWN ? "unknown" : "not_committed"));
+    }
+    json_object_put(columns);
+    json_object_put(rows);
     json_object_put(request);
-    if (!reply(r)) exit(1);
+#ifdef NX_FAULTS
+    if (!code && mutating(statement)) {
+        stop_at("reply-before");
+        const char *fault=getenv("NX_BULK_KILL");
+        if (fault && !strcmp(fault,"reply-part")) {
+            uint32_t h=htonl(20);
+            transfer(channel,&h,4,1);
+            transfer(channel,"{",1,1);
+            _exit(99);
+        }
+    }
+#endif
+    if (!reply(r) || code==UNKNOWN) exit(1);
 }
 
-static int serve(int fd, struct sockaddr_un *a) {
-    int lock=open(".sql.lock",O_CREAT|O_RDWR|O_NOFOLLOW,0600);
-    if (lock<0 || flock(lock,LOCK_EX|LOCK_NB)) return 1;
+static volatile sig_atomic_t workers;
+static void collect(int sig) {
+    (void)sig;
+    int saved=errno;
+    while (waitpid(-1,NULL,WNOHANG)>0) --workers;
+    errno=saved;
+}
+
+uint64_t sql_serve(void) {
+    struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path="sql.sock"};
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);
     struct stat st;
-    if (!lstat(a->sun_path,&st) && S_ISSOCK(st.st_mode)) unlink(a->sun_path);
-    umask(077);
-    if (bind(fd,(struct sockaddr *)a,sizeof *a) || listen(fd,8)) {
-        perror("sql.sock");
-        return 1;
-    }
-    int workers=0;
+    if (!lstat(addr.sun_path,&st) && S_ISSOCK(st.st_mode)) unlink(addr.sun_path);
+    if (fd<0 || bind(fd,(struct sockaddr *)&addr,sizeof addr) || listen(fd,8)) { perror("sql.sock"); return 1; }
+    struct sigaction action={0};
+    action.sa_handler=collect;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD,&action,NULL)) return 1;
+    sigset_t mask,old;
+    sigemptyset(&mask);
+    sigaddset(&mask,SIGCHLD);
     for (;;) {
-        while (workers) {
-            pid_t done=waitpid(-1,NULL,workers>=8 ? 0 : WNOHANG);
-            if (done<0 && errno==EINTR) continue;
-            if (done<0) return 1;
-            if (!done) break;
-            --workers;
-        }
+        if (sigprocmask(SIG_BLOCK,&mask,&old)) return 1;
+        while (workers>=8) sigsuspend(&old);
+        if (sigprocmask(SIG_SETMASK,&old,NULL)) return 1;
         channel=accept(fd,NULL,NULL);
         if (channel<0) {
             if (errno==EINTR) continue;
             return 1;
         }
+        if (sigprocmask(SIG_BLOCK,&mask,&old)) return 1;
         pid_t child=fork();
         if (!child) break;
         close(channel);
         if (child>0) ++workers;
+        if (sigprocmask(SIG_SETMASK,&old,NULL)) return 1;
     }
+    signal(SIGCHLD,SIG_DFL);
+    if (sigprocmask(SIG_SETMASK,&old,NULL)) return 1;
     close(fd);
-    close(lock);
     struct timeval timeout={60,0};
     if (setsockopt(channel,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout) ||
         setsockopt(channel,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout)) return 1;
     unsigned char supplied[KEY];
     if (!transfer(channel,supplied,KEY,0)) return 1;
-    unsigned diff=0;
-    for (int i=0;i<KEY;++i) diff|=supplied[i]^secret[i];
-    if (diff) {
+    for (int k=0;k<3;++k) {
+        volatile unsigned diff=0;
+        for (int i=0;i<KEY;++i) diff|=supplied[i]^secret[k][i];
+        if (enabled[k] && !diff) role=k+1;
+    }
+    memset(secret,0,sizeof secret);
+    protocol=1;
+    if (!role) {
         reply(response(NULL,"AUTH_FAILED"));
         return 1;
     }
-    if (!reply(response(NULL,NULL))) return 1;
-    return 2;
+    Json *hello=response(NULL,NULL);
+    put(hello,"maxVersion",json_object_new_int(2));
+    return !reply(hello);
 }
 
 #include "client.h"

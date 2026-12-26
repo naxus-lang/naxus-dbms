@@ -506,6 +506,11 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     return 0;
 }
 
+#ifdef NX_SQL
+extern void sql_storage_ready(U token, U seq);
+extern void sql_before_log(void);
+extern void sql_committed(U token, U seq);
+#else
 #include "src/protocol/frame.h"
 #include "src/platform/common/local-socket.h"
 #include "src/server/authentication/keys.h"
@@ -515,8 +520,11 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
 #include "src/client/connection/cancel.h"
 #include "src/client/request/send.h"
 #include "src/client/response/receive.h"
+#endif
 #include "src/engine/wal/tree-wal.h"
+#ifndef NX_SQL
 #include "src/server/response/reply.h"
+#endif
 
 U bk_need(U n) {
     if (n > CAP) exit(2);
@@ -731,4 +739,6 @@ U bk_end(U rows, U height, U leaves, U blocks) {
             (unsigned long long)reads, (unsigned long long)transferred);
     return 0;
 }
+#ifndef NX_SQL
 #include "examples/articles/output.h"
+#endif

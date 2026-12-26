@@ -1,10 +1,10 @@
-import { Article } from '../../../examples/articles/article.nx';
+import { RowPolicy } from '../adapter/row-policy.nx';
 import { Buffers } from '../storage/buffers.nx';
 import { bk_take } from '../../platform/common/io-ffi.nx';
 
 // Only offsets move during sorting. Row bodies stay in slot 35.
 class DeleteBatch {
-  constructor(private article: Article, private buf: Buffers) {}
+  constructor(private policy: RowPolicy, private buf: Buffers) {}
 
   compare(at: int, slot: int, key: int): int {
     return this.buf.compare(35, at + 6, this.buf.get(35, at + 2, 4),
@@ -44,12 +44,12 @@ class DeleteBatch {
     if (this.buf.header() == false) { return 2; }
     let tmp = new List<int> {};
     let pos = 0;
-    let articles = this.article.active();
+    let articles = this.policy.active();
     let bytes = this.buf.frame();
     for (; bytes > 0; ) {
       if (bytes != 10 + this.buf.get(0, 2, 4)) { return 2; }
       if (articles) {
-        if (this.article.key(0, 2) == false) { return 2; }
+        if (this.policy.key(0, 2) == false) { return 2; }
       }
       if (keys.length() >= 65536) { return 6; }
       if (pos + bytes > 67108864) { return 6; }

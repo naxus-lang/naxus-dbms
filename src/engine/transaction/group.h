@@ -113,10 +113,17 @@ static U finish_operation(U crc) {
         mode = group_mode;
         length = group_bytes;
         memcpy(wire,group,length);
+#ifdef NX_SQL
+        sql_before_log();
+#else
         before_article_log();
+#endif
         log_edit(group_crc);
         checkpoint();
         join_cut();
+#ifdef NX_SQL
+        sql_committed(token,seq);
+#endif
         fprintf(stderr,"{\"committed\":%llu,\"token\":%llu,\"transaction_ns\":%llu}\n",
                 seq,token,wal_clock()-transaction_start);
         session_done = 1;

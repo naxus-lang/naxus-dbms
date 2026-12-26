@@ -1,0 +1,51 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { sql_name, sql_define, sql_create, sql_fields } from '../io.nx';
+
+class CreateTable {
+  constructor(private catalog: Catalog) {}
+
+  execute(): int {
+    if (this.catalog.take(264) == false) { return 2; }
+    let name = int(sql_name());
+    if (name == 0) { return 1; }
+    if (this.catalog.take(40) == false) { return 1; }
+    let primary = false;
+    let more = true;
+    for (; more; ) {
+      if (sql_fields() >= u64(128)) { return 3; }
+      let field = int(sql_name());
+      if (field == 0) { return 1; }
+      if (this.catalog.index(field) >= 0) { return 14; }
+      if (this.catalog.take(268) == false) { return 2; }
+      let flags = 0;
+      if (this.catalog.take(271)) {
+        if (this.catalog.take(272) == false) { return 1; }
+        flags = 1;
+      }
+      let nullable = false;
+      if (flags == 0) { nullable = this.catalog.take(272); }
+      if (this.catalog.take(269)) {
+        if (nullable) { return 17; }
+        if (this.catalog.take(270) == false) { return 1; }
+        if (primary) { return 17; }
+        primary = true;
+        if (flags == 0) {
+          if (this.catalog.take(271)) {
+            if (this.catalog.take(272) == false) { return 1; }
+          }
+        }
+        flags = 2;
+      }
+      sql_define(u64(field), u64(flags));
+      more = this.catalog.take(44);
+    }
+    if (this.catalog.take(41) == false) { return 1; }
+    let end = this.catalog.end();
+    if (end != 0) { return end; }
+    if (primary == false) { return 17; }
+    let status = this.catalog.resolve(name);
+    if (status == 0) { return 12; }
+    if (status != 11) { return status; }
+    return this.catalog.commit(int(sql_create()));
+  }
+}
