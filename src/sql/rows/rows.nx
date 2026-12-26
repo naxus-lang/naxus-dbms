@@ -1,5 +1,5 @@
 import { Catalog } from '../catalog/catalog.nx';
-import { sql_name, sql_fields, sql_flags, sql_project, sql_range, sql_keyword } from '../io.nx';
+import { sql_name, sql_fields, sql_flags, sql_project, sql_range, sql_keyword, sql_version, sql_objects, sql_owner, sql_table_id, sql_kind, sql_position, sql_index_seek, sql_index_row, sql_read, sql_row } from '../io.nx';
 
 class Rows {
   constructor(private catalog: Catalog) {}
@@ -41,7 +41,23 @@ class Rows {
     return this.catalog.end();
   }
 
-  scan(change: boolean): int {
+  next(filter: List<int>): int {
+    if (filter.length() == 0) { return int(sql_row()); }
+    if (filter.length() == 3) {
+      let status = int(sql_index_row());
+      if (status != 1) { return status; }
+      if (sql_read(u64(filter[0])) != u64(filter[1])) { return 6; }
+      return 1;
+    }
+    let status = int(sql_row());
+    for (; status == 1; ) {
+      if (sql_read(u64(filter[0])) == u64(filter[1])) { return 1; }
+      status = int(sql_row());
+    }
+    return status;
+  }
+
+  scan(change: boolean, filter: List<int>): int {
     let low = 0;
     let high = 4294967295;
     if (this.catalog.take(273)) {
@@ -54,12 +70,31 @@ class Rows {
       high = low;
       let key = this.catalog.index(field);
       if (key < 0) { return 13; }
-      if (sql_flags(u64(key)) != u64(2)) { return 2; }
+      if (sql_flags(u64(key)) != u64(2)) {
+        if (change) { return 2; }
+        if (sql_version() < u64(4)) { return 2; }
+        filter.add(key);
+        filter.add(low);
+        low = 0;
+        high = 4294967295;
+      }
     }
     let error = 0;
     if (change) { error = this.returning(); }
     else { error = this.catalog.end(); }
     if (error != 0) { return error; }
+    if (filter.length() != 0) {
+      for (let i = 0; i < int(sql_objects()); i = i + 1) {
+        if (sql_owner(u64(i)) == sql_table_id()) {
+          if (sql_kind(u64(i)) <= u64(2)) {
+            if (sql_position(u64(i)) == u64(filter[0])) {
+              filter.add(i);
+              return int(sql_index_seek(u64(i), u64(filter[1])));
+            }
+          }
+        }
+      }
+    }
     return int(sql_range(u64(low), u64(high)));
   }
 }

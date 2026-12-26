@@ -4,11 +4,13 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
-## M29.9.3 行の変更と明示的な SQL トランザクション
+## M29.9.4 SQL の表定義、二次索引、制約と依存関係
 
-[SQL の起動例、API v3 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
+[SQL の起動例、API v4 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
 
 `out/release/naxus-dbms init -d <dir>` でユーザー表0件の DB を作成します。`serve` の読取鍵に加え、変更鍵と管理鍵を別々に設定できます。単一 INTEGER 主キーの任意の表で CREATE TABLE、SELECT、複数行 INSERT、UPDATE、DELETE、RETURNING、一覧・定義参照を使えます。
+
+新規 DB は NXSQL002 です。表・列の変更、DROP TABLE、CREATE / DROP INDEX、名前付きの UNIQUE・CHECK・外部キー制約、等値検索、`\dt`・`\d`・`\di` に対応します。変更列は取引全体で128 KiB、内部64操作までです。超過した場合は全体を拒否します。旧 NXSQL001 は従来の API で利用できます。停止後に `out/release/naxus-dbms migrate -d <old> --to <new>` を実行すると別ディレクトリに移行できます。
 
 対話・-f は同一接続で BEGIN、COMMIT、ROLLBACK を扱います。-c は1要求です。-f に --single-transaction を付けると明示的な取引制御を含まないファイル全体を1回で確定します。--json で機械可読の結果を得られます。変更結果が不明な場合は終了値2で停止します。自動再送はしません。
 
@@ -20,6 +22,9 @@ py=.work/layout312/bin/python
 "$py" -B -m tests.server.check_sql
 "$py" -B -m tests.server.check_sql_tables
 "$py" -B -m tests.server.check_sql_transactions
+"$py" -B -m tests.server.check_sql_alter
+"$py" -B -m tests.server.check_sql_indexes
+"$py" -B -m tests.server.check_sql_schema
 "$py" -B -m tests.server.check_sql_standalone .work/sdk
 "$py" -B -m tests.recovery.check_sql_wal .work/sdk
 ```

@@ -1,0 +1,30 @@
+import { SchemaObjects } from '../catalog/schema-objects.nx';
+import { Catalog } from '../catalog/catalog.nx';
+import { Transaction } from '../transaction/transaction.nx';
+import { sql_name, sql_drop_table, sql_range, sql_row, sql_stage } from '../io.nx';
+
+class DropTable {
+  constructor(private catalog: Catalog, private tx: Transaction, private objects: SchemaObjects) {}
+
+  execute(): int {
+    if (this.catalog.take(264) == false) { return 2; }
+    let error = this.catalog.open(int(sql_name()));
+    if (error != 0) { return error; }
+    this.catalog.keyword(14);
+    error = this.catalog.end();
+    if (error != 0) { return error; }
+    error = this.objects.owned();
+    if (error != 0) { return error; }
+    error = int(sql_drop_table());
+    if (error != 0) { return error; }
+    error = int(sql_range(u64(0), u64(4294967295)));
+    if (error != 0) { return error; }
+    let status = int(sql_row());
+    for (; status == 1; ) {
+      error = int(sql_stage(u64(8)));
+      if (error != 0) { return error; }
+      status = int(sql_row());
+    }
+    return this.tx.finish(status, 3);
+  }
+}

@@ -1,6 +1,29 @@
 static int machine, disconnected, file_mode, implicit;
 static unsigned file_statement, confirmed;
 
+static void show_definition(Json *m) {
+    const char *keys[]={"columns","constraints","indexes","dependencies"};
+    for (unsigned i=0;i<4;++i) {
+        Json *a=get(m,keys[i]);
+        if (!json_object_is_type(a,json_type_array)) continue;
+        for (size_t j=0;j<json_object_array_length(a);++j) {
+            Json *r=item(a,j),*value;
+            if (!json_object_is_type(r,json_type_object)) continue;
+            if (!i) {
+                if (json_object_object_get_ex(r,"default",&value))
+                    printf("DEFAULT column %lld = %s\n",json_object_get_int64(get(r,"id")),
+                           value ? json_object_get_string(value) : "NULL");
+            } else {
+                printf("%s",keys[i]);
+                json_object_object_foreach(r,key,v) {
+                    printf("  %s=%s",key,v ? json_object_get_string(v) : "NULL");
+                }
+                puts("");
+            }
+        }
+    }
+}
+
 static int display(Json *r) {
     if (!r) r=response(NULL,"TRANSPORT_ERROR");
     int ok=json_object_get_boolean(get(r,"ok"));
@@ -42,6 +65,8 @@ static int display(Json *r) {
         printf("(%zu row%s)\n",n,n==1 ? "" : "s");
       }
     }
+    if (!machine && ok && get(r,"metadata"))
+        show_definition(get(r,"metadata"));
     json_object_put(r);
     int failed=fflush(stdout);
     return unknown ? 2 : (failed || !ok);
@@ -62,7 +87,8 @@ static int execute(const char *sql) {
     snprintf(id,sizeof id,"%u",++count);
     if (strlen(sql)>MAX_SQL) return display(response(id,"LIMIT_EXCEEDED"));
     struct scanner p={.s=sql};
-    int kind=lex(&p);
+    p.kind=lex(&p);
+    int kind=command_kind(p);
     // Continuing on a v2 connection after a rejected BEGIN could publish
     // the following statements independently.
     if (protocol<3 && kind==OTHER_SQL &&
@@ -73,7 +99,13 @@ static int execute(const char *sql) {
     Json *q=json_object_new_object();
     put(q,"v",json_object_new_int(protocol));
     put(q,"id",str(id));
-    if (!strcmp(sql,"\\dt") || !strncmp(sql,"\\d ",3)) {
+    if (!strcmp(sql,"\\di")) {
+        if (protocol<4) { json_object_put(q); return display(response(id,"UNSUPPORTED")); }
+        put(q,"op",str("inspect"));
+        Json *include=json_object_new_array();
+        add(include,str("indexes"));
+        put(q,"include",include);
+    } else if (!strcmp(sql,"\\dt") || !strncmp(sql,"\\d ",3)) {
         put(q,"op",str("inspect"));
         if (sql[2]==' ') put(q,"table",str(sql+3));
     } else {
@@ -168,11 +200,14 @@ static const char *arg(int i) { return nx_process_arg(i)->data; }
 uint64_t sql_start(uint64_t count) {
     int server=0, init=0, keyfd[3]={0,-1,-1}, argc=(int)count;
     const char *dir=".", *sql=NULL, *file=NULL;
-    int single=0;
+    const char *dest=NULL;
+    int migrate=0, single=0;
     for (int i=0;i<argc;++i) {
         const char *a=arg(i);
         if (!strcmp(a,"serve")) server=1;
         else if (!strcmp(a,"init")) init=1;
+        else if (!strcmp(a,"migrate")) migrate=1;
+        else if (!strcmp(a,"--to") && !dest && i+1<argc) dest=arg(++i);
         else if (!strcmp(a,"--json")) machine=1;
         else if (!strcmp(a,"--single-transaction")) single=1;
         else if (!strcmp(a,"-f") && !file && i+1<argc) file=arg(++i);
@@ -188,7 +223,7 @@ uint64_t sql_start(uint64_t count) {
             keyfd[index]=(int)k;
             enabled[index]=1;
         } else {
-            fprintf(stderr,"usage: naxus-dbms [init|serve] [-d directory] [--key-fd fd] "
+            fprintf(stderr,"usage: naxus-dbms [init|serve|migrate --to new-directory] [-d directory] [--key-fd fd] "
                     "[--write-key-fd fd] [--admin-key-fd fd] [--json] [-c SQL | -f FILE [--single-transaction]]\n");
             return 1;
         }
@@ -198,6 +233,12 @@ uint64_t sql_start(uint64_t count) {
         (!server && (enabled[1] || enabled[2]))) return 1;
     signal(SIGPIPE,SIG_IGN);
     umask(077);
+    if (migrate || dest) {
+        if (!migrate || !dest || server || init || sql || machine || file) return 1;
+        int result=prepare_migration(dir,dest);
+        if (result<=0) return display(response(NULL,result<0 ? "BUSY" : "INVALID_DIRECTORY"));
+        return 102;
+    }
     if (!init) {
         for (int i=0;i<3;i++) if (enabled[i]) {
             if (isatty(keyfd[i]) || !transfer(keyfd[i],secret[i],KEY,0))
@@ -237,6 +278,7 @@ uint64_t sql_start(uint64_t count) {
         json_object_is_type(get(hello,"maxVersion"),json_type_int) &&
         json_object_get_int64(get(hello,"maxVersion"))>=2;
     if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=3) protocol=3;
+    if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=4) protocol=4;
     json_object_put(hello);
     if (!compatible || (file && protocol<3)) return display(response(NULL,"UNSUPPORTED"));
     if (file) {

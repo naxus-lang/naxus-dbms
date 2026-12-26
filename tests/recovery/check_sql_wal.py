@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from tests.server.check_sql_tables import BINS, RATES, ADD, contents
 from tests.server.sql_fixture import ADMIN, WRITE, READ, Database, request, receive, run, wait_for
 from tools.build.sql import build
-from tests.recovery import sql_transactions
+from tests.recovery import sql_transactions, sql_schema
 
 
 def frame(obj):
@@ -152,11 +152,14 @@ if __name__ == '__main__':
                           'head', 'ready', 'renamed', 'published', 'wal-reset',
                           'reply-before', 'reply-part'):
                 sql_transactions.stopped(exe,point)
+                sql_schema.stopped(exe,point)
                 for sql in (BINS, ADD):
                     stopped(exe,point,sql)
             sql_transactions.disconnect_and_timeout(exe)
             sql_transactions.invalid_reply(exe)
-            print(profile, '12 multi-table stops, independent audit, timeout, disconnect and v3 replies OK')
+            sql_schema.invalid_ddl_reply(exe)
+            sql_schema.disconnected(exe)
+            print(profile, '12 schema/index and 12 multi-table stops, independent audit, timeout, disconnect and v3 replies OK')
             print(profile, '24 SQL recovery cases, interrupted init and invalid replies OK')
             with TemporaryDirectory() as root:
                 concurrent(Database(exe,root))

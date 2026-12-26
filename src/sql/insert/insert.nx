@@ -1,7 +1,7 @@
 import { Rows } from '../rows/rows.nx';
 import { Transaction } from '../transaction/transaction.nx';
 import { Catalog } from '../catalog/catalog.nx';
-import { sql_name, sql_fields, sql_flags, sql_assign, sql_stage, sql_emit, sql_version, sql_present, sql_token } from '../io.nx';
+import { sql_name, sql_fields, sql_flags, sql_assign, sql_emit, sql_version, sql_present, sql_token, sql_keyword, sql_default } from '../io.nx';
 
 class Insert {
   constructor(private catalog: Catalog, private rows: Rows, private tx: Transaction) {}
@@ -20,14 +20,18 @@ class Insert {
       let more = true;
       for (; more; ) {
         if (values.length() - start >= 128) { return 3; }
-        if (this.catalog.take(272)) {
-          values.add(-1);
+        if (sql_keyword(u64(6)) != u64(0)) {
+          values.add(-2);
         } else {
-          if (sql_token() == u64(261)) { return 2; }
-          let literal = this.catalog.literal();
-          if (literal == -1) { return 1; }
-          if (literal == -2) { return 4; }
-          values.add(literal);
+          if (this.catalog.take(272)) {
+            values.add(-1);
+          } else {
+            if (sql_token() == u64(261)) { return 2; }
+            let literal = this.catalog.literal();
+            if (literal == -1) { return 1; }
+            if (literal == -2) { return 4; }
+            values.add(literal);
+          }
         }
         more = this.catalog.take(44);
       }
@@ -35,7 +39,7 @@ class Insert {
       widths.add(values.length() - start);
       another = this.catalog.take(44);
       if (another) {
-        if (sql_version() != u64(3)) { return 2; }
+        if (sql_version() < u64(3)) { return 2; }
       }
     }
     let error = this.catalog.open(table);
@@ -46,17 +50,22 @@ class Insert {
     for (let n = 0; n < widths.length(); n = n + 1) {
       if (int(sql_fields()) != widths[n]) { return 18; }
       for (let i = 0; i < widths[n]; i = i + 1) {
-        if (values[at + i] < 0) {
+        let data = values[at + i];
+        if (data == -2) {
+          data = int(sql_default(u64(i)));
+          if (data >= 4294967296) { data = -1; }
+        }
+        if (data < 0) {
           if (sql_flags(u64(i)) != u64(0)) { return 15; }
           sql_assign(u64(i), u64(0), u64(1));
         } else {
-          sql_assign(u64(i), u64(values[at + i]), u64(0));
+          sql_assign(u64(i), u64(data), u64(0));
         }
       }
       at = at + widths[n];
       error = int(sql_present());
       if (error != 0) { return error; }
-      error = int(sql_stage(u64(6)));
+      error = this.tx.stage(6);
       if (error != 0) { return error; }
       error = int(sql_emit());
       if (error != 0) { return error; }

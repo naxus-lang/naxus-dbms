@@ -1,0 +1,125 @@
+import { Expression } from '../expression/expression.nx';
+import { sql_objects, sql_table_id, sql_owner, sql_kind, sql_target, sql_position, sql_code_length, sql_instruction_at, sql_comparison, sql_delta, sql_index_range, sql_index_value, sql_foreign_range, sql_parent_exists, sql_row, sql_read, sql_stage } from '../io.nx';
+
+class Rules {
+  constructor(private expr: Expression) {}
+
+  // CHECK accepts TRUE and UNKNOWN, including arithmetic on a NULL operand.
+  check(id: u64): int {
+    let program = new List<int> {};
+    let results = new List<int> {};
+    let length = int(sql_code_length(id));
+    for (let i = 0; i < length; i = i + 1) {
+      let op = int(sql_instruction_at(id, u64(i), u64(0)));
+      program.add(op);
+      if (op == 0) {
+        i = i + 1;
+        program.add(int(sql_instruction_at(id, u64(i), u64(0))) - 2147483648);
+      }
+      if (op == 2) {
+        i = i + 1;
+        let at = int(sql_instruction_at(id, u64(i), u64(1)));
+        if (at >= 128) { return 6; }
+        program.add(at);
+      }
+    }
+    let error = this.expr.evaluate(program, results);
+    if (error != 0) { return error; }
+    let op = int(sql_comparison(id));
+    let a = results[0];
+    if (op == 7) {
+      if (a == 2147483648) { return 0; }
+      return 24;
+    }
+    if (op == 8) {
+      if (a != 2147483648) { return 0; }
+      return 24;
+    }
+    let b = results[1];
+    if (a == 2147483648) { return 0; }
+    if (b == 2147483648) { return 0; }
+    let pass = false;
+    if (op == 1) { pass = a == b; }
+    if (op == 2) { pass = a != b; }
+    if (op == 3) { pass = a < b; }
+    if (op == 4) { pass = a <= b; }
+    if (op == 5) { pass = a > b; }
+    if (op == 6) { pass = a >= b; }
+    if (pass) { return 0; }
+    return 24;
+  }
+
+  stage(op: int): int {
+    for (let i = 0; i < int(sql_objects()); i = i + 1) {
+      let id = u64(i);
+      if (sql_owner(id) == sql_table_id()) {
+        let error = 0;
+        if (sql_kind(id) <= u64(2)) { error = int(sql_delta(id, u64(op))); }
+        if (sql_kind(id) == u64(3)) {
+          if (op != 8) { error = this.check(id); }
+        }
+        if (error != 0) { return error; }
+      }
+    }
+    return int(sql_stage(u64(op)));
+  }
+
+  unique(id: u64): int {
+    let error = int(sql_index_range(id));
+    if (error != 0) { return error; }
+    let prev = -1;
+    let x = int(sql_index_value(id));
+    for (; x <= 4294967296; ) {
+      if (x != 4294967296) {
+        if (x == prev) { return 10; }
+      }
+      prev = x;
+      x = int(sql_index_value(id));
+    }
+    if (x == 4294967299) { return 23; }
+    if (x != 4294967297) { return 6; }
+    return 0;
+  }
+
+  foreign(id: u64): int {
+    let error = int(sql_foreign_range(id));
+    if (error != 0) { return error; }
+    let field = sql_position(id);
+    if (field >= u64(128)) { return 6; }
+    let status = int(sql_row());
+    for (; status == 1; ) {
+      let value = sql_read(field);
+      if (value != u64(4294967296)) {
+        if (sql_parent_exists(value) == u64(0)) { return 25; }
+      }
+      status = int(sql_row());
+    }
+    return status;
+  }
+
+  // Validate the sealed statement view, including self references and swaps.
+  validate(): int {
+    let table = sql_table_id();
+    for (let i = 0; i < int(sql_objects()); i = i + 1) {
+      let id = u64(i);
+      if (sql_owner(id) == table) {
+        if (sql_kind(id) == u64(2)) {
+          let error = this.unique(id);
+          if (error != 0) { return error; }
+        }
+      }
+    }
+    for (let i = 0; i < int(sql_objects()); i = i + 1) {
+      let id = u64(i);
+      if (sql_kind(id) == u64(4)) {
+        let relevant = sql_owner(id) == table;
+        if (sql_target(id) == table) { relevant = true; }
+        if (relevant) {
+          let error = this.foreign(id);
+          if (error != 0) { return error; }
+        }
+      }
+    }
+    return 0;
+  }
+}

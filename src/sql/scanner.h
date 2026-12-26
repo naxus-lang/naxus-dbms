@@ -2,7 +2,7 @@
 enum { SELECT_K=256, NUMBER, IDENT, AS_K, FROM_K, OTHER_SQL, BAD,
        CREATE_K, TABLE_K, INSERT_K, INTO_K, VALUES_K, INTEGER_K, PRIMARY_K,
        KEY_K, NOT_K, NULL_K, WHERE_K, LIST_K, DESCRIBE_K, TOO_LONG,
-       UPDATE_K, DELETE_K, BEGIN_K, COMMIT_K, ROLLBACK_K };
+       UPDATE_K, DELETE_K, BEGIN_K, COMMIT_K, ROLLBACK_K, ALTER_K, DROP_K, CREATE_INDEX_K, DROP_INDEX_K, INDEXES_K };
 static int protocol=2;
 struct scanner {
     const char *s;
@@ -48,7 +48,11 @@ static int lex(struct scanner *p) {
         if (word(p,"select")) return SELECT_K;
         if (word(p,"as")) return AS_K;
         if (word(p,"from")) return FROM_K;
-        if (protocol==3) {
+        if (protocol>=4) {
+            if (word(p,"alter")) return ALTER_K;
+            if (word(p,"drop")) return DROP_K;
+        }
+        if (protocol>=3) {
             const char *more[]={"update","delete","begin","commit","rollback",NULL};
             for (int i=0;more[i];++i) if (word(p,more[i])) return UPDATE_K+i;
         }
@@ -114,9 +118,22 @@ uint64_t sql_peek(void) {
     return lex(&p);
 }
 
-// Contextual keywords keep previously valid v2 column and table names usable.
+// Contextual keywords keep previously valid column and table names usable.
+// 0 SET, 1 RETURNING, 2 COLUMN, 3 ADD, 4 RENAME, 5 TO, 6 DEFAULT,
+// 7 INDEX, 8 ON, 9 CONSTRAINT, 10 UNIQUE, 11 CHECK, 12 FOREIGN,
+// 13 REFERENCES, 14 RESTRICT, 15 IS.
 uint64_t sql_keyword(uint64_t which) {
-    if (protocol!=3 || scan.kind!=IDENT || !word(&scan,which ? "returning" : "set")) return 0;
+    static const char *words[]={"set","returning","column","add","rename","to","default",
+        "index","on","constraint","unique","check","foreign","references","restrict","is"};
+    if (protocol<(which<2 ? 3 : 4) || which>=sizeof words/sizeof *words ||
+        scan.kind!=IDENT || !word(&scan,words[which])) return 0;
     sql_advance();
     return 1;
+}
+
+static int command_kind(struct scanner s) {
+    int kind=s.kind;
+    if (protocol>=4 && (kind==CREATE_K || kind==DROP_K) && lex(&s)==IDENT && word(&s,"index"))
+        return kind==CREATE_K ? CREATE_INDEX_K : DROP_INDEX_K;
+    return kind;
 }

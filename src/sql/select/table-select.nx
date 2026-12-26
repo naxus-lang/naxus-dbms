@@ -1,6 +1,6 @@
 import { Catalog } from '../catalog/catalog.nx';
 import { Rows } from '../rows/rows.nx';
-import { sql_name, sql_row, sql_emit } from '../io.nx';
+import { sql_name, sql_emit } from '../io.nx';
 
 class TableSelect {
   constructor(private catalog: Catalog, private rows: Rows) {}
@@ -16,13 +16,14 @@ class TableSelect {
     if (error != 0) { return error; }
     error = this.rows.project(columns);
     if (error != 0) { return error; }
-    error = this.rows.scan(false);
+    let filter = new List<int> {};
+    error = this.rows.scan(false, filter);
     if (error != 0) { return error; }
-    let status = int(sql_row());
+    let status = this.rows.next(filter);
     for (; status == 1; ) {
       error = int(sql_emit());
       if (error != 0) { return error; }
-      status = int(sql_row());
+      status = this.rows.next(filter);
     }
     return status;
   }

@@ -1,0 +1,18 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { SchemaObjects } from '../catalog/schema-objects.nx';
+import { sql_name } from '../io.nx';
+
+class DropIndex {
+  constructor(private catalog: Catalog, private objects: SchemaObjects) {}
+
+  execute(): int {
+    let name = int(sql_name());
+    if (name == 0) { return 1; }
+    this.catalog.keyword(14);
+    let error = this.catalog.end();
+    if (error != 0) { return error; }
+    error = this.catalog.snapshot();
+    if (error != 0) { return error; }
+    return this.objects.drop(name, false);
+  }
+}

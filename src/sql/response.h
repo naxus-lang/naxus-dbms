@@ -36,6 +36,7 @@ static int valid_response(Json *r, const char *id, int kind, struct scanner rest
     int commit=kind==COMMIT_K;
     int write=mutating(kind);
     int modifying=write || commit;
+    if (modifying && (get(r,"metadata") || get(r,"indexId"))) return 0;
     if (!json_object_get_boolean(get(r,"ok"))) {
         Json *e=get(r,"error");
         const char *code=string_field(e,"code");
@@ -46,7 +47,7 @@ static int valid_response(Json *r, const char *id, int kind, struct scanner rest
         if (modifying && (json_object_get_boolean(get(e,"retryable")) ||
             !is_text(r,"outcome",unknown ? "unknown":"not_committed"))) return 0;
         if (unknown) return modifying && (!active || commit);
-        if (protocol==3 && !is_text(r,"tx",active ? "failed":"idle")) return 0;
+        if (protocol>=3 && !is_text(r,"tx",active ? "failed":"idle")) return 0;
         if (active) client_tx=FAILED;
         return 1;
     }
@@ -66,7 +67,7 @@ static int valid_response(Json *r, const char *id, int kind, struct scanner rest
         if (active && !commit && (token!=original_token || seq!=original_seq)) return 0;
     }
     int changed=commit ? dirty : write;
-    int dml=write && kind!=CREATE_K;
+    int dml=write && !ddl(kind);
     if (dml) {
         Json *count=get(r,"affected");
         int64_t n=json_object_get_int64(count);
@@ -92,7 +93,7 @@ static int valid_response(Json *r, const char *id, int kind, struct scanner rest
         changed=n>0;
     } else if (get(r,"affected") || (cmd && (get(r,"rows") || get(r,"columns")))) return 0;
     if (modifying) {
-        if (protocol==3 && !is_text(r,"outcome",!changed ? "unchanged" :
+        if (protocol>=3 && !is_text(r,"outcome",!changed ? "unchanged" :
                                     remains ? "pending":"committed")) return 0;
         if (remains) {
             if (get(r,"before")) return 0;

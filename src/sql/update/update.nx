@@ -2,7 +2,7 @@ import { Expression } from '../expression/expression.nx';
 import { Catalog } from '../catalog/catalog.nx';
 import { Rows } from '../rows/rows.nx';
 import { Transaction } from '../transaction/transaction.nx';
-import { sql_name, sql_row, sql_stage, sql_emit, sql_keyword, sql_flags, sql_assign } from '../io.nx';
+import { sql_name, sql_row, sql_emit, sql_keyword, sql_flags, sql_assign } from '../io.nx';
 
 class Update {
   constructor(private catalog: Catalog, private rows: Rows, private expr: Expression,
@@ -22,7 +22,7 @@ class Update {
         sql_assign(field, u64(results[i] + 2147483648), u64(0));
       }
     }
-    error = int(sql_stage(u64(7)));
+    error = this.tx.stage(7);
     if (error != 0) { return error; }
     return int(sql_emit());
   }
@@ -52,7 +52,8 @@ class Update {
       program.add(44);
       more = this.catalog.take(44);
     }
-    error = this.rows.scan(true);
+    let filter = new List<int> {};
+    error = this.rows.scan(true, filter);
     if (error != 0) { return error; }
     let status = int(sql_row());
     if (status == 0) { return 0; }

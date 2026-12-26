@@ -27,7 +27,8 @@ def initialization(exe):
         db.init(code=1)
         run([*db.args, 'serve', '--admin-key-fd', '0'], READ*2, 1)
         assert contents(db.path) == before
-        for bad in (b'', b'NXSQL002'+bytes(8), b'NXSQL001'+bytes(8)):
+        for bad in (b'', b'NXSQL003'+before[Path('SQL_FORMAT')][8:],
+                    b'NXSQL002'+bytes(8), b'NXSQL001'+bytes(8)):
             (db.path/'SQL_FORMAT').write_bytes(bad)
             saved = contents(db.path)
             run([*db.args, 'serve'], READ, 1)
@@ -59,9 +60,9 @@ def check(db, pg):
         assert db.cli('SELECT * FROM bins', READ, 1)['error']['code'] == 'UNKNOWN_TABLE'
         assert db.cli('SELECT * FROM articles', READ, 1)['error']['code'] == 'UNKNOWN_TABLE'
         with db.api(ADMIN) as f:
-            assert send(f, dict(v=3, id='1', op='inspect')) == empty
+            assert send(f, dict(v=4, id='1', op='inspect')) == empty
             assert execute(f, BINS)['command'] == 'CREATE TABLE'
-            assert execute(f, 'SELECT * FROM bins;') == db.cli('SELECT * FROM bins;')
+            assert execute(f, 'SELECT * FROM bins;') == db.cli('SELECT * FROM bins;') | {'v':3}
             first = db.cli('SELECT * FROM bins;')
             assert first['rows'] == [] and [c['name'] for c in first['columns']] == ['id','qty']
             assert run([*db.args, '-c', 'SELECT * FROM bins'], READ).stdout == b'id | qty\n(0 rows)\n'
@@ -72,7 +73,7 @@ def check(db, pg):
             assert inserts['affected'] == 1 and create['command'] == 'CREATE TABLE'
             assert info['rows'] == [[1,'bins'],[2,'rates']]
             assert execute(f, 'INSERT INTO rates VALUES (1, -3);')['generation']['seq'] == '5'
-            assert send(f, dict(v=3, id='1', op='inspect', table='bins')) == db.cli(r'\d bins')
+            assert send(f, dict(v=4, id='1', op='inspect', table='bins')) == db.cli(r'\d bins')
             assert db.cli(r'\d bins')['rows'] == [
                 [1,1,'id','INTEGER',False,True], [1,2,'qty','INTEGER',False,False]]
             for sql in (BINS, ADD, 'INSERT INTO bins VALUES (2, 0);', RATES,
@@ -80,7 +81,7 @@ def check(db, pg):
                 pg.sql(sql)
             for sql in ('SELECT id, qty FROM bins;', 'SELECT * FROM rates;'):
                 got = db.cli(sql)
-                assert got == execute(f, sql)
+                assert got == execute(f, sql) | {'v':4}
                 assert Counter(map(tuple,got['rows'])) == Counter(
                     tuple(map(int, line.split('|'))) for line in pg.sql(sql).splitlines())
             assert execute(f, 'SELECT qty, id, qty FROM BINS WHERE ID = 1;')['rows'] == [[7,1,7]]
@@ -111,10 +112,10 @@ def check(db, pg):
             ('CREATE TABLE bad (id TEXT PRIMARY KEY)', ADMIN, 'UNSUPPORTED'),
             ('CREATE TABLE '+('a'*64)+' (id INTEGER PRIMARY KEY)', ADMIN, 'LIMIT_EXCEEDED'),
             ('SELECT unknown FROM bins', READ, 'UNKNOWN_COLUMN'),
-            ('SELECT * FROM bins WHERE qty=0', READ, 'UNSUPPORTED'),
             ('SELECT * FROM bins ORDER BY id', READ, 'UNSUPPORTED'),
             (r'\d none', READ, 'UNKNOWN_TABLE')]
         with db.api(ADMIN) as f:
+            assert send(f, dict(v=3,id='old',op='execute',sql='SELECT * FROM bins WHERE qty=0'))['error']['code']=='UNSUPPORTED'
             # v2 keeps the old grammar even when the server advertises v3.
             for sql in ('INSERT INTO bins VALUES (4,1),(5,2)', 'UPDATE bins SET qty = 5',
                         'DELETE FROM bins', 'BEGIN', 'COMMIT', 'ROLLBACK',
@@ -126,7 +127,7 @@ def check(db, pg):
                 got = db.cli(sql, key, 1)
                 assert got['error']['code'] == code, (sql,got)
                 assert execute(f, 'select 1')['ok']
-                assert send(f, dict(v=3, id='1', op='inspect')) == snapshot[0]
+                assert send(f, dict(v=4, id='1', op='inspect')) == snapshot[0]
             assert db.state() == snapshot
         db.cli('create table t3 (nullable INTEGER NULL, pk INTEGER PRIMARY KEY, n INTEGER)', ADMIN)
         for i in (2147483647, -2147483648, 0, -1):

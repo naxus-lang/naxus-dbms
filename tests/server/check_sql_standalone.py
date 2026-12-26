@@ -51,6 +51,10 @@ def check(sdk, old=None):
             UPDATE stock SET units=units-1;
             DELETE FROM stock WHERE code=2;
             INSERT INTO sold VALUES (2);
+            ALTER TABLE stock ADD COLUMN available INTEGER DEFAULT 1;
+            ALTER TABLE stock ADD CONSTRAINT positive CHECK (units > 0);
+            CREATE INDEX by_units ON stock(units);
+            ALTER TABLE stock DROP COLUMN available;
         ''')
         for mode in ('debug','release'):
             exe = project/'out'/mode/'naxus-dbms'
@@ -61,6 +65,7 @@ def check(sdk, old=None):
                 run([*db.args,'--single-transaction','-f',script],ADMIN)
             with db.serve():
                 assert db.cli('select * from stock')['rows'] == [[7,1]]
+                assert db.cli('select code from stock where units=7')['indexId']==1
                 assert db.cli('select * from sold')['rows'] == [[2]]
                 assert db.cli(r'\dt')['generation']['seq'] == '1'
             if old:

@@ -36,7 +36,7 @@ static unsigned char secret[3][KEY];
 static Json *request, *columns, *row, *rows;
 
 enum { IDLE, ACTIVE, FAILED };
-static int tx;
+static int tx,tx_protocol;
 static uint64_t deadline;
 
 static uint64_t now_ms(void) {
@@ -119,7 +119,11 @@ static int reply(Json *r) {
 
 #include "storage/bridge.h"
 #include "catalog/codec.h"
+#include "catalog/objects.h"
+#include "index/keys.h"
 #include "inspect/metadata.h"
+#include "migrate/copy.h"
+#include "alter-table/layout.h"
 
 uint64_t sql_start_error(uint64_t error) {
     reap();
@@ -130,6 +134,7 @@ uint64_t sql_start_error(uint64_t error) {
 uint64_t sql_tx(void) { return tx; }
 void sql_begin(void) {
     tx=ACTIVE;
+    tx_protocol=protocol;
     deadline=now_ms()+300000;
 #ifdef NX_FAULTS
     if (getenv("NX_SQL_SHORT_TX")) deadline=now_ms()+500;
@@ -175,6 +180,10 @@ static Json *generation(Word seq) {
 }
 static const char *command(int kind) {
     switch (kind) {
+        case ALTER_K: return "ALTER TABLE";
+        case DROP_K: return "DROP TABLE";
+        case CREATE_INDEX_K: return "CREATE INDEX";
+        case DROP_INDEX_K: return "DROP INDEX";
         case CREATE_K: return "CREATE TABLE";
         case INSERT_K: return "INSERT";
         case UPDATE_K: return "UPDATE";
@@ -185,8 +194,12 @@ static const char *command(int kind) {
         default: return NULL;
     }
 }
+static int ddl(int kind) {
+    return kind==CREATE_K || kind==ALTER_K || kind==DROP_K ||
+           kind==CREATE_INDEX_K || kind==DROP_INDEX_K;
+}
 static int mutating(int kind) {
-    return kind==INSERT_K || kind==CREATE_K || kind==UPDATE_K || kind==DELETE_K;
+    return kind==INSERT_K || ddl(kind) || kind==UPDATE_K || kind==DELETE_K;
 }
 
 static Json *success(void) {
@@ -194,11 +207,13 @@ static Json *success(void) {
     const char *cmd=command(statement);
     int commit=statement==COMMIT_K;
     if (cmd) put(r,"command",str(cmd));
+    if (metadata) put(r,"metadata",json_object_get(metadata));
+    if (used_index) put(r,"indexId",json_object_new_int64(used_index));
     if (mutating(statement) || commit) {
-        int changed=commit ? operations!=0 : statement==CREATE_K || affected;
+        int changed=commit ? operations!=0 : ddl(statement) || affected;
         int pending=tx==ACTIVE && !commit;
-        if (!commit && statement!=CREATE_K) put(r,"affected",json_object_new_int(affected));
-        if (protocol==3) put(r,"outcome",str(!changed ? "unchanged" : pending ? "pending" : "committed"));
+        if (!commit && !ddl(statement)) put(r,"affected",json_object_new_int(affected));
+        if (protocol>=3) put(r,"outcome",str(!changed ? "unchanged" : pending ? "pending" : "committed"));
         if (!pending) put(r,"before",generation(base_seq));
         put(r,"generation",generation(base_seq+(changed && !pending)));
     } else if (has_snapshot || tx==ACTIVE) {
@@ -228,28 +243,36 @@ uint64_t sql_next(void) {
         Json *v=get(request,"v");
         int fields_in_request=json_object_object_length(request);
         int inspect=0;
+        sections=15;
         const char *error=NULL;
         int64_t version_number=json_object_get_int64(v);
-        protocol=version_number==3 ? 3 : version_number==2 ? 2 : 1;
+        protocol=version_number==4 && format==2 ? 4 : version_number==3 ? 3 : version_number==2 ? 2 : 1;
         if (!id || !*id || strlen(id)>64 || !op || !json_object_is_type(v,json_type_int))
             error="INVALID_INPUT";
-        else if (version_number!=protocol || (tx!=IDLE && protocol!=3)) error="UNSUPPORTED";
+        else if (version_number!=protocol || (tx!=IDLE && protocol!=tx_protocol)) error="UNSUPPORTED";
         else if (!strcmp(op,"execute")) {
             if (!sql || fields_in_request!=4) error="INVALID_INPUT";
             else if (strlen(sql)>MAX_SQL) error="LIMIT_EXCEEDED";
         } else if (protocol>=2 && !strcmp(op,"inspect")) {
-            if (fields_in_request==3) inspect=LIST_K;
-            else if (fields_in_request==4 && table && *table && strlen(table)<64) {
+            Json *include=NULL;
+            int specified=json_object_object_get_ex(request,"include",&include);
+            if (specified && protocol<4) error="UNSUPPORTED";
+            else if (specified && (sections=requested_sections(include))<=0)
+                error=sections ? "INVALID_INPUT" : "UNSUPPORTED";
+            else if (fields_in_request==3+specified && !table) {
+                if (!specified) inspect=LIST_K;
+                else if (sections==INDEXES) inspect=INDEXES_K;
+                else error="UNSUPPORTED";
+            } else if (fields_in_request==4+specified && table && *table && strlen(table)<64) {
                 struct scanner p={.s=table};
                 if (lex(&p)==IDENT && !p.start && !table[p.at]) inspect=DESCRIBE_K;
                 else error="INVALID_INPUT";
-            }
-            else error="INVALID_INPUT";
+            } else error="INVALID_INPUT";
         } else error="UNSUPPORTED";
         if (error) {
             fail_tx();
             Json *r=response(id && strlen(id)<=64 ? id : NULL,error);
-            if (protocol==3) put(r,"tx",str(tx_name()));
+            if (protocol>=3) put(r,"tx",str(tx_name()));
             int ok=reply(r);
             json_object_put(request);
             if (!ok) break;
@@ -262,10 +285,11 @@ uint64_t sql_next(void) {
         label=has_snapshot=affected=0;
         name_count=field_count=projected=0;
         result_bytes=0;
+        added=removed=used_index=0;
         memset(labels,0,sizeof labels);
         scan=(struct scanner){.s=inspect ? (table ? table : "") : sql,.kind=inspect};
         if (!inspect) sql_advance();
-        statement=scan.kind;
+        statement=command_kind(scan);
         return 1;
     }
     return 0;
@@ -277,7 +301,9 @@ void sql_finish(uint64_t code) {
         "BUSY","OUTCOME_UNKNOWN","DUPLICATE_KEY","UNKNOWN_TABLE","DUPLICATE_TABLE",
         "UNKNOWN_COLUMN","DUPLICATE_COLUMN","NOT_NULL","PERMISSION_DENIED",
         "INVALID_DEFINITION","COLUMN_COUNT_MISMATCH","CANCELLED",
-        "NO_TRANSACTION","TRANSACTION_ACTIVE","TRANSACTION_ABORTED","TRANSACTION_TIMEOUT"};
+        "NO_TRANSACTION","TRANSACTION_ACTIVE","TRANSACTION_ABORTED","TRANSACTION_TIMEOUT",
+        "CHECK_FAILED","FOREIGN_KEY","DEPENDENT_OBJECTS","DUPLICATE_INDEX","UNKNOWN_INDEX",
+        "DUPLICATE_CONSTRAINT","UNKNOWN_CONSTRAINT"};
     int committing=statement==COMMIT_K;
     int can_publish=committing || (tx==IDLE && mutating(statement));
     if (tx!=ACTIVE && reap() && !code) code=INTERNAL;
@@ -297,9 +323,11 @@ void sql_finish(uint64_t code) {
         fail_tx();
         r=response(string_field(request,"id"),errors[code]);
         if (code<=3 && !has_snapshot) put(get(r,"error"),"byteOffset",json_object_new_int64(scan.start));
-        if (protocol==3 && code!=UNKNOWN) put(r,"tx",str(tx_name()));
+        if (protocol>=3 && code!=UNKNOWN) put(r,"tx",str(tx_name()));
         if (mutating(statement) || committing) put(r,"outcome",str(code==UNKNOWN ? "unknown" : "not_committed"));
     }
+    json_object_put(metadata);
+    metadata=NULL;
     json_object_put(columns);
     json_object_put(rows);
     json_object_put(request);
@@ -375,7 +403,7 @@ uint64_t sql_serve(void) {
         return 1;
     }
     Json *hello=response(NULL,NULL);
-    put(hello,"maxVersion",json_object_new_int(3));
+    put(hello,"maxVersion",json_object_new_int(format==2 ? 4 : 3));
     return !reply(hello);
 }
 

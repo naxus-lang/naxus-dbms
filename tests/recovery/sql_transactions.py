@@ -9,6 +9,7 @@ import time
 
 from tests.concurrency.check_sql_tree import row, u32
 from tests.regression.check_reuse import audit
+from tests.recovery.sql_schema import meta, table, field as column
 from tests.server.check_sql_tables import BINS, RATES
 from tests.server.check_sql_transactions import advanced, ok
 from tests.server.sql_fixture import Database, ADMIN, WRITE, receive, request, run, wait_for
@@ -23,11 +24,10 @@ def model(changed):
     tables = [(b'bins', b'qty', [(1,4)] if changed else [(1,7),(2,0)])]
     if changed:
         tables.append((b'rates', b'points', [(1,-3),(3,5)]))
-    expected = {b'\x10': b'\1'+u32(len(tables))}
+    count = len(tables)
+    expected = {b'\x10': meta(count,count,0,0,count*2,0)}
     for i,(name,field,rows) in enumerate(tables,1):
-        expected[b'\x11'+name] = u32(i)
-        expected[b'\x12'+u32(i)] = (b'\1\1'+bytes([len(name)])+name+b'\2\1\1\2\2id'
-                                     + b'\2\1\1'+bytes([len(field)])+field)
+        table(expected,i,name,column(b'id',1,2,2*i-1),column(field,2,1,2*i))
         for k,v in rows:
             expected[row(i,k)] = b'\1\1\0'+u32(v+2**31)
     return expected

@@ -1,0 +1,172 @@
+import { AddConstraint } from '../constraint/add-constraint.nx';
+import { SchemaObjects } from '../catalog/schema-objects.nx';
+import { Catalog } from '../catalog/catalog.nx';
+import { Transaction } from '../transaction/transaction.nx';
+import { sql_objects, sql_uses, sql_name, sql_fields, sql_flags, sql_range, sql_stage, sql_row, sql_read, sql_set_default, sql_rename_field, sql_rename_table, sql_unused, sql_required_field, sql_save_table, sql_layout, sql_convert_row } from '../io.nx';
+
+class AlterTable {
+  constructor(private catalog: Catalog, private tx: Transaction,
+              private constraints: AddConstraint, private objects: SchemaObjects) {}
+
+  rewrite(at: int, name: int, flags: int, value: int): int {
+    let error = int(sql_layout(u64(at), u64(name), u64(flags), u64(value)));
+    if (error != 0) { return error; }
+    error = int(sql_save_table());
+    if (error != 0) { return error; }
+    error = int(sql_range(u64(0), u64(4294967295)));
+    if (error != 0) { return error; }
+    let status = int(sql_convert_row());
+    for (; status == 1; ) {
+      if (flags != 0) {
+        if (value >= 4294967296) { return 15; }
+      }
+      error = int(sql_stage(u64(7)));
+      if (error != 0) { return error; }
+      status = int(sql_convert_row());
+    }
+    return this.tx.finish(status, 3);
+  }
+
+  append(): int {
+    let name = int(sql_name());
+    if (name == 0) { return 1; }
+    if (this.catalog.index(name) >= 0) { return 14; }
+    if (sql_fields() >= u64(128)) { return 3; }
+    if (this.catalog.take(268) == false) { return 2; }
+    let flags = 0;
+    let value = 4294967297;
+    let nullable = false;
+    for (let i = 0; i < 2; i = i + 1) {
+      if (this.catalog.keyword(6)) {
+        if (value != 4294967297) { return 17; }
+        value = this.catalog.defaultValue();
+        if (value == -1) { return 1; }
+        if (value == -2) { return 4; }
+      } else {
+        if (this.catalog.take(271)) {
+          if (this.catalog.take(272) == false) { return 1; }
+          if (nullable) { return 17; }
+          if (flags != 0) { return 17; }
+          flags = 1;
+        } else {
+          if (this.catalog.take(272)) {
+            if (flags != 0) { return 17; }
+            if (nullable) { return 17; }
+            nullable = true;
+          }
+        }
+      }
+    }
+    let error = this.catalog.end();
+    if (error != 0) { return error; }
+    return this.rewrite(0, name, flags, value);
+  }
+
+  change(field: int): int {
+    let setting = this.catalog.keyword(0);
+    if (setting == false) {
+      if (this.catalog.take(283) == false) { return 1; }
+    }
+    if (this.catalog.keyword(6)) {
+      let value = 4294967297;
+      if (setting) {
+        value = this.catalog.defaultValue();
+        if (value == -1) { return 1; }
+        if (value == -2) { return 4; }
+      }
+      sql_set_default(u64(field), u64(value));
+    } else {
+      if (this.catalog.take(271) == false) { return 2; }
+      if (this.catalog.take(272) == false) { return 1; }
+      if (sql_flags(u64(field)) == u64(2)) { return 2; }
+      let flag = 0;
+      if (setting) {
+        let status = int(sql_range(u64(0), u64(4294967295)));
+        if (status != 0) { return status; }
+        status = int(sql_row());
+        for (; status == 1; ) {
+          if (sql_read(u64(field)) == u64(4294967296)) { return 15; }
+          status = int(sql_row());
+        }
+        if (status != 0) { return status; }
+        flag = 1;
+      }
+      let error = int(sql_required_field(u64(field), u64(flag)));
+      if (error != 0) { return error; }
+    }
+    return 0;
+  }
+
+  execute(): int {
+    if (this.catalog.take(264) == false) { return 2; }
+    let error = this.catalog.open(int(sql_name()));
+    if (error != 0) { return error; }
+    let rename = this.catalog.keyword(4);
+    if (rename) {
+      if (this.catalog.keyword(5)) {
+        let target = int(sql_name());
+        if (target == 0) { return 1; }
+        error = this.catalog.end();
+        if (error != 0) { return error; }
+        error = int(sql_unused(u64(target)));
+        if (error != 0) { return error; }
+        error = int(sql_rename_table(u64(target)));
+        if (error != 0) { return error; }
+        return this.tx.finish(int(sql_save_table()), 3);
+      }
+    }
+    let add = false;
+    let drop = false;
+    if (rename == false) {
+      add = this.catalog.keyword(3);
+      if (add == false) {
+        drop = this.catalog.take(283);
+        if (drop == false) {
+          if (this.catalog.take(282) == false) { return 2; }
+        }
+      }
+    }
+    if (add) {
+      if (this.catalog.keyword(9)) { return this.constraints.execute(); }
+    }
+    if (drop) {
+      if (this.catalog.keyword(9)) {
+        let constraint = int(sql_name());
+        if (constraint == 0) { return 1; }
+        this.catalog.keyword(14);
+        error = this.catalog.end();
+        if (error != 0) { return error; }
+        return this.objects.drop(constraint, true);
+      }
+    }
+    if (this.catalog.keyword(2) == false) { return 2; }
+    if (add) { return this.append(); }
+    let name = int(sql_name());
+    if (name == 0) { return 1; }
+    let field = this.catalog.index(name);
+    if (field < 0) { return 13; }
+    if (drop) {
+      if (sql_flags(u64(field)) == u64(2)) { return 2; }
+      this.catalog.keyword(14);
+      error = this.catalog.end();
+      if (error != 0) { return error; }
+      for (let i = 0; i < int(sql_objects()); i = i + 1) {
+        if (sql_uses(u64(i), u64(field)) != u64(0)) { return 26; }
+      }
+      return this.rewrite(field, 0, 0, 0);
+    }
+    if (rename) {
+      if (this.catalog.keyword(5) == false) { return 1; }
+      let next = int(sql_name());
+      if (next == 0) { return 1; }
+      if (this.catalog.index(next) >= 0) { return 14; }
+      sql_rename_field(u64(field), u64(next));
+    } else {
+      error = this.change(field);
+      if (error != 0) { return error; }
+    }
+    error = this.catalog.end();
+    if (error != 0) { return error; }
+    return this.tx.finish(int(sql_save_table()), 3);
+  }
+}

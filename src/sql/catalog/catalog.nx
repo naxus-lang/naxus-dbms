@@ -1,5 +1,5 @@
 import { Store } from '../storage/store.nx';
-import { sql_token, sql_number, sql_advance, sql_meta, sql_find, sql_schema, sql_last_id, sql_check_definition, sql_check_count, sql_fields, sql_field, sql_flags } from '../io.nx';
+import { sql_keyword, sql_token, sql_number, sql_advance, sql_meta, sql_find, sql_schema, sql_live_count, sql_check_definition, sql_check_count, sql_check_objects, sql_fields, sql_field, sql_flags } from '../io.nx';
 
 class Catalog {
   constructor(private store: Store) {}
@@ -32,6 +32,15 @@ class Catalog {
     return 2147483648 + magnitude;
   }
 
+  defaultValue(): int {
+    if (this.take(272)) { return 4294967296; }
+    return this.literal();
+  }
+
+  keyword(index: int): boolean {
+    return sql_keyword(u64(index)) != u64(0);
+  }
+
   snapshot(): int {
     let error = this.store.start(4);
     if (error != 0) { return error; }
@@ -42,11 +51,11 @@ class Catalog {
     let error = this.snapshot();
     if (error != 0) { return error; }
     if (sql_check_count() != u64(0)) { return 6; }
-    for (let id = 1; id <= int(sql_last_id()); id = id + 1) {
+    for (let id = 1; id <= int(sql_live_count()); id = id + 1) {
       if (sql_check_definition(u64(id)) != u64(0)) { return 6; }
       if (this.validate() != 0) { return 6; }
     }
-    return 0;
+    return int(sql_check_objects());
   }
 
   resolve(name: int): int {

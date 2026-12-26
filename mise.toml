@@ -25,6 +25,9 @@ py=.work/layout312/bin/python
 "$py" -B -m tests.server.check_sql
 "$py" -B -m tests.server.check_sql_tables
 "$py" -B -m tests.server.check_sql_transactions
+"$py" -B -m tests.server.check_sql_alter
+"$py" -B -m tests.server.check_sql_indexes
+"$py" -B -m tests.server.check_sql_schema
 "$py" -B -m tests.server.check_sql_standalone .work/sdk
 "$py" -B -m tests.recovery.check_sql_wal .work/sdk
 '''

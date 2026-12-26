@@ -1,3 +1,7 @@
+import { CreateIndex } from './create-index/create-index.nx';
+import { DropIndex } from './drop-index/drop-index.nx';
+import { AlterTable } from './alter-table/alter-table.nx';
+import { DropTable } from './drop-table/drop-table.nx';
 import { Transaction } from './transaction/transaction.nx';
 import { Update } from './update/update.nx';
 import { Delete } from './delete/delete.nx';
@@ -9,13 +13,15 @@ import { Catalog } from './catalog/catalog.nx';
 import { CreateTable } from './create-table/create-table.nx';
 import { Insert } from './insert/insert.nx';
 import { Inspect } from './inspect/inspect.nx';
-import { sql_tx, sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_publish, sql_release, sql_serve } from './io.nx';
+import { sql_tx, sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_migrate, sql_publish, sql_release, sql_serve } from './io.nx';
 
 class App {
   constructor(private query: Select, private process: Process, private store: Store,
               private catalog: Catalog, private create: CreateTable, private insert: Insert,
               private tableSelect: TableSelect, private inspect: Inspect,
-              private tx: Transaction, private update: Update, private remove: Delete) {}
+              private tx: Transaction, private update: Update, private remove: Delete,
+              private alter: AlterTable, private drop: DropTable,
+              private createIndex: CreateIndex, private dropIndex: DropIndex) {}
 
   execute(): int {
     if (sql_access() < u64(1)) { return 16; }
@@ -23,6 +29,18 @@ class App {
     let kind = int(sql_token());
     if (sql_tx() == u64(2)) {
       if (kind != 281) { return 22; }
+    }
+    if (kind == 286) { return this.inspect.execute(true); }
+    if (kind == 282) {
+      if (sql_access() < u64(3)) { return 16; }
+      sql_advance();
+      return this.alter.execute();
+    }
+    if (kind == 283) {
+      if (sql_access() < u64(3)) { return 16; }
+      sql_advance();
+      if (this.catalog.keyword(7)) { return this.dropIndex.execute(); }
+      return this.drop.execute();
     }
     // Scanner tokens 279..281 are BEGIN, COMMIT and ROLLBACK in API v3.
     if (kind >= 279) {
@@ -47,6 +65,7 @@ class App {
     if (kind == 263) {
       if (sql_access() < u64(3)) { return 16; }
       sql_advance();
+      if (this.catalog.keyword(7)) { return this.createIndex.execute(); }
       return this.create.execute();
     }
     if (kind == 265) {
@@ -70,12 +89,22 @@ class App {
   run(): double {
     let mode = int(sql_start(u64(this.process.args().length())));
     if (mode < 100) { return double(mode); }
+    if (mode == 102) {
+      if (this.catalog.reopen() != 0) { return 1.0; }
+      if (sql_migrate() != u64(0)) { return 1.0; }
+      mode = 100;
+    }
     if (mode == 100) {
       if (this.store.start(1) != 0) { return 1.0; }
     }
     let opened = this.catalog.reopen();
     if (opened != 0) { return double(int(sql_start_error(u64(opened)))); }
     if (sql_release() != u64(0)) { return 1.0; }
+    if (mode == 102) {
+      if (this.catalog.reopen() != 0) { return 1.0; }
+      if (sql_migrate() != u64(0)) { return 1.0; }
+      mode = 100;
+    }
     if (mode == 100) { return double(int(sql_publish())); }
     if (sql_serve() != u64(0)) { return 1.0; }
     for (; sql_next() == u64(1); ) {

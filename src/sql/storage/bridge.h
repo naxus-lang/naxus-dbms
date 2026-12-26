@@ -11,6 +11,10 @@ enum { LIMIT=3, INTERNAL=6, CONFLICT=7, BUSY=8, UNKNOWN=9, DUP_KEY=10,
 static int link_fd=-1, data_fd=-1, root_fd=-1, creating;
 static pid_t engine;
 static Word db_token, base_seq;
+static int format=2;
+enum { META_SIZE=25 };
+static int migration_fd=-1;
+static int load_migration(void);
 static unsigned char version[16];
 static unsigned char changes[131072];
 static size_t used_change;
@@ -84,8 +88,9 @@ static int database(const char *dir, int init) {
         if (!empty || mkdir("data",0700)) return 0;
     } else {
         unsigned char marker[16];
-        if (!read_file(root_fd,"SQL_FORMAT",marker,sizeof marker,1) ||
-            memcmp(marker,"NXSQL001",8)) return 0;
+        if (!read_file(root_fd,"SQL_FORMAT",marker,sizeof marker,1)) return 0;
+        if (!memcmp(marker,"NXSQL001",8)) format=1;
+        else if (memcmp(marker,"NXSQL002",8)) return 0;
         db_token=number(marker+8,8);
     }
     data_fd=open("data",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
@@ -93,7 +98,7 @@ static int database(const char *dir, int init) {
 }
 
 uint64_t sql_publish(void) {
-    unsigned char marker[16]="NXSQL001";
+    unsigned char marker[16]="NXSQL002";
     encode(marker+8,8,db_token);
     if (fsync(data_fd) || fsync(root_fd)) return 1;
     stop_at("init-data");
@@ -213,8 +218,8 @@ uint64_t sql_launch(uint64_t mode) {
     if (engine<0) { close(pair[0]); return INTERNAL; }
     link_fd=pair[0];
     if (mode==1) {
-        // One system record: catalog version 1, last assigned table ID 0.
-        unsigned char initial[37], k=0x10, meta[5]={1};
+        if (migration_fd>=0) return load_migration();
+        unsigned char initial[32+META_SIZE], k=0x10, meta[META_SIZE]={2};
         size_t size=tuple(initial,&k,1,meta,sizeof meta);
         int ok=transfer(link_fd,initial,size,1);
         if (reap() || !ok) return INTERNAL;

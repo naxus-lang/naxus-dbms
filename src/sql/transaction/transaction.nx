@@ -1,8 +1,9 @@
+import { Rules } from '../constraint/rules.nx';
 import { Store } from '../storage/store.nx';
-import { sql_tx, sql_begin, sql_reset, sql_required, sql_require, sql_seal, sql_access, sql_meta, sql_release } from '../io.nx';
+import { sql_tx, sql_begin, sql_reset, sql_required, sql_require, sql_flush_indexes, sql_seal, sql_access, sql_meta, sql_release } from '../io.nx';
 
 class Transaction {
-  constructor(private store: Store) {}
+  constructor(private store: Store, private rules: Rules) {}
 
   begin(): int {
     if (sql_tx() != u64(0)) { return 21; }
@@ -27,11 +28,30 @@ class Transaction {
     return 0;
   }
 
+  stage(op: int): int {
+    return this.rules.stage(op);
+  }
+
+  checked(role: int): int {
+    let error = int(sql_flush_indexes());
+    if (error != 0) { return error; }
+    error = int(sql_seal());
+    if (error != 0) { return error; }
+    error = this.rules.validate();
+    if (error != 0) { return error; }
+    return this.publish(role);
+  }
+
   // SQL validates a whole statement before exposing it to the next one.
   finish(error: int, role: int): int {
     if (error != 0) { return error; }
+    if (role == 2) { return this.checked(role); }
     let status = int(sql_seal());
     if (status != 0) { return status; }
+    return this.publish(role);
+  }
+
+  publish(role: int): int {
     sql_require(u64(role));
     if (sql_tx() == u64(1)) { return 0; }
     return this.store.start(6);

@@ -1,5 +1,5 @@
 import { Catalog } from '../catalog/catalog.nx';
-import { sql_tables, sql_describe, sql_name, sql_token } from '../io.nx';
+import { sql_indexes, sql_tables, sql_describe, sql_name, sql_token } from '../io.nx';
 
 class Inspect {
   constructor(private catalog: Catalog) {}
@@ -7,13 +7,13 @@ class Inspect {
     if (list) {
       let error = this.catalog.snapshot();
       if (error != 0) { return error; }
+      if (sql_token() == u64(286)) { return int(sql_indexes()); }
       return int(sql_tables());
     }
     let name = int(sql_name());
     if (sql_token() != u64(0)) { return 1; }
     let status = this.catalog.open(name);
     if (status != 0) { return status; }
-    sql_describe();
-    return 0;
+    return int(sql_describe());
   }
 }
