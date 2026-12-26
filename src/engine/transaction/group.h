@@ -42,7 +42,23 @@ static U group_next(void) {
 }
 
 static U begin_group(U kind, U bytes) {
+#ifdef NX_EMBEDDED
+    if (bytes<4) exit(2);
+    // The same placement and CRC must be reproducible on redo. Earlier
+    // retirements are eligible at entry only. The embedded preview stores
+    // their new bytes separately until admission succeeds.
+    memset(bins,0,sizeof bins);
+    used_slots=generation_folded=0;
+    group_start=0;
+    if (active->length) {
+        first_retire=original;
+        collect_retired();
+        first_retire=count;
+    }
+    group_start=active->length;
+#else
     if (bytes<4 || active->length || frozen) exit(2);
+#endif
     group_mode = kind;
     group_bytes = bytes;
     group_left = unpack(group,4);
@@ -100,13 +116,29 @@ static U session_next(void) {
 }
 
 static int session_done, recovered_group;
+static U finish_group(void);
 static U finish_operation(U crc) {
     unsigned char part[4];
     pack(part,4,crc);
     group_crc = crc32(group_crc,part,4);
     boundary("tx-staged");
     if (group_left) return 0;
+#ifdef NX_EMBEDDED
+    // The pending input is owned by the handle across calls.
+    if (!recovering && call.tx && !call.commit) {
+        group=NULL;
+        group_mode=0;
+        return 0;
+    }
+#endif
+    return finish_group();
+}
+
+static U finish_group(void) {
     if (++seq==0) return 6;
+#ifdef NX_EMBEDDED
+    if (call.image) return transient_prepare();
+#endif
     if (recovering) {
         if (seq!=expected_end || group_crc!=expected_crc) return 2;
         ++replayed;
@@ -131,12 +163,18 @@ static U finish_operation(U crc) {
             if (err) exit(err);
         }
         sql_before_log();
+#elif defined(NX_EMBEDDED)
+        embedded_admit();
 #else
         before_article_log();
 #endif
         log_edit(group_crc);
+#ifdef NX_EMBEDDED
+        embedded_synced();
+#else
         checkpoint();
         join_cut();
+#endif
 #ifdef NX_SQL
         sql_committed(token,seq);
 #endif
@@ -144,7 +182,10 @@ static U finish_operation(U crc) {
                 seq,token,wal_clock()-transaction_start);
         session_done = 1;
     }
-    free(group);
+#ifdef NX_EMBEDDED
+    if (recovering || !call.tx)
+#endif
+        free(group);
     group = NULL;
     group_mode = 0;
     return 0;

@@ -1,4 +1,4 @@
-// No secondary directory or domain-specific predicates on the SQL tree.
+// No secondary directory or domain-specific predicates on the generic KV tree.
 // Reject unexpected requests for specialized operations.
 class RowPolicy {
   constructor() {}

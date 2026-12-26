@@ -1,0 +1,4 @@
+extern "C" function mask_start(): u64;
+extern "C" function mask_check(): void;
+extern "C" function mask_inject(kind: u64): u64;
+extern "C" function mask_done(): void;

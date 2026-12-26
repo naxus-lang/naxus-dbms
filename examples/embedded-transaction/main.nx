@@ -1,0 +1,42 @@
+import { Database } from '../embedded/database.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  // The two keys belong to this application. Only initialize an absent pair.
+  initialize(id: u64, first: Slice<u8>, second: Slice<u8>, value: Slice<u8>): int {
+    let tx = this.db.begin(id);
+    if (tx == u64(0)) { return this.db.beginError(); }
+    let a = new List<int> {};
+    let b = new List<int> {};
+    let left = this.db.get(tx, first, a);
+    if (left != 0) {
+      if (left != 11) { this.db.rollback(tx); return left; }
+    }
+    let right = this.db.get(tx, second, b);
+    if (right != 0) {
+      if (right != 11) { this.db.rollback(tx); return right; }
+    }
+    if (left != right) { this.db.rollback(tx); return 2; }
+    if (left == 0) { return this.db.rollback(tx); }
+    let status = this.db.insert(tx, first, value);
+    if (status == 0) { status = this.db.insert(tx, second, value); }
+    if (status != 0) { this.db.rollback(tx); return status; }
+    status = this.db.commit(tx);
+    // An uncertain commit consumes the transaction. Never retry it.
+    if (status != 0) {
+      if (status != 8) { this.db.rollback(tx); }
+    }
+    return status;
+  }
+
+  run() {
+    let db = this.db.openPersistent("pair.kv");
+    if (db == u64(0)) { return double(this.db.openError()); }
+    let data: Array<u8, 3> = [u8(1), u8(2), u8(42)];
+    let status = this.initialize(db, data.slice(0,1), data.slice(1,2), data.slice(2,3));
+    let closed = this.db.close(db);
+    if (status != 0) { return double(status); }
+    return double(closed);
+  }
+}

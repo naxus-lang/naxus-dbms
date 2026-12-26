@@ -1,0 +1,86 @@
+import { Database } from '../embedded/database.nx';
+import { setting_value, timer, accepted } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  run() {
+    let n = int(setting_value(u64(0)));
+    let wide = int(setting_value(u64(1)));
+    let failure = int(setting_value(u64(2)));
+    timer(u64(0));
+    let db = this.db.openPersistent("store");
+    timer(u64(1));
+    if (failure == 1) {
+      if (db != u64(0)) { return 1.0; }
+      if (this.db.openError() != 2) { return 2.0; }
+      return 0.0;
+    }
+    if (db == u64(0)) { return 3.0; }
+    // Deleting alternating keys forces the free list past one slot.
+    let key: Array<u8, 2> = [u8(0), u8(0)];
+    let value: Array<u8, 1> = [u8(42)];
+    if (wide == 2) {
+      for (let i = 0; i < n; i = i + 1) {
+        let k = i;
+        if (i >= 1024) { k = (i - 1024) * 2; }
+        key[0] = u8(k / 256);
+        key[1] = u8(k % 256);
+        if (i < 1024) {
+          if (this.db.insert(db,key.slice(0,2),value.slice(0,1)) != 0) { return 15.0; }
+        } else {
+          if (this.db.delete(db,key.slice(0,2)) != 0) { return 16.0; }
+        }
+        accepted();
+      }
+      timer(u64(2));
+      let result = this.db.close(db);
+      timer(u64(3));
+      return double(result);
+    }
+    let data = new Array<u8, 65536> {};
+    let width = 1;
+    if (wide == 1) { width = 65536; }
+    for (let i = 0; i < n; i = i + 1) {
+      key[0] = u8(i % 128);
+      data[0] = u8(i % 251);
+      let status = 0;
+      if (i < 128) {
+        status = this.db.insert(db,key.slice(0,1),data.slice(0,width));
+      } else {
+        if (i % 5 == 0) {
+          let tx = this.db.begin(db);
+          if (this.db.delete(tx,key.slice(0,1)) != 0) { return 4.0; }
+          if (this.db.insert(tx,key.slice(0,1),data.slice(0,width)) != 0) { return 5.0; }
+          status = this.db.commit(tx);
+        } else {
+          status = this.db.update(db,key.slice(0,1),data.slice(0,width));
+        }
+      }
+      if (status != 0) {
+        if (failure != 2) { return 6.0; }
+        if (status != 7) { return 7.0; }
+        return double(this.db.close(db));
+      }
+      accepted();
+      if (i % 11 == 0) {
+        let tx = this.db.begin(db);
+        if (this.db.delete(tx,key.slice(0,1)) != 0) { return 8.0; }
+        if (this.db.rollback(tx) != 0) { return 9.0; }
+        let bytes = new List<int> {};
+        if (this.db.get(db,key.slice(0,1),bytes) != 0) { return 10.0; }
+        if (bytes.length() != width) { return 11.0; }
+        if (bytes[0] != i % 251) { return 12.0; }
+      }
+    }
+    if (failure == 2) { return 13.0; }
+    timer(u64(2));
+    let code = this.db.close(db);
+    timer(u64(3));
+    if (failure == 3) {
+      if (code != 7) { return 14.0; }
+      return 0.0;
+    }
+    return double(code);
+  }
+}

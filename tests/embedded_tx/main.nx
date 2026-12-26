@@ -1,0 +1,167 @@
+import { KvRow } from '../embedded/kv-row.nx';
+import { Database } from '../embedded/database.nx';
+import { tx_probe } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  value(id: u64, key: Slice<u8>, expected: int): boolean {
+    let bytes = new List<int> {};
+    let status = this.db.get(id, key, bytes);
+    if (expected < 0) {
+      if (bytes.length() != 0) { return false; }
+      return status == 0 - expected;
+    }
+    if (status != 0) { return false; }
+    if (bytes.length() != 1) { return false; }
+    return bytes[0] == expected;
+  }
+
+  visible(id: u64, lo: Slice<u8>, hi: Slice<u8>): boolean {
+    let rows = new List<KvRow> {};
+    let bytes = new List<int> {};
+    if (this.db.range(id, lo, hi, rows, bytes) != 0) { return false; }
+    if (rows.length() != 2) { return false; }
+    if (bytes.length() != 3) { return false; }
+    if (bytes[0] != 0) { return false; }
+    if (bytes[1] != 42) { return false; }
+    if (bytes[2] != 255) { return false; }
+    return rows[1].valueLength == 0;
+  }
+
+  run() {
+    let scenario = int(tx_probe(u64(0)));
+    let a: Array<u8, 5> = [u8(0),u8(1),u8(255),u8(42),u8(8)];
+    let db = this.db.openPersistent("store");
+    if (scenario == 1) {
+      if (db != u64(0)) { return 1.0; }
+      if (this.db.openError() != 9) { return 2.0; }
+      return 0.0;
+    }
+    if (db == u64(0)) { return 3.0; }
+    if (scenario == 2) {
+      if (this.visible(db, a.slice(0,1), a.slice(2,3)) == false) { return 4.0; }
+      return double(this.db.close(db));
+    }
+    if (scenario == 3) {
+      if (this.value(db, a.slice(0,1), 8) == false) { return 5.0; }
+      if (this.value(db, a.slice(2,3), -11) == false) { return 6.0; }
+      return double(this.db.close(db));
+    }
+    if (this.db.insert(db, a.slice(0,1), a.slice(4,5)) != 0) { return 7.0; }
+    // Put the stale-head and single-record compatibility fixtures on disk.
+    if (this.db.close(db) != 0) { return 80.0; }
+    db = this.db.openPersistent("store");
+    let tx = this.db.begin(db);
+    if (tx == u64(0)) { return 8.0; }
+    if (this.db.begin(db) != u64(0)) { return 9.0; }
+    if (this.db.beginError() != 9) { return 10.0; }
+    if (this.db.commit(db) != 2) { return 11.0; }
+    if (this.db.rollback(db) != 2) { return 12.0; }
+    if (this.db.close(tx) != 2) { return 13.0; }
+    if (tx_probe(u64(1)) != u64(0)) { return 14.0; }
+    if (this.db.update(tx, a.slice(0,1), a.slice(3,4)) != 0) { return 15.0; }
+    if (this.value(tx, a.slice(0,1), 42) == false) { return 16.0; }
+    if (this.db.insert(tx, a.slice(1,2), a.slice(4,5)) != 0) { return 17.0; }
+    if (this.db.delete(tx, a.slice(1,2)) != 0) { return 18.0; }
+    if (this.value(tx, a.slice(1,2), -11) == false) { return 19.0; }
+    if (this.db.insert(tx, a.slice(2,3), a.slice(0,0)) != 0) { return 20.0; }
+    if (this.visible(tx, a.slice(0,1), a.slice(2,3)) == false) { return 21.0; }
+    if (this.value(db, a.slice(0,1), 8) == false) { return 22.0; }
+    if (this.value(db, a.slice(2,3), -11) == false) { return 23.0; }
+    if (this.db.delete(db, a.slice(0,1)) != 9) { return 24.0; }
+    if (this.db.openPersistent("./store") != u64(0)) { return 25.0; }
+
+    let other = this.db.openPersistent("other");
+    let second = this.db.begin(other);
+    if (this.db.insert(second, a.slice(0,1), a.slice(4,5)) != 0) { return 26.0; }
+    if (this.db.commit(second) != 0) { return 27.0; }
+    if (this.db.close(other) != 0) { return 28.0; }
+    if (tx_probe(u64(2)) != u64(0)) { return 29.0; }
+    if (scenario >= 6) {
+      if (scenario == 6) {
+        if (this.db.commit(tx) != 7) { return 65.0; }
+      } else {
+        if (this.value(tx, a.slice(0,1), -7) == false) { return 66.0; }
+      }
+      if (this.db.commit(tx) != 12) { return 67.0; }
+      if (this.db.rollback(tx) != 0) { return 68.0; }
+      return double(this.db.close(db));
+    }
+    if (scenario == 5) {
+      if (this.db.commit(tx) != 10) { return 30.0; }
+      if (this.db.rollback(tx) != 0) { return 31.0; }
+      return double(this.db.close(db));
+    }
+    if (scenario == 4) {
+      tx_probe(u64(3));
+      if (this.db.commit(tx) != 8) { return 32.0; }
+      if (this.db.commit(tx) != 2) { return 33.0; }
+      if (this.db.rollback(tx) != 2) { return 34.0; }
+      if (this.db.begin(db) != u64(0)) { return 35.0; }
+      if (this.db.beginError() != 8) { return 36.0; }
+      if (this.db.delete(db, a.slice(0,1)) != 8) { return 37.0; }
+      return double(this.db.close(db));
+    }
+    if (this.db.commit(tx) != 0) { return 38.0; }
+    if (this.db.commit(tx) != 2) { return 39.0; }
+    if (this.visible(db, a.slice(0,1), a.slice(2,3)) == false) { return 40.0; }
+    if (tx_probe(u64(4)) != u64(0)) { return 41.0; }
+    tx = this.db.begin(db);
+    if (this.db.delete(tx, a.slice(0,1)) != 0) { return 42.0; }
+    if (this.db.rollback(tx) != 0) { return 43.0; }
+    if (this.db.rollback(tx) != 2) { return 44.0; }
+    if (this.db.commit(this.db.begin(db)) != 0) { return 45.0; }
+    tx = this.db.begin(db);
+    if (this.db.delete(tx, a.slice(0,1)) != 0) { return 46.0; }
+    if (this.db.insert(tx, a.slice(2,3), a.slice(1,2)) != 5) { return 47.0; }
+    if (this.db.commit(tx) != 12) { return 48.0; }
+    if (this.value(tx, a.slice(0,1), -12) == false) { return 49.0; }
+    if (this.db.rollback(tx) != 0) { return 50.0; }
+    tx = this.db.begin(db);
+    if (this.db.update(tx, a.slice(1,2), a.slice(3,4)) != 11) { return 51.0; }
+    if (this.db.commit(tx) != 12) { return 52.0; }
+    if (this.db.rollback(tx) != 0) { return 53.0; }
+    tx = this.db.begin(db);
+    if (this.db.delete(tx, a.slice(1,1)) != 2) { return 54.0; }
+    if (this.db.commit(tx) != 12) { return 55.0; }
+    if (this.db.rollback(tx) != 0) { return 56.0; }
+    tx = this.db.begin(db);
+    if (this.db.delete(tx, a.slice(0,1)) != 0) { return 57.0; }
+    if (this.db.close(db) != 0) { return 58.0; }
+    if (this.db.commit(tx) != 2) { return 59.0; }
+
+    let repeated = this.db.openPersistent("repeated");
+    for (let i = 0; i < 100; i = i + 1) {
+      tx = this.db.begin(repeated);
+      if (this.db.insert(tx, a.slice(0,1), a.slice(1,2)) != 0) { return 69.0; }
+      if (this.db.update(tx, a.slice(0,1), a.slice(3,4)) != 0) { return 70.0; }
+      if (this.value(tx, a.slice(0,1), 42) == false) { return 71.0; }
+      if (this.db.delete(tx, a.slice(0,1)) != 0) { return 72.0; }
+      if (this.db.insert(tx, a.slice(0,1), a.slice(4,5)) != 0) { return 73.0; }
+      if (i < 99) {
+        if (this.db.rollback(tx) != 0) { return 74.0; }
+      } else {
+        if (this.db.commit(tx) != 0) { return 75.0; }
+      }
+    }
+    if (this.db.close(repeated) != 0) { return 76.0; }
+    let batch = this.db.openPersistent("batch");
+    let key: Array<u8, 1> = [u8(0)];
+    for (let round = 0; round < 2; round = round + 1) {
+      tx = this.db.begin(batch);
+      for (let i = 0; i < 64; i = i + 1) {
+        key[0] = u8(i);
+        if (this.db.insert(tx, key.slice(0,1), a.slice(4,5)) != 0) { return 60.0; }
+      }
+      if (round == 0) {
+        if (this.db.insert(tx, a.slice(2,3), a.slice(4,5)) != 6) { return 61.0; }
+        if (this.db.commit(tx) != 12) { return 62.0; }
+        if (this.db.rollback(tx) != 0) { return 63.0; }
+      } else {
+        if (this.db.commit(tx) != 0) { return 64.0; }
+      }
+    }
+    return double(this.db.close(batch));
+  }
+}

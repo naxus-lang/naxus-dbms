@@ -21,7 +21,7 @@ def build(sdk, output=None, faults=False):
         shutil.copytree(ROOT/"src/sql", work/"src")
         shutil.copytree(ROOT/"src/platform", work/"platform")
         shutil.copytree(ROOT/"src/engine", work/"engine", ignore=shutil.ignore_patterns("row-policy.nx"))
-        shutil.copyfile(work/"src/storage/plain.nx", work/"engine/adapter/row-policy.nx")
+        shutil.copyfile(work/"engine/adapter/plain.nx", work/"engine/adapter/row-policy.nx")
         (work / "naxus.toml").write_text(
             'name = "naxus-dbms"\nversion = "0.1.0"\ntype = "application"\ntarget = "native"\n')
         sp.run([nx, "check"], cwd=work, check=True)

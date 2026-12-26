@@ -13,19 +13,19 @@ static U pair_offset(U stride, U index) {
 
 typedef struct { U pos, bytes, seq; unsigned char *image; } HeadSlot;
 
-static HeadSlot read_slot(int h, U stride, U index, U id) {
-    U pos = pair_offset(stride,index);
+// Both containers use a guarded variable length and a checksummed image.
+static HeadSlot read_slot(int h, U stride, U pos, U id, int kv) {
     unsigned char tag[PAIR_TAG];
     read_at(h,tag,sizeof tag,pos);
     U bytes = unpack(tag,8);
-    if (bytes<PREFIX || bytes>stride-PAIR_TAG || unpack(tag+8,8)!=~bytes)
+    if (bytes<PREFIX || bytes>PREFIX+8+ENTRY*(1ULL<<26) || bytes>stride-PAIR_TAG || unpack(tag+8,8)!=~bytes)
         return (HeadSlot){0};
     unsigned char *p = malloc(bytes);
     if (!p) exit(7);
     read_at(h,p,bytes,pos+PAIR_TAG);
-    int numbered = !memcmp(p,"NXA3",4);
+    int numbered = !memcmp(p,kv ? "NXH3" : "NXA3",4);
     U prefix = PREFIX+(numbered ? 8 : 0);
-    if ((!numbered && memcmp(p,"NXA2",4)) || bytes<prefix || (bytes-prefix)%ENTRY ||
+    if ((!numbered && (kv || memcmp(p,"NXA2",4))) || bytes<prefix || (bytes-prefix)%ENTRY ||
         (bytes-prefix)/ENTRY>(1ULL<<26) || unpack(p+4,8)!=id ||
         unpack(p+20,8)!=~unpack(p+12,8) || (numbered && !unpack(p+PREFIX,8)) ||
         unpack(p+28,4)!=crc32(crc32(0,p,28),p+HEAD,(uInt)(bytes-HEAD))) {
@@ -42,7 +42,8 @@ static U select_pair(int h, struct stat *st, unsigned char *b, U *total) {
     if (st->st_nlink!=1 || stride<PAIR_PAGE || stride>(1ULL<<31) || (stride&(stride-1)) ||
         unpack(b+20,8)!=~stride || unpack(b+28,4)!=crc32(0,b,28) ||
         *total!=pair_offset(stride,2)) exit(2);
-    HeadSlot a = read_slot(h,stride,0,id), c = read_slot(h,stride,1,id);
+    HeadSlot a = read_slot(h,stride,pair_offset(stride,0),id,0);
+    HeadSlot c = read_slot(h,stride,pair_offset(stride,1),id,0);
     if (!a.image && !c.image) exit(2);
     pair_damaged = !a.image || !c.image;
     HeadSlot best = !a.image || (c.image && c.seq>a.seq) ? c : a;

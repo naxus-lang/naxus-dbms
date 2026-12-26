@@ -1,0 +1,125 @@
+import { KvRow } from '../embedded/kv-row.nx';
+import { Database } from '../embedded/database.nx';
+import { observe } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  scan(id: u64, lo: Slice<u8>, hi: Slice<u8>, first: int, status: int): boolean {
+    let rows = new List<KvRow> {};
+    let bytes = new List<int> {};
+    if (this.db.range(id,lo,hi,rows,bytes) != status) { return false; }
+    if (status != 0) {
+      if (rows.length() != 0) { return false; }
+      return bytes.length() == 0;
+    }
+    let fromKey = int(lo[0]);
+    if (rows.length() != int(hi[0]) - fromKey + 1) { return false; }
+    for (let i = 0; i < rows.length(); i = i + 1) {
+      let r = rows[i];
+      let k = fromKey + i;
+      if (r.keyLength != 1) { return false; }
+      if (bytes[r.keyOffset] != k) { return false; }
+      let value = k;
+      if (k == 0) { value = first; }
+      if (value < 0) {
+        if (r.valueLength != 0) { return false; }
+      } else {
+        if (r.valueLength != 521) { return false; }
+        if (bytes[r.valueOffset] != value) { return false; }
+        if (bytes[r.valueOffset + 1] != 165) { return false; }
+        if (bytes[r.valueOffset + 520] != 249) { return false; }
+      }
+    }
+    return true;
+  }
+
+  run() {
+    let mode = int(observe(u64(0)));
+    let keys: Array<u8, 5> = [u8(0),u8(15),u8(64),u8(191),u8(0)];
+    let data = new Array<u8, 521> {};
+    data[1] = u8(165);
+    data[520] = u8(249);
+    let id = u64(0);
+    if (mode == 0) { id = this.db.openPersistent("store"); }
+    if (mode == 1) { id = this.db.openTemporary(); }
+    if (mode == 2) { id = this.db.openMemory(); }
+    if (id == u64(0)) { return 1.0; }
+    for (let i = 0; i < 192; i = i + 1) {
+      keys[4] = u8(i);
+      data[0] = u8(i);
+      if (this.db.insert(id,keys.slice(4,5),data.slice(0,521)) != 0) { return 2.0; }
+    }
+    if (mode == 0) {
+      if (this.db.close(id) != 0) { return 3.0; }
+      id = this.db.openPersistent("store");
+    }
+    let first = new List<int> {};
+    if (this.db.get(id,keys.slice(0,1),first) != 0) { return 24.0; }
+    if (first.length() != 521) { return 25.0; }
+    observe(u64(1));
+    if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,0) == false) { return 4.0; }
+    observe(u64(2));
+    let hit = new List<int> {};
+    if (this.db.get(id,keys.slice(0,1),hit) != 0) { return 26.0; }
+    if (hit.length() != 521) { return 27.0; }
+    if (hit[0] != 0) { return 28.0; }
+    let miss = new List<int> {};
+    if (this.db.get(id,keys.slice(3,4),miss) != 0) { return 29.0; }
+    if (miss.length() != 521) { return 30.0; }
+    if (miss[0] != 191) { return 31.0; }
+    observe(u64(3));
+    if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,0) == false) { return 32.0; }
+    observe(u64(4));
+    if (mode == 0) {
+      if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,2) == false) { return 5.0; }
+    }
+    if (mode == 1) {
+      if (this.scan(id,keys.slice(2,3),keys.slice(3,4),0,7) == false) { return 6.0; }
+    }
+    observe(u64(5));
+    if (this.scan(id,keys.slice(0,1),keys.slice(3,4),0,0) == false) { return 7.0; }
+    observe(u64(6));
+    if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,0) == false) { return 8.0; }
+    // A second handle can have identical offsets and different contents.
+    let other = u64(0);
+    if (mode == 0) { other = this.db.openPersistent("other"); }
+    if (mode == 1) { other = this.db.openTemporary(); }
+    if (mode == 2) { other = this.db.openMemory(); }
+    for (let i = 0; i < 16; i = i + 1) {
+      keys[4] = u8(i);
+      data[0] = u8(i);
+      if (i == 0) { data[0] = u8(248); }
+      if (this.db.insert(other,keys.slice(4,5),data.slice(0,521)) != 0) { return 19.0; }
+    }
+    if (mode == 0) {
+      if (this.db.close(other) != 0) { return 20.0; }
+      other = this.db.openPersistent("other");
+    }
+    if (this.scan(other,keys.slice(0,1),keys.slice(1,2),248,0) == false) { return 21.0; }
+    if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,0) == false) { return 22.0; }
+    if (this.db.close(other) != 0) { return 23.0; }
+    observe(u64(7));
+    data[0] = u8(221);
+    for (let i = 0; i < 2; i = i + 1) {
+      let tx = this.db.begin(id);
+      if (this.db.update(tx,keys.slice(0,1),data.slice(0,521)) != 0) { return 9.0; }
+      if (this.scan(tx,keys.slice(0,1),keys.slice(1,2),221,0) == false) { return 10.0; }
+      if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,0) == false) { return 11.0; }
+      if (i == 0) {
+        if (this.db.rollback(tx) != 0) { return 12.0; }
+        if (this.scan(id,keys.slice(0,1),keys.slice(1,2),0,0) == false) { return 13.0; }
+        observe(u64(8));
+      } else {
+        if (this.db.commit(tx) != 0) { return 14.0; }
+      }
+    }
+    if (this.scan(id,keys.slice(0,1),keys.slice(1,2),221,0) == false) { return 15.0; }
+    observe(u64(9));
+    if (this.db.delete(id,keys.slice(0,1)) != 0) { return 16.0; }
+    if (this.db.insert(id,keys.slice(0,1),data.slice(0,0)) != 0) { return 17.0; }
+    if (this.scan(id,keys.slice(0,1),keys.slice(3,4),-1,0) == false) { return 18.0; }
+    observe(u64(10));
+    return double(this.db.close(id));
+  }
+}

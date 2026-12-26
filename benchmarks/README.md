@@ -4,6 +4,63 @@
 
 分析用の集計では ClickHouse と DuckDB を加えて 5 製品で比較します。トランザクションと更新競合の試験は従来の 3 製品が対象です。
 
+## M29.10.1.7　独立アプリの組み込み KV
+
+DBMS リポジトリ直下で実行します。macOS arm64、固定 SDK、Python 3.12、Xcode コマンドラインツールを使います。永続 DB の外部照合用に kv-bulk を先にビルドします。出力先は毎回新しいディレクトリを指定します。
+
+```sh
+py=.work/layout312/bin/python
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m benchmarks.workloads.embedded .work/sdk .work/kv-report --rounds 8
+```
+
+3方式は同一の [Naxus アプリ](embedded/main.nx) を使い、通常の Release 版に [観測用の C コード](embedded/host.c) をリンクします。サーバーや IDE は不要です。任意の PostgreSQL 対照を加える場合は最後のコマンドに `--postgres` を付けます。pg_config、サーバーの各ツール、psql、libpq が必要です。各回の対照専用に空のクラスタを初期化し、専用の Unix ソケットで接続します。TCP 待受は無効です。既存のインスタンスには接続しません。
+
+[実行と集計](workloads/embedded.py)は同じビルドを繰り返し使い、各組の順序を反転して次の組で開始位置を変えます。計時には DB 作成、予熱、結果検査、容量の観測、再オープンを含めません。各方式の JSON に操作別の予熱16件と本測定512件を ns 単位で保存します。summary.json は各巡で昇順の256、487、507番目を選び、巡間の中央値を µs で示します。bytes と live_heap はバイト単位です。永続の各観測点で wal_bytes を記録します。3方式とも最後の close の時間を close_ns に分け、その巡間中央値を close_us で示します。旧アプリで取得できない場合は集計しません。対照の各 JSON に PostgreSQL の同期設定を残します。environment.json にビルド環境とソースのハッシュを記録します。測定中に別の重い試験を重ねないでください。
+
+前後比較では、変更前の DBMS で同じ測定アプリをビルドし、その実行ファイルを --baseline で指定します。自身でビルドした信頼できるファイルを使用してください。各方式で旧版と新版を隣り合わせて測り、偶数巡ではすべての順番を逆にします。比較元の結果は baseline- で始まる方式名に分けて記録します。PostgreSQL 対照は各巡1回です。
+
+```sh
+# 変更前のツリーで保存
+"$py" -B -m tools.build.embedded .work/sdk benchmarks/embedded .work/kv-before
+# 変更後のツリーで実行。別ツリーの場合は比較元のパスを読み替えます。
+"$py" -B -m benchmarks.workloads.embedded .work/sdk .work/kv-paired --baseline .work/kv-before --postgres --rounds 8
+```
+
+### メモリ方式の単一取得を調べる
+
+[原因調査用のコマンド](workloads/embedded_get.py)は同じ独立アプリの通常版と、一時ディレクトリに作った診断用の2種類のビルドを比較します。出力先は新しいパスを指定します。専用 SDK を使い、他の負荷試験が止まっている時間に実行します。PostgreSQL は不要です。
+
+```sh
+.work/layout312/bin/python -B -m benchmarks.workloads.embedded_get .work/sdk .work/get-profile --rounds 12
+```
+
+単一取得中にシグナルマスクを保存する範囲を切り替えます。通常版が original（M29.10.1.7 は setjmp、M29.10.1.8 は sigsetjmp の保存フラグ0）、診断版で全保存が saved、bk_get だけ省略が skip_bk_get、全省略が skip_all です。回復点の数と区間の時間は別の観測用ビルドで trace_saved と trace_all に記録します。診断用の変更は一時コピーだけに適用し、計測後に実行ファイルを破棄します。
+
+summary.json には単一取得の p50、p95、p99 を µs 単位で出力します。phase_p50 は予熱を除き、取得ごとに指定区間を合計してから中央値を求めます。観測用の各巡の JSON の trace は、区間ごとに経過 ns、回復点の設置回数、そのうち bk_get の回数の順です。[結果と判断の範囲](../../naxus-docs/development/dbms/embedded.md)
+
+### 永続書き込みの時間を分ける
+
+[実行・集計](workloads/embedded_write.py)は、永続方式で通常版と[計測用のコード](drivers/embedded_write.h)を一時コピーに加えた版を比較します。独立アプリは共通で、同期と世代公開は通常どおり実行します。先に kv-bulk をビルドし、新しい出力先を指定します。
+
+```sh
+.work/layout312/bin/python -B -m benchmarks.workloads.embedded_write .work/sdk .work/write-profile --rounds 8
+```
+
+--baseline で信頼できる旧版の測定アプリ、--postgres で専用の PostgreSQL を追加できます。各巡の trace は予熱16件を含む操作別の19区間の時間（ns）、同期回数、追記 WAL、今回書き戻した変更ページと管理情報のバイト数、ページ書き込みの分割数です。M29.10.1.9 からは要求の先頭で以前の世代の書き戻しが進む場合があります。M29.10.1.10 以降の2世代形式では、通常公開時の head_inspect に既存ファイルのオープンと照合を含め、head_bytes に書き込んだ長さ情報も含めます。M29.10.1.13 からは管理ファイルを初めて更新する時だけ開き、以後の head_inspect はパスと保持中の FD の照合を含みます。head_close は保持を続ける場合も同期後の計測点間の時間を含みます。初期化と拡張では固定ヘッダーと両領域を書き込みます。実行しない区間は0、複数回実行する区間は合算します。summary.json の trace.breakdown は各要求内で区間を合計してから集計します。phase_ で始まる6区間は重複しません。all_syncs は WAL 同期と今回実行した書き戻しの同期の合計です。largest_excess_count は各巡の遅い6件で、残りの要求の中央値から最も長く延びた区間の出現回数です。[調査結果と制約](../../naxus-docs/development/dbms/embedded.md)
+
+### キャッシュ容量を超える範囲検索
+
+[配置別の独立アプリ](embedded_range/main.nx)は32バイトの値を4,096件登録して閉じ、再オープン後に16件ずつ512回読みます。キー順に登録する条件と、i × 73 mod 4,096 の順に登録する条件で検索順は同じです。予熱は行いません。OS のファイルキャッシュは維持します。接続時の検査と登録の時間は含めません。
+
+```sh
+py=.work/layout312/bin/python
+"$py" -B -m tools.build.build .work/sdk
+"$py" -B -m benchmarks.workloads.embedded_range .work/sdk .work/kv-range --rounds 8
+```
+
+--baseline には同じ benchmarks/embedded_range を変更前にビルドした実行ファイルを指定できます。新旧の実行順は巡ごとに反転します。各検索でキーと値を照合し、終了後に全件、取引番号、領域、WAL 回収を検査します。summary.json は各巡の p50 / p95 / p99 の中央値と全巡の最大時間を µs で、各巡のファイルは個々の所要時間を ns で示します。[3方式の測定と配置別の結果](../../naxus-docs/development/dbms/embedded.md)
+
 ## M29.2 の PostgreSQL 試験
 
 [公開率と配置](workloads/access.py)、[本文取得率と集計回数](workloads/body_access.py)を PostgreSQL サーバーの内部で計時します。接続ごとの一時表と `pg_temp` の関数を使います。実行前に試験用の pg が停止していることを確認し、リポジトリ直下で実行します。

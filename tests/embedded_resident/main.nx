@@ -1,0 +1,85 @@
+import { Database } from '../embedded/database.nx';
+import { observe } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  read(id: u64, key: Slice<u8>, expected: int): boolean {
+    let value = new List<int> {};
+    let code = this.db.get(id,key,value);
+    if (expected < 0) {
+      if (value.length() != 0) { return false; }
+      return code == 0 - expected;
+    }
+    if (code != 0) { return false; }
+    if (value.length() != 1) { return false; }
+    return value[0] == expected;
+  }
+
+  run() {
+    let data: Array<u8, 4> = [u8(0),u8(8),u8(42),u8(99)];
+    if (observe(u64(0)) != u64(0)) { return 1.0; }
+    let a = this.db.openPersistent("store");
+    let b = this.db.openPersistent("other");
+    if (this.db.insert(a,data.slice(0,1),data.slice(1,2)) != 0) { return 2.0; }
+    if (this.db.insert(b,data.slice(0,1),data.slice(2,3)) != 0) { return 3.0; }
+    // Exercise the on-disk index cache, not reads from the WAL overlay.
+    if (this.db.close(a) != 0) { return 34.0; }
+    if (this.db.close(b) != 0) { return 35.0; }
+    a = this.db.openPersistent("store");
+    b = this.db.openPersistent("other");
+    for (let i = 0; i < 200; i = i + 1) {
+      if (this.read(a,data.slice(0,1),8) == false) { return 4.0; }
+      if (this.read(b,data.slice(0,1),42) == false) { return 5.0; }
+    }
+    if (observe(u64(1)) != u64(0)) { return 6.0; }
+    for (let i = 0; i < 2; i = i + 1) {
+      let tx = this.db.begin(a);
+      if (this.db.update(tx,data.slice(0,1),data.slice(3,4)) != 0) { return 7.0; }
+      if (this.read(tx,data.slice(0,1),99) == false) { return 8.0; }
+      if (this.read(a,data.slice(0,1),8) == false) { return 9.0; }
+      if (this.read(b,data.slice(0,1),42) == false) { return 10.0; }
+      if (i == 0) {
+        if (this.db.rollback(tx) != 0) { return 11.0; }
+        if (this.read(a,data.slice(0,1),8) == false) { return 12.0; }
+      } else {
+        if (this.db.commit(tx) != 0) { return 13.0; }
+      }
+    }
+    if (this.read(a,data.slice(0,1),99) == false) { return 14.0; }
+    // Corrupt the published root, after draining dirty pages.
+    if (this.db.close(a) != 0) { return 36.0; }
+    a = this.db.openPersistent("store");
+    if (observe(u64(2)) != u64(0)) { return 15.0; }
+    if (this.read(a,data.slice(0,1),-2) == false) { return 16.0; }
+    if (this.read(b,data.slice(0,1),42) == false) { return 17.0; }
+    if (observe(u64(3)) != u64(0)) { return 18.0; }
+    if (this.read(a,data.slice(0,1),99) == false) { return 19.0; }
+    if (observe(u64(4)) != u64(0)) { return 20.0; }
+    if (this.read(a,data.slice(0,1),-7) == false) { return 21.0; }
+    if (observe(u64(5)) != u64(0)) { return 22.0; }
+    if (this.read(a,data.slice(0,1),99) == false) { return 23.0; }
+    if (observe(u64(6)) != u64(0)) { return 24.0; }
+    if (this.read(a,data.slice(0,1),99) == false) { return 25.0; }
+    if (this.db.close(a) != 0) { return 26.0; }
+    if (this.db.close(b) != 0) { return 27.0; }
+    if (observe(u64(7)) != u64(0)) { return 28.0; }
+
+    // Grow beyond the retained arena limit, then reuse the same handle.
+    let large = this.db.openPersistent("large");
+    let key: Array<u8, 1> = [u8(0)];
+    let block = new Array<u8, 16384> {};
+    let group = this.db.begin(large);
+    for (let i = 0; i < 64; i = i + 1) {
+      key[0] = u8(i);
+      block[0] = key[0];
+      block[16383] = u8(255 - i);
+      if (this.db.insert(group,key.slice(0,1),block.slice(0,16384)) != 0) { return 29.0; }
+    }
+    if (this.db.commit(group) != 0) { return 30.0; }
+    if (this.db.update(large,data.slice(0,1),data.slice(3,4)) != 0) { return 31.0; }
+    if (this.read(large,data.slice(0,1),99) == false) { return 32.0; }
+    if (this.db.close(large) != 0) { return 33.0; }
+    return double(observe(u64(8)));
+  }
+}

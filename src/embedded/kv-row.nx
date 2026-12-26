@@ -1,0 +1,7 @@
+// Byte offsets in the caller's shared result list, in key order.
+struct KvRow {
+  keyOffset: int;
+  keyLength: int;
+  valueOffset: int;
+  valueLength: int;
+}

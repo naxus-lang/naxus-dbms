@@ -1,0 +1,86 @@
+import { Database } from '../embedded/database.nx';
+import { KvRow } from '../embedded/kv-row.nx';
+import { probe } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  check(id: u64, key: Slice<u8>, expected: int): boolean {
+    let v = new List<int> {};
+    if (this.db.get(id,key,v) != 0) { return false; }
+    if (v.length() != 1) { return false; }
+    return v[0] == expected;
+  }
+
+  run() {
+    let mode = int(probe(u64(0)));
+    let id = u64(0);
+    if (mode == 1) { id = this.db.openTemporary(); }
+    else {
+      if (mode == 2) { id = this.db.openMemory(); }
+      else { id = this.db.openPersistent("store"); }
+    }
+    if (id == u64(0)) { return 1.0; }
+    if (mode == 4) { return double(this.db.close(id)); }
+    let k: Array<u8, 3> = [u8(0),u8(1),u8(255)];
+    let v: Array<u8, 1> = [u8(0)];
+    if (this.db.insert(id,k.slice(1,2),v.slice(0,1)) != 0) { return 2.0; }
+    probe(u64(3));
+    for (let i = 0; i < 130; i = i + 1) {
+      let tx = this.db.begin(id);
+      if (tx == u64(0)) { return 3.0; }
+      for (let j = 0; j < 4; j = j + 1) {
+        let expected = i + 4 - j;
+        v[0] = u8(expected);
+        if (this.db.update(tx,k.slice(1,2),v.slice(0,1)) != 0) { return 4.0; }
+        v[0] = u8(255);
+        if (this.check(tx,k.slice(1,2),expected) == false) { return 5.0; }
+        if (this.check(id,k.slice(1,2),i) == false) { return 6.0; }
+        if (mode == 3) {
+          if (i == 9) {
+            if (j == 1) {
+              if (probe(u64(1)) != u64(0)) { return 7.0; }
+            }
+          }
+        }
+      }
+      let rows = new List<KvRow> {};
+      let data = new List<int> {};
+      if (this.db.range(tx,k.slice(0,1),k.slice(2,3),rows,data) != 0) { return 8.0; }
+      if (rows.length() != 1) { return 9.0; }
+      if (data.length() != 2) { return 9.0; }
+      if (data[1] != i + 1) { return 10.0; }
+      if (this.db.commit(tx) != 0) { return 11.0; }
+    }
+    if (probe(u64(2)) != u64(0)) { return 12.0; }
+    // Roll back after 64 changes, with and without a rejected 65th input.
+    for (let i = 0; i < 2; i = i + 1) {
+      let tx = this.db.begin(id);
+      for (let j = 0; j < 64; j = j + 1) {
+        if (this.db.update(tx,k.slice(1,2),v.slice(0,1)) != 0) { return 13.0; }
+      }
+      if (this.check(tx,k.slice(1,2),255) == false) { return 14.0; }
+      if (i == 1) {
+        if (this.db.insert(tx,k.slice(1,2),v.slice(0,1)) != 6) { return 15.0; }
+        if (this.db.commit(tx) != 12) { return 16.0; }
+      }
+      if (this.db.rollback(tx) != 0) { return 17.0; }
+      if (this.check(id,k.slice(1,2),130) == false) { return 18.0; }
+    }
+    // Keep a private suffix larger than one MiB through an intervening
+    // committed read, then release it without publishing any of it.
+    let tx = this.db.begin(id);
+    let large = new Array<u8, 16384> {};
+    for (let j = 0; j < 64; j = j + 1) {
+      large[16383] = u8(j);
+      if (this.db.update(tx,k.slice(1,2),large.slice(0,16384)) != 0) { return 19.0; }
+    }
+    if (this.check(id,k.slice(1,2),130) == false) { return 20.0; }
+    let bytes = new List<int> {};
+    if (this.db.get(tx,k.slice(1,2),bytes) != 0) { return 21.0; }
+    if (bytes.length() != 16384) { return 22.0; }
+    if (bytes[16383] != 63) { return 23.0; }
+    if (this.db.rollback(tx) != 0) { return 24.0; }
+    return double(this.db.close(id));
+  }
+}

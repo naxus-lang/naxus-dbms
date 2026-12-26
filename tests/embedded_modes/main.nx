@@ -1,0 +1,155 @@
+import { KvRow } from '../embedded/kv-row.nx';
+import { Database } from '../embedded/database.nx';
+import { mode_probe } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  value(id: u64, key: Slice<u8>, expected: int): boolean {
+    let bytes = new List<int> {};
+    let status = this.db.get(id, key, bytes);
+    if (expected < 0) {
+      if (bytes.length() != 0) { return false; }
+      return status == 0 - expected;
+    }
+    if (status != 0) { return false; }
+    if (bytes.length() != 1) { return false; }
+    return bytes[0] == expected;
+  }
+
+  visible(id: u64, lo: Slice<u8>, hi: Slice<u8>): boolean {
+    let rows = new List<KvRow> {};
+    let bytes = new List<int> {};
+    if (this.db.range(id, lo, hi, rows, bytes) != 0) { return false; }
+    if (rows.length() != 2) { return false; }
+    if (bytes.length() != 3) { return false; }
+    if (bytes[0] != 0) { return false; }
+    if (bytes[1] != 42) { return false; }
+    if (bytes[2] != 255) { return false; }
+    return rows[1].valueLength == 0;
+  }
+
+  run() {
+    let mode = int(mode_probe(u64(0)));
+    let inject = false;
+    if (mode != 0) { inject = mode_probe(u64(12)) == u64(1); }
+    let a: Array<u8, 5> = [u8(0),u8(1),u8(255),u8(42),u8(8)];
+    let id = u64(0);
+    if (mode == 0) { id = this.db.openPersistent("store"); }
+    if (mode == 1) { id = this.db.openTemporary(); }
+    if (mode == 2) { id = this.db.openMemory(); }
+    if (mode == 3) {
+      if (this.db.openTemporary() != u64(0)) { return 1.0; }
+      if (this.db.openError() != 7) { return 2.0; }
+      return 0.0;
+    }
+    if (id == u64(0)) { return 3.0; }
+    if (this.value(id,a.slice(0,1),-11) == false) { return 4.0; }
+    if (this.db.insert(id,a.slice(0,1),a.slice(4,5)) != 0) { return 5.0; }
+    if (this.db.insert(id,a.slice(0,1),a.slice(4,5)) != 5) { return 6.0; }
+    if (this.db.insert(id,a.slice(1,2),a.slice(4,5)) != 0) { return 7.0; }
+    let other = u64(0);
+    if (mode == 1) { other = this.db.openTemporary(); }
+    else { other = this.db.openMemory(); }
+    if (this.value(other,a.slice(0,1),-11) == false) { return 8.0; }
+    if (this.db.insert(other,a.slice(0,1),a.slice(1,2)) != 0) { return 9.0; }
+    for (let i = 0; i < 3; i = i + 1) {
+      let tx = this.db.begin(id);
+      if (this.db.delete(tx,a.slice(0,1)) != 0) { return 10.0; }
+      if (this.db.delete(tx,a.slice(1,2)) != 0) { return 11.0; }
+      if (this.db.insert(tx,a.slice(0,1),a.slice(3,4)) != 0) { return 12.0; }
+      if (this.db.insert(tx,a.slice(2,3),a.slice(0,0)) != 0) { return 13.0; }
+      if (this.visible(tx,a.slice(0,1),a.slice(2,3)) == false) { return 14.0; }
+      if (this.value(id,a.slice(0,1),8) == false) { return 15.0; }
+      if (this.db.update(id,a.slice(0,1),a.slice(1,2)) != 9) { return 16.0; }
+      if (i == 2) {
+        if (this.db.commit(tx) != 0) { return 17.0; }
+      } else {
+        if (i == 1) {
+          if (inject) {
+            mode_probe(u64(1));
+            if (this.db.commit(tx) != 7) { return 18.0; }
+            mode_probe(u64(3));
+            if (this.db.commit(tx) != 12) { return 19.0; }
+          }
+        }
+        if (this.db.rollback(tx) != 0) { return 20.0; }
+        if (this.value(id,a.slice(1,2),8) == false) { return 21.0; }
+        if (this.value(id,a.slice(2,3),-11) == false) { return 22.0; }
+      }
+    }
+    if (this.visible(id,a.slice(0,1),a.slice(2,3)) == false) { return 23.0; }
+    let empty = new List<int> {};
+    if (this.db.get(id,a.slice(2,3),empty) != 0) { return 24.0; }
+    if (empty.length() != 0) { return 25.0; }
+    if (inject) {
+      mode_probe(u64(2));
+      if (this.value(id,a.slice(0,1),-7) == false) { return 26.0; }
+      mode_probe(u64(3));
+    }
+    if (this.value(other,a.slice(0,1),1) == false) { return 27.0; }
+    if (this.db.close(other) != 0) { return 28.0; }
+    mode_probe(u64(4));
+    for (let i = 0; i < 100; i = i + 1) {
+      if (this.value(id,a.slice(0,1),42) == false) { return 29.0; }
+    }
+    mode_probe(u64(5));
+    let data = new Array<u8, 1024> {};
+    for (let i = 0; i < 1023; i = i + 1) { data[i] = u8(i % 256); }
+    let key: Array<u8, 2> = [u8(1),u8(0)];
+    for (let i = 0; i < 4; i = i + 1) {
+      let tx = this.db.begin(id);
+      for (let j = 0; j < 64; j = j + 1) {
+        key[1] = u8(i * 64 + j);
+        data[1023] = key[1];
+        if (this.db.insert(tx,key.slice(0,2),data.slice(0,1024)) != 0) { return 30.0; }
+      }
+      if (this.db.commit(tx) != 0) { return 31.0; }
+    }
+    mode_probe(u64(6));
+    for (let i = 0; i < 256; i = i + 1) {
+      key[1] = u8(i);
+      let bytes = new List<int> {};
+      if (this.db.get(id,key.slice(0,2),bytes) != 0) { return 32.0; }
+      if (bytes.length() != 1024) { return 33.0; }
+      for (let j = 0; j < 1023; j = j + 1) {
+        if (bytes[j] != int(data[j])) { return 47.0; }
+      }
+      if (bytes[1023] != i) { return 34.0; }
+    }
+    mode_probe(u64(7));
+    for (let i = 0; i < 20; i = i + 1) {
+      let tx = this.db.begin(id);
+      if (this.db.update(tx,a.slice(0,1),a.slice(4,5)) != 0) { return 35.0; }
+      if (this.db.delete(tx,a.slice(2,3)) != 0) { return 36.0; }
+      if (this.db.insert(tx,a.slice(2,3),a.slice(0,0)) != 0) { return 37.0; }
+      if (this.db.update(tx,a.slice(0,1),a.slice(3,4)) != 0) { return 38.0; }
+      if (this.db.commit(tx) != 0) { return 39.0; }
+    }
+    mode_probe(u64(8));
+    let pending = this.db.begin(id);
+    if (this.db.delete(pending,a.slice(0,1)) != 0) { return 40.0; }
+    mode_probe(u64(9));
+    if (this.db.close(id) != 0) { return 41.0; }
+    if (this.db.commit(pending) != 2) { return 42.0; }
+    if (mode != 0) {
+      mode_probe(u64(11));
+      for (let i = 0; i < 100; i = i + 1) {
+        if (mode == 1) { id = this.db.openTemporary(); }
+        else { id = this.db.openMemory(); }
+        if (this.db.insert(id,a.slice(0,1),a.slice(1,2)) != 0) { return 45.0; }
+        if (this.db.close(id) != 0) { return 46.0; }
+      }
+    }
+    mode_probe(u64(10));
+    if (mode == 0) { id = this.db.openPersistent("store"); }
+    if (mode == 1) { id = this.db.openTemporary(); }
+    if (mode == 2) { id = this.db.openMemory(); }
+    if (mode == 0) {
+      if (this.value(id,a.slice(0,1),42) == false) { return 43.0; }
+    } else {
+      if (this.value(id,a.slice(0,1),-11) == false) { return 44.0; }
+    }
+    return double(this.db.close(id));
+  }
+}

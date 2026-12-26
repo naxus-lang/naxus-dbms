@@ -1,0 +1,176 @@
+import { Database } from '../embedded/database.nx';
+import { KvRow } from '../embedded/kv-row.nx';
+import { close_timer, storage_mode, start_sample, finish_sample, live_heap, snapshot_usage } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  // Primary keys are [0,i]. Two references use [1,0..1] or [1,2..3].
+  verify(id: u64, lo: Slice<u8>, hi: Slice<u8>, value: int, first: int): boolean {
+    let rows = new List<KvRow> {};
+    let bytes = new List<int> {};
+    if (this.db.range(id,lo,hi,rows,bytes) != 0) { return false; }
+    if (rows.length() != 258) { return false; }
+    for (let i = 0; i < 258; i = i + 1) {
+      let r = rows[i];
+      if (r.keyLength != 2) { return false; }
+      if (r.valueLength != 32) { return false; }
+      let v = value;
+      if (i < 256) {
+        if (bytes[r.keyOffset] != 0) { return false; }
+        if (bytes[r.keyOffset + 1] != i) { return false; }
+      } else {
+        if (bytes[r.keyOffset] != 1) { return false; }
+        if (bytes[r.keyOffset + 1] != first + i - 256) { return false; }
+        v = 8;
+      }
+      if (this.valid(bytes,r.valueOffset,v) == false) { return false; }
+    }
+    return true;
+  }
+
+  valid(bytes: List<int>, offset: int, value: int): boolean {
+    if (bytes[offset] != value) { return false; }
+    for (let j = 1; j < 32; j = j + 1) {
+      if (bytes[offset + j] != j) { return false; }
+    }
+    return true;
+  }
+
+  swap(id: u64, old1: Slice<u8>, old2: Slice<u8>, fresh1: Slice<u8>, fresh2: Slice<u8>, v: Slice<u8>, cancel: boolean): boolean {
+    let tx = this.db.begin(id);
+    if (tx == u64(0)) { return false; }
+    if (this.db.delete(tx,old1) != 0) { return false; }
+    if (this.db.delete(tx,old2) != 0) { return false; }
+    if (this.db.insert(tx,fresh1,v) != 0) { return false; }
+    if (this.db.insert(tx,fresh2,v) != 0) { return false; }
+    if (cancel) {
+      live_heap(u64(3));
+      return this.db.rollback(tx) == 0;
+    }
+    return this.db.commit(tx) == 0;
+  }
+
+  inspect(id: u64, key: Slice<u8>): boolean {
+    let bytes = new List<int> {};
+    if (this.db.get(id,key,bytes) != 0) { return false; }
+    live_heap(u64(1));
+    if (bytes.length() != 32) { return false; }
+    return this.valid(bytes,0,43);
+  }
+
+  run() {
+    let mode = int(storage_mode());
+    let k: Array<u8, 4> = [u8(0),u8(0),u8(0),u8(0)];
+    let refs: Array<u8, 8> = [u8(1),u8(0),u8(1),u8(1),u8(1),u8(2),u8(1),u8(3)];
+    let limits: Array<u8, 6> = [u8(0),u8(0),u8(255),u8(255),u8(2),u8(0)];
+    let v = new Array<u8, 32> {};
+    for (let j = 1; j < 32; j = j + 1) { v[j] = u8(j); }
+    v[0] = u8(8);
+    snapshot_usage(u64(0));
+    let id = u64(0);
+    if (mode == 0) { id = this.db.openPersistent("store"); }
+    if (mode == 1) { id = this.db.openTemporary(); }
+    if (mode == 2) { id = this.db.openMemory(); }
+    if (id == u64(0)) { return 1.0; }
+    for (let i = 0; i < 256; i = i + 1) {
+      k[1] = u8(i);
+      if (this.db.insert(id,k.slice(0,2),v.slice(0,32)) != 0) { return 2.0; }
+    }
+    if (this.db.insert(id,refs.slice(0,2),v.slice(0,32)) != 0) { return 3.0; }
+    if (this.db.insert(id,refs.slice(2,4),v.slice(0,32)) != 0) { return 4.0; }
+    if (this.swap(id,refs.slice(0,2),refs.slice(2,4),refs.slice(4,6),refs.slice(6,8),v.slice(0,32),true) == false) { return 5.0; }
+    if (this.verify(id,limits.slice(0,2),limits.slice(2,4),8,0) == false) { return 6.0; }
+    snapshot_usage(u64(1));
+    for (let phase = 0; phase < 3; phase = phase + 1) {
+      let n = 256;
+      if (phase == 0) { n = 16; }
+      let expected = 8;
+      if (phase == 2) { expected = 42; }
+      for (let i = 0; i < n; i = i + 1) {
+        k[1] = u8(i * 73 % 256);
+        start_sample();
+        let bytes = new List<int> {};
+        let status = this.db.get(id,k.slice(0,2),bytes);
+        finish_sample(u64(0));
+        if (status != 0) { return 7.0; }
+        if (bytes.length() != 32) { return 8.0; }
+        if (this.valid(bytes,0,expected) == false) { return 9.0; }
+      }
+      snapshot_usage(u64(2 + phase * 5));
+      for (let i = 0; i < n; i = i + 1) {
+        let low = i * 73 % 241;
+        k[1] = u8(low);
+        k[3] = u8(low + 15);
+        start_sample();
+        let rows = new List<KvRow> {};
+        let bytes = new List<int> {};
+        let status = this.db.range(id,k.slice(0,2),k.slice(2,4),rows,bytes);
+        finish_sample(u64(1));
+        if (status != 0) { return 10.0; }
+        if (rows.length() != 16) { return 11.0; }
+        for (let j = 0; j < 16; j = j + 1) {
+          let r = rows[j];
+          if (r.keyLength != 2) { return 12.0; }
+          if (r.valueLength != 32) { return 13.0; }
+          if (bytes[r.keyOffset] != 0) { return 14.0; }
+          if (bytes[r.keyOffset + 1] != low + j) { return 15.0; }
+          if (this.valid(bytes,r.valueOffset,expected) == false) { return 16.0; }
+        }
+      }
+      snapshot_usage(u64(3 + phase * 5));
+      if (phase != 0) { v[0] = u8(41 + phase); }
+      for (let i = 0; i < n; i = i + 1) {
+        k[1] = u8(i * 73 % 256);
+        start_sample();
+        let status = this.db.update(id,k.slice(0,2),v.slice(0,32));
+        finish_sample(u64(2));
+        if (status != 0) { return 17.0; }
+      }
+      snapshot_usage(u64(4 + phase * 5));
+      let value = int(v[0]);
+      v[0] = u8(8);
+      for (let i = 0; i < n; i = i + 1) {
+        start_sample();
+        let status = this.db.insert(id,limits.slice(4,6),v.slice(0,32));
+        finish_sample(u64(3));
+        if (status != 0) { return 18.0; }
+        start_sample();
+        status = this.db.delete(id,limits.slice(4,6));
+        finish_sample(u64(4));
+        if (status != 0) { return 19.0; }
+      }
+      snapshot_usage(u64(5 + phase * 5));
+      for (let i = 0; i < n; i = i + 1) {
+        let a = i % 2 * 4;
+        let b = 4 - a;
+        start_sample();
+        let ok = this.swap(id,refs.slice(a,a + 2),refs.slice(a + 2,a + 4),refs.slice(b,b + 2),refs.slice(b + 2,b + 4),v.slice(0,32),false);
+        finish_sample(u64(5));
+        if (ok == false) { return 20.0; }
+        if (i == 0) {
+          if (this.verify(id,limits.slice(0,2),limits.slice(2,4),value,2) == false) { return 21.0; }
+        }
+      }
+      snapshot_usage(u64(6 + phase * 5));
+      if (this.verify(id,limits.slice(0,2),limits.slice(2,4),value,0) == false) { return 22.0; }
+    }
+    // Separate untimed observations, outside all latency samples.
+    live_heap(u64(0));
+    if (this.inspect(id,limits.slice(0,2)) == false) { return 25.0; }
+    live_heap(u64(2));
+    if (this.swap(id,refs.slice(0,2),refs.slice(2,4),refs.slice(4,6),refs.slice(6,8),v.slice(0,32),true) == false) { return 26.0; }
+    live_heap(u64(4));
+    if (this.verify(id,limits.slice(0,2),limits.slice(2,4),43,0) == false) { return 27.0; }
+    close_timer(u64(0));
+    if (this.db.close(id) != 0) { return 23.0; }
+    close_timer(u64(1));
+    snapshot_usage(u64(17));
+    if (mode == 0) {
+      id = this.db.openPersistent("store");
+      if (this.verify(id,limits.slice(0,2),limits.slice(2,4),43,0) == false) { return 24.0; }
+      return double(this.db.close(id));
+    }
+    return 0.0;
+  }
+}

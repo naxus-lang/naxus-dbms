@@ -44,3 +44,20 @@ py=.work/layout312/bin/python
 "$py" -B -m tests.server.check_sql_standalone .work/sdk
 "$py" -B -m tests.recovery.check_sql_wal .work/sdk
 '''
+
+[tasks.test-embedded]
+description = "Check in-process persistent KV and compatibility with kv-bulk"
+depends = ["build"]
+run = '''
+set -eu
+py=.work/layout312/bin/python
+"$py" -B -m tests.embedded.check_persistent .work/sdk
+"$py" -B -m tests.embedded.check_transactions .work/sdk
+"$py" -B -m tests.embedded.check_modes .work/sdk
+"$py" -B -m tests.embedded.check_recovery .work/sdk
+"$py" -B -m tests.embedded.check_checkpoint .work/sdk
+"$py" -B -m tests.embedded.check_resident .work/sdk
+"$py" -B -m tests.embedded.check_values .work/sdk
+"$py" -B -m tests.embedded.check_preview .work/sdk
+"$py" -B -m tests.embedded.check_mask .work/sdk
+'''

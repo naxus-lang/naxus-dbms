@@ -14,9 +14,10 @@ def key(i):
     return i.to_bytes(8, "big")
 
 
-def audit(root, expected):
+def audit(root, expected, *, head=None):
     """Every committed byte belongs to exactly one live extent or free interval."""
-    head = (root/"tree.nxb").read_bytes()
+    if head is None:
+        head = (root/"tree.nxb").read_bytes()
     number = lambda b: int.from_bytes(b, "big")
     prefix = 92 if head[:4]==b"NXH3" else 84
     require(head[:4] in (b"NXH2",b"NXH3") and len(head)>=prefix and

@@ -88,7 +88,9 @@ static U read_time, write_time;
 #else
 #define MARK(name) ((void)0)
 #endif
-#ifdef NX_FAULTS
+#ifdef NX_EMBEDDED_STOP
+#define boundary(name) KV_STOP(name)
+#elif defined(NX_FAULTS)
 #include <signal.h>
 static void boundary(const char *name) {
     const char *point = getenv("NX_BULK_KILL");
@@ -329,6 +331,9 @@ static int save_extents(int fd) {
 typedef struct { U start, used, calls, largest, slept, longest, at, pos, bytes; } Pacer;
 static void write_paced(Pacer *p, int fd, const unsigned char *data, U n, U pos);
 #include "src/engine/transaction/paired-head.h"
+#ifndef NX_SQL
+#include "src/engine/transaction/kv-head.h"
+#endif
 
 // Pin both the file descriptor and its committed length. Replacement may
 // unlink an old name between opens. Retry only if the descriptor changed.
@@ -360,6 +365,12 @@ static int snapshot(int writable) {
             if (!writable || !managed_wal) { close(h); return 2; }
             offset = select_pair(h,&st,b,&total);
         }
+#ifndef NX_SQL
+        if (!memcmp(b,"NXK1",4)) {
+            if (!writable || !managed_wal || !kv_head.enabled) { close(h); return 2; }
+            offset = select_kv_head(h,&st,b,&total);
+        }
+#endif
         U limit = unpack(b+12,8);
         article_index = !memcmp(b,"NXA2",4) || !memcmp(b,"NXA3",4);
         if (article_index && !managed_wal) { article_index = 0; close(h); return 2; }
@@ -409,6 +420,9 @@ static int snapshot(int writable) {
             committed = limit;
             TRACE(lat.load_start = nanos());
             load_extents(h,b,total,writable,offset);
+#ifdef NX_EMBEDDED
+            kv_head.seq=durable_seq;
+#endif
             TRACE(lat.map_time = nanos()-lat.load_start);
             // For the diagnostic control, still load, retire and publish
             // ranges. Only the allocation cursors skip the old free list.
@@ -432,6 +446,10 @@ static int snapshot(int writable) {
 #endif
 
 static int create_nodes(int legacy) {
+#ifdef NX_EMBEDDED
+    if (call.initial_token) token=call.initial_token;
+    else
+#endif
     arc4random_buf(&token, sizeof(token));
     data_name();
     if (legacy) {
@@ -449,6 +467,9 @@ static int has_log(void) {
 }
 
 U bk_open(U mode) {
+#ifdef NX_EMBEDDED
+    if (call.image) return transient_open();
+#endif
     start = nanos();
     TRACE(lat.start_cpu = thread_cpu());
     if (mode == 3 || mode == 4) {
@@ -466,7 +487,9 @@ U bk_open(U mode) {
     if (lstat("tree.nxb", &st) == 0) {
         if (mode == 1 || !S_ISREG(st.st_mode)) return 10;
     } else if (errno != ENOENT || mode != 1) return 7;
+#ifndef NX_EMBEDDED
     if (atexit(discard)) return 7;
+#endif
     appending = mode >= 5;
     int fd;
     if (appending) {
@@ -518,6 +541,20 @@ U bk_resume(void) {
 }
 
 static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
+#ifdef NX_EMBEDDED
+    int install_kv=0;
+    if (map) {
+        if (bytes<PREFIX+8 || memcmp(map,"NXH3",4)) return 7;
+        U next=unpack(map+PREFIX,8);
+        if (next<=kv_head.seq) return 7;
+        // Single-record epochs stay interchangeable with NWR5 until the
+        // first multi-record publication. Never downgrade an NXK1 file.
+        install_kv=kv_head.stride || next-kv_head.seq>1;
+        kv_head.seq=next;
+        if (kv_head.stride && bytes+PAIR_TAG<=kv_head.stride)
+            return publish_kv_slot(map,bytes,p);
+    }
+#endif
     if (pair_stride && map && bytes<=pair_stride-PAIR_TAG)
         return publish_pair(map,bytes,p);
     unsigned char b[HEAD] = {'N','X','H','1'};
@@ -529,6 +566,11 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     int h = mkstemp(temp);
     if (h < 0) return 7;
     pending = 1;
+#ifdef NX_EMBEDDED
+    if (install_kv) {
+        if (initialize_kv_head(h,map,bytes)) return 7;
+    } else
+#endif
     if (pair_stride) {
         if (initialize_pair(h,map,bytes)) return 7;
     } else if (map) {
@@ -574,7 +616,9 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     return 0;
 }
 
-#ifdef NX_SQL
+#ifdef NX_EMBEDDED
+// In-process sessions have no protocol or server.
+#elif defined(NX_SQL)
 extern void sql_storage_ready(U token, U seq);
 extern void sql_before_log(void);
 extern void sql_committed(U token, U seq);
@@ -593,7 +637,7 @@ extern void sql_committed(U token, U seq);
 #ifdef NX_SQL
 #include "src/engine/snapshot/branch.h"
 #endif
-#ifndef NX_SQL
+#if !defined(NX_SQL) && !defined(NX_EMBEDDED)
 #include "src/server/response/reply.h"
 #endif
 
@@ -604,7 +648,11 @@ U bk_need(U n) {
         end -= begin;
         begin = 0;
         while (end < n) {
+#ifdef NX_EMBEDDED
+            ssize_t k = wal_enabled ? wal_input(input+end) : 0;
+#else
             ssize_t k = wal_enabled ? wal_input(input+end) : read(input_fd, input+end, CHUNK);
+#endif
             if (k < 0 && errno == EINTR) continue;
             if (k < 0) exit(7);
             if (!k) break;
@@ -628,16 +676,25 @@ static unsigned char *ptr(U s, U p, U n) {
 // A single temporary stream lets a non-seekable bulk import place its
 // entire index after the values. It is neither published nor reused.
 void bk_stage(U s, U bytes) {
+#ifdef NX_EMBEDDED
+    // An empty initial tree only stages the COPY terminator.
+    if (bytes!=2 || unpack(ptr(s,0,2),2)!=65535) exit(2);
+#else
     if (!spool) {
         spool = tmpfile();
         if (!spool || setvbuf(spool, NULL, _IOFBF, CHUNK)) exit(7);
     }
     if (fwrite(ptr(s,0,bytes),1,bytes,spool) != bytes) exit(7);
+#endif
 }
 void bk_replay(void) {
+#ifdef NX_EMBEDDED
+    begin = 0; end = 2; pack(input,2,65535);
+#else
     if (!spool || fflush(spool) || fseeko(spool,0,SEEK_SET)) exit(7);
     input_fd = fileno(spool);
     begin = end = 0;
+#endif
 }
 U bk_get(U s, U p, U n) {
     unsigned char *a = ptr(s, p, n);
@@ -687,6 +744,9 @@ U bk_extent(U s, U bytes, U reserve, U together) {
 }
 U bk_write(U s, U bytes) { return bk_extent(s,bytes,bytes,0); }
 static void fetch_file(unsigned char *data, U offset, U bytes) {
+#ifdef NX_EMBEDDED
+    if (call.image) { transient_fetch(data,offset,bytes); return; }
+#endif
 #ifdef NX_SQL
     // A sequential prefetch can straddle the fork point.
     if (offset<branch_limit) {
@@ -732,6 +792,11 @@ U bk_read(U s, U offset, U bytes) {
     U t = nanos();
 #endif
     TRACE(lat.load_start = nanos());
+#ifdef NX_EMBEDDED
+    if (s==36 && call.value_mode && mode==4 && !recovering && bytes<=VALUE_BLOCK) {
+        range_value(data,offset,bytes);
+    } else
+#endif
     // Only read ahead after consecutive payload requests. A random
     // lookup does not need the whole window. Never exceed the snapshot.
     if (s == 36) {
@@ -761,9 +826,16 @@ U bk_read(U s, U offset, U bytes) {
 void bk_out(U s, U at, U n) {
     if (comparing) { compare_output(ptr(s,at,n),n); return; }
     if (queued) flush_points();
+#ifdef NX_EMBEDDED
+    embedded_output(ptr(s,at,n),n);
+#else
     if (fwrite(ptr(s,at,n),1,n,stdout) != n) exit(7);
+#endif
 }
 U bk_end(U rows, U height, U leaves, U blocks) {
+#ifdef NX_EMBEDDED
+    if (call.creating) return transient_prepare();
+#endif
     if (wal_enabled) return wal_end(rows,height);
     if (sink) {
         if (store >= 0 && close(store)) return 7;
@@ -822,6 +894,6 @@ U bk_end(U rows, U height, U leaves, U blocks) {
             (unsigned long long)reads, (unsigned long long)transferred);
     return 0;
 }
-#ifndef NX_SQL
+#if !defined(NX_SQL) && !defined(NX_EMBEDDED)
 #include "examples/articles/output.h"
 #endif
