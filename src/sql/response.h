@@ -6,6 +6,7 @@ static int is_text(Json *obj, const char *name, const char *expected) {
     const char *s=string_field(obj,name);
     return s && !strcmp(s,expected);
 }
+#include "select/validate.h"
 static int valid_rows(Json *r, int64_t expected) {
     Json *cols=get(r,"columns"), *data=get(r,"rows");
     if (!json_object_is_type(cols,json_type_array) || !json_object_is_type(data,json_type_array)) return 0;
@@ -36,6 +37,10 @@ static int valid_response(Json *r, const char *id, int kind, struct scanner rest
     int commit=kind==COMMIT_K;
     int write=mutating(kind);
     int modifying=write || commit;
+    Json *p=NULL;
+    int has_plan=json_object_object_get_ex(r,"plan",&p);
+    if (has_plan && (kind!=EXPLAIN_K || !json_object_get_boolean(get(r,"ok")))) return 0;
+    if (kind==EXPLAIN_K && (get(r,"metadata") || get(r,"indexId"))) return 0;
     if (modifying && (get(r,"metadata") || get(r,"indexId"))) return 0;
     if (!json_object_get_boolean(get(r,"ok"))) {
         Json *e=get(r,"error");
@@ -58,10 +63,20 @@ static int valid_response(Json *r, const char *id, int kind, struct scanner rest
         ((commit || rollback) && !active)) return 0;
     const char *cmd=command(kind);
     if (cmd ? !is_text(r,"command",cmd) : get(r,"command")!=NULL) return 0;
+    if (kind==EXPLAIN_K && !valid_plan(p)) return 0;
     if (!cmd && !valid_rows(r,-1)) return 0;
+    if (protocol==5 && kind==SELECT_K && !valid_select(r)) return 0;
     if (!modifying && (get(r,"before") || get(r,"outcome"))) return 0;
     Word token=0,seq=0;
     Json *g=get(r,"generation");
+    if (protocol==5 && (kind==SELECT_K || kind==EXPLAIN_K)) {
+        if (get(r,"metadata") || (get(r,"indexId") && !plan_number(r,"indexId",1,UINT32_MAX))) return 0;
+        if (!g) {
+            int token;
+            while ((token=lex(&rest)) && token!=BAD)
+                if (token==FROM_K) return 0;
+        }
+    }
     if (g || modifying || remains) {
         if (!decimal(g,"token",&token) || !decimal(g,"seq",&seq)) return 0;
         if (active && !commit && (token!=original_token || seq!=original_seq)) return 0;

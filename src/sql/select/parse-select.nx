@@ -1,0 +1,302 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { Query } from './query.nx';
+import { Expr } from './expr.nx';
+import { sql_advance, sql_token, sql_name, sql_peek, sql_number, sql_word, sql_offset } from '../io.nx';
+
+// Negative results carry SQL errors. Parsing never opens a table or evaluates
+// an expression. In particular SELECT 1 FROM t and SELECT 1 share this path.
+class ParseSelect {
+  constructor(private catalog: Catalog) {}
+
+  node(tree: List<Expr>, op: int, a: int, b: int, name: int, at: int): int {
+    let n = tree.length();
+    if (n >= 8192) { return -3; }
+    let height = 0;
+    if (op >= 4) {
+      if (a > 0) { height = tree[a].height + 1; }
+      if (op >= 20) {
+        if (b > 0) {
+          if (tree[b].height >= height) { height = tree[b].height + 1; }
+        }
+      }
+    }
+    if (height > 64) { return -3; }
+    tree.add(new Expr { op: op, left: a, right: b, name: name, alias: 0, next: 0,
+      slot: 0, link: 0, owner: 0, kind: 0, value: 0, divisor: 1, position: at, height: height });
+    return n;
+  }
+
+  precedence(): int {
+    let t = int(sql_token());
+    if (t == 42) { return 6; }
+    if (t == 47) { return 6; }
+    if (t == 43) { return 5; }
+    if (t == 45) { return 5; }
+    if (t == 60) { return 4; }
+    if (t == 61) { return 4; }
+    if (t == 62) { return 4; }
+    if (t == 33) { return 4; }
+    if (t == 271) { return 4; }
+    let w = int(sql_word());
+    if (w == 15) { return 4; }
+    if (w == 30) { return 4; }
+    if (w == 16) { return 2; }
+    if (w == 17) { return 1; }
+    return 0;
+  }
+
+  subquery(tree: List<Expr>, qs: List<Query>, level: int, purpose: int): int {
+    if (level > 0) { return -2; }
+    if (this.catalog.take(40) == false) { return -1; }
+    if (this.catalog.take(256) == false) { return -2; }
+    let child = this.parse(tree, qs, purpose);
+    if (child < 0) { return child; }
+    if (this.catalog.take(41) == false) { return -2; }
+    return child;
+  }
+
+  atom(tree: List<Expr>, qs: List<Query>, depth: int, level: int): int {
+    let at = int(sql_offset());
+    let t = int(sql_token());
+    if (this.catalog.take(40)) {
+      let inner = this.expression(tree, qs, 1, depth + 1, level);
+      if (inner < 0) { return inner; }
+      if (this.catalog.take(41) == false) { return -1; }
+      return inner;
+    }
+    if (t == 257) {
+      let n = int(sql_number());
+      if (n > 2147483647) { return -4; }
+      sql_advance();
+      return this.node(tree, 1, n, 0, 0, at);
+    }
+    if (this.catalog.take(272)) { return this.node(tree, 6, 0, 0, 0, at); }
+    if (this.catalog.take(42)) { return this.node(tree, 3, 0, 0, 0, at); }
+    if (t == 258) {
+      let w = int(sql_word());
+      if (sql_peek() == u64(40)) {
+        if (w == 31) {
+          sql_advance();
+          let q = this.subquery(tree, qs, level, 16);
+          if (q < 0) { return q; }
+          return this.node(tree, 16, 0, q, 0, at);
+        }
+        if (w < 25) { return -2; }
+        if (w > 29) { return -2; }
+        let func = int(sql_name());
+        sql_advance();
+        let arg = this.expression(tree, qs, 1, depth + 1, level);
+        if (arg < 0) { return arg; }
+        if (this.catalog.take(41) == false) { return -1; }
+        if (w == 25) {
+          if (tree[arg].op == 3) {
+            if (tree[arg].left != 0) { return -2; }
+            return this.node(tree, 10, 0, 0, func, at);
+          }
+        }
+        return this.node(tree, w - 14, arg, 0, func, at);
+      }
+      let name = int(sql_name());
+      let qualifier = 0;
+      if (this.catalog.take(46)) {
+        qualifier = name;
+        if (this.catalog.take(42)) { return this.node(tree, 3, qualifier, 0, 0, at); }
+        name = int(sql_name());
+      }
+      if (name == 0) { return -1; }
+      return this.node(tree, 2, qualifier, 0, name, at);
+    }
+    let unary = 0;
+    let power = 7;
+    if (t == 271) { unary = 28; power = 3; }
+    if (t == 43) { unary = 5; }
+    if (t == 45) { unary = 4; }
+    if (unary == 0) {
+      if (t == 261) { return -2; }
+      return -1;
+    }
+    sql_advance();
+    if (t == 45) {
+      if (sql_token() == u64(257)) {
+        if (sql_number() == u64(2147483648)) {
+          sql_advance();
+          return this.node(tree, 1, 0 - 2147483647 - 1, 0, 0, at);
+        }
+      }
+    }
+    let child = this.expression(tree, qs, power, depth + 1, level);
+    if (child < 0) { return child; }
+    if (tree[child].op == 1) {
+      if (unary == 5) { return child; }
+      if (unary == 4) {
+        if (tree[child].left != 0 - 2147483647 - 1) {
+          tree[child].left = 0 - tree[child].left;
+          return child;
+        }
+      }
+    }
+    return this.node(tree, unary, child, 0, 0, at);
+  }
+
+  comparison(): int {
+    if (this.catalog.take(61)) { return 20; }
+    if (this.catalog.take(60)) {
+      if (this.catalog.take(62)) { return 21; }
+      if (this.catalog.take(61)) { return 23; }
+      return 22;
+    }
+    if (this.catalog.take(62)) {
+      if (this.catalog.take(61)) { return 25; }
+      return 24;
+    }
+    if (this.catalog.take(33)) {
+      if (this.catalog.take(61)) { return 21; }
+    }
+    return 0;
+  }
+
+  expression(tree: List<Expr>, qs: List<Query>, minimum: int, depth: int, level: int): int {
+    if (depth > 64) { return -3; }
+    let a = this.atom(tree, qs, depth, level);
+    if (a < 0) { return a; }
+    let prec = this.precedence();
+    for (; prec >= minimum; ) {
+      let at = int(sql_offset());
+      let op = int(sql_token());
+      let b = 0;
+      let negate = false;
+      if (prec == 4) {
+        if (this.catalog.keyword(15)) {
+          op = 26;
+          if (this.catalog.take(271)) { op = 27; }
+          if (this.catalog.take(272) == false) { return -1; }
+        } else {
+          negate = this.catalog.take(271);
+          if (this.catalog.keyword(30)) {
+            op = 17;
+            b = this.subquery(tree, qs, level, 17);
+            if (b < 0) { return b; }
+          } else {
+            if (negate) { return -1; }
+            op = this.comparison();
+            if (op == 0) { return -1; }
+          }
+        }
+      } else {
+        if (prec == 1) { op = 30; }
+        if (prec == 2) { op = 29; }
+        sql_advance();
+      }
+      let binary = true;
+      if (op == 26) { binary = false; }
+      if (op == 27) { binary = false; }
+      if (op == 17) { binary = false; }
+      if (binary) {
+        b = this.expression(tree, qs, prec + 1, depth + 1, level);
+        if (b < 0) { return b; }
+      }
+      a = this.node(tree, op, a, b, 0, at);
+      if (a < 0) { return a; }
+      if (negate) {
+        a = this.node(tree, 28, a, 0, 0, at);
+        if (a < 0) { return a; }
+      }
+      prec = this.precedence();
+    }
+    return a;
+  }
+
+  series(tree: List<Expr>, qs: List<Query>, level: int, aliases: boolean): int {
+    let first = 0;
+    let last = 0;
+    for (let count = 0; count < 128; count = count + 1) {
+      let n = this.expression(tree, qs, 1, 0, level);
+      if (n < 0) { return n; }
+      if (aliases) {
+        if (this.catalog.take(259)) {
+          if (tree[n].op == 3) { return -1; }
+          let name = int(sql_name());
+          if (name == 0) { return -1; }
+          tree[n].alias = name;
+        }
+      }
+      if (last == 0) { first = n; } else { tree[last].next = n; }
+      last = n;
+      if (this.catalog.take(44) == false) { return first; }
+    }
+    return -3;
+  }
+
+  source(tree: List<Expr>): int {
+    let at = int(sql_offset());
+    let name = int(sql_name());
+    if (name == 0) { return -1; }
+    let alias = name;
+    if (this.catalog.take(259)) {
+      alias = int(sql_name());
+      if (alias == 0) { return -1; }
+    } else {
+      if (sql_token() == u64(258)) {
+        if (sql_word() == u64(0)) {
+          alias = int(sql_name());
+        }
+      }
+    }
+    let n = this.node(tree, 0, 0, 0, name, at);
+    if (n < 0) { return n; }
+    tree[n].alias = alias;
+    return n;
+  }
+
+  parse(tree: List<Expr>, qs: List<Query>, purpose: int): int {
+    let q = qs.length();
+    qs.add(new Query { projection: 0, first: 0, second: 0, join: 0, condition: 0,
+      filter: 0, grouping: 0, having: 0, aggregates: 0, head: 0, keys: 0,
+      access: -1, lookup: 0, input: -1, probe: -1, outerKey: 0, innerKey: 0,
+      purpose: purpose, result: 0 });
+    let projection = this.series(tree, qs, purpose, true);
+    if (projection < 0) { return projection; }
+    qs[q].projection = projection;
+    if (this.catalog.take(260)) {
+      let first = this.source(tree);
+      if (first < 0) { return first; }
+      qs[q].first = first;
+      let join = 0;
+      if (this.catalog.keyword(18)) { join = 1; }
+      else {
+        if (this.catalog.keyword(19)) { join = 1; }
+        if (this.catalog.keyword(20)) { join = 2; this.catalog.keyword(32); }
+        if (join != 0) {
+          if (this.catalog.keyword(18) == false) { return -1; }
+        }
+      }
+      if (join != 0) {
+        let second = this.source(tree);
+        if (second < 0) { return second; }
+        qs[q].second = second;
+        qs[q].join = join;
+        if (this.catalog.keyword(8) == false) { return -2; }
+        let on = this.expression(tree, qs, 1, 0, purpose);
+        if (on < 0) { return on; }
+        qs[q].condition = on;
+      }
+    }
+    if (this.catalog.take(273)) {
+      let filter = this.expression(tree, qs, 1, 0, purpose);
+      if (filter < 0) { return filter; }
+      qs[q].filter = filter;
+    }
+    if (this.catalog.keyword(21)) {
+      if (this.catalog.keyword(22) == false) { return -1; }
+      let keys = this.series(tree, qs, purpose, false);
+      if (keys < 0) { return keys; }
+      qs[q].grouping = keys;
+    }
+    if (this.catalog.keyword(23)) {
+      let having = this.expression(tree, qs, 1, 0, purpose);
+      if (having < 0) { return having; }
+      qs[q].having = having;
+    }
+    return q;
+  }
+}

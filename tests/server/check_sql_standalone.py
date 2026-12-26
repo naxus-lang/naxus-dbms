@@ -67,6 +67,12 @@ def check(sdk, old=None):
                 assert db.cli('select * from stock')['rows'] == [[7,1]]
                 assert db.cli('select code from stock where units=7')['indexId']==1
                 assert db.cli('select * from sold')['rows'] == [[2]]
+                joined = ('select s.code,count(*),count(t.code),avg(s.units) from stock s '
+                          'left join sold t on t.code=s.code where s.code not in '
+                          '(select code from sold) group by s.code having sum(s.units)>0')
+                assert db.cli(joined)['rows']==[[1,'1','0','7.0000000000000000']]
+                plan=db.cli('explain '+joined)['plan']['queries']
+                assert plan[0]['join']=='LEFT' and plan[1]['kind']=='IN'
                 assert db.cli(r'\dt')['generation']['seq'] == '1'
             if old:
                 compatibility(exe,old,False)

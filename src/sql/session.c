@@ -37,14 +37,14 @@ static Json *request, *columns, *row, *rows;
 
 enum { IDLE, ACTIVE, FAILED };
 static int tx,tx_protocol;
-static uint64_t deadline;
+static uint64_t deadline, query_deadline;
 
 static uint64_t now_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC,&t)) _exit(7);
     return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
-static int expired(void) { return tx==ACTIVE && now_ms()>=deadline; }
+static int expired(void) { return tx==ACTIVE ? now_ms()>=deadline : query_deadline && now_ms()>=query_deadline; }
 static int transfer(int fd, void *buf, size_t n, int send) {
     unsigned char *p=buf;
     while (n) {
@@ -120,10 +120,14 @@ static int reply(Json *r) {
 #include "storage/bridge.h"
 #include "catalog/codec.h"
 #include "catalog/objects.h"
+#include "select/sources.h"
 #include "index/keys.h"
 #include "inspect/metadata.h"
 #include "migrate/copy.h"
 #include "alter-table/layout.h"
+#include "select/workspace.h"
+#include "select/output.h"
+#include "select/explain.h"
 
 uint64_t sql_start_error(uint64_t error) {
     reap();
@@ -180,6 +184,7 @@ static Json *generation(Word seq) {
 }
 static const char *command(int kind) {
     switch (kind) {
+        case EXPLAIN_K: return "EXPLAIN";
         case ALTER_K: return "ALTER TABLE";
         case DROP_K: return "DROP TABLE";
         case CREATE_INDEX_K: return "CREATE INDEX";
@@ -208,6 +213,7 @@ static Json *success(void) {
     int commit=statement==COMMIT_K;
     if (cmd) put(r,"command",str(cmd));
     if (metadata) put(r,"metadata",json_object_get(metadata));
+    if (plan) put(r,"plan",json_object_get(plan));
     if (used_index) put(r,"indexId",json_object_new_int64(used_index));
     if (mutating(statement) || commit) {
         int changed=commit ? operations!=0 : ddl(statement) || affected;
@@ -246,7 +252,7 @@ uint64_t sql_next(void) {
         sections=15;
         const char *error=NULL;
         int64_t version_number=json_object_get_int64(v);
-        protocol=version_number==4 && format==2 ? 4 : version_number==3 ? 3 : version_number==2 ? 2 : 1;
+        protocol=version_number==5 && format==2 ? 5 : version_number==4 && format==2 ? 4 : version_number==3 ? 3 : version_number==2 ? 2 : 1;
         if (!id || !*id || strlen(id)>64 || !op || !json_object_is_type(v,json_type_int))
             error="INVALID_INPUT";
         else if (version_number!=protocol || (tx!=IDLE && protocol!=tx_protocol)) error="UNSUPPORTED";
@@ -282,6 +288,7 @@ uint64_t sql_next(void) {
         rows=json_object_new_array();
         row=NULL;
         if (tx==IDLE) clear_changes();
+        diagnosis=SIZE_MAX;
         label=has_snapshot=affected=0;
         name_count=field_count=projected=0;
         result_bytes=0;
@@ -290,6 +297,8 @@ uint64_t sql_next(void) {
         scan=(struct scanner){.s=inspect ? (table ? table : "") : sql,.kind=inspect};
         if (!inspect) sql_advance();
         statement=command_kind(scan);
+        if (protocol==5 && tx==IDLE && (statement==SELECT_K || statement==EXPLAIN_K))
+            query_deadline=now_ms()+300000;
         return 1;
     }
     return 0;
@@ -303,7 +312,7 @@ void sql_finish(uint64_t code) {
         "INVALID_DEFINITION","COLUMN_COUNT_MISMATCH","CANCELLED",
         "NO_TRANSACTION","TRANSACTION_ACTIVE","TRANSACTION_ABORTED","TRANSACTION_TIMEOUT",
         "CHECK_FAILED","FOREIGN_KEY","DEPENDENT_OBJECTS","DUPLICATE_INDEX","UNKNOWN_INDEX",
-        "DUPLICATE_CONSTRAINT","UNKNOWN_CONSTRAINT"};
+        "DUPLICATE_CONSTRAINT","UNKNOWN_CONSTRAINT","AMBIGUOUS_COLUMN","TYPE_ERROR","GROUPING_ERROR","DUPLICATE_ALIAS"};
     int committing=statement==COMMIT_K;
     int can_publish=committing || (tx==IDLE && mutating(statement));
     if (tx!=ACTIVE && reap() && !code) code=INTERNAL;
@@ -322,10 +331,20 @@ void sql_finish(uint64_t code) {
     if (code) {
         fail_tx();
         r=response(string_field(request,"id"),errors[code]);
-        if (code<=3 && !has_snapshot) put(get(r,"error"),"byteOffset",json_object_new_int64(scan.start));
+        if (protocol==5 && diagnosis!=SIZE_MAX) put(get(r,"error"),"byteOffset",json_object_new_int64(diagnosis));
+        else if (code<=3 && !has_snapshot) put(get(r,"error"),"byteOffset",json_object_new_int64(scan.start));
         if (protocol>=3 && code!=UNKNOWN) put(r,"tx",str(tx_name()));
         if (mutating(statement) || committing) put(r,"outcome",str(code==UNKNOWN ? "unknown" : "not_committed"));
     }
+    if (protocol==5 && row) json_object_put(row);
+    query_deadline=0;
+    if (protocol==5 && statement==SELECT_K) {
+        free(pks);
+        pks=NULL;
+        pk_cap=pk_count=pk_at=0;
+    }
+    reset_buffers();
+    close_query();
     json_object_put(metadata);
     metadata=NULL;
     json_object_put(columns);
@@ -403,7 +422,7 @@ uint64_t sql_serve(void) {
         return 1;
     }
     Json *hello=response(NULL,NULL);
-    put(hello,"maxVersion",json_object_new_int(format==2 ? 4 : 3));
+    put(hello,"maxVersion",json_object_new_int(format==2 ? 5 : 3));
     return !reply(hello);
 }
 

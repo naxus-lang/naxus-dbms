@@ -73,7 +73,8 @@ uint64_t sql_index_value(uint64_t i) {
 }
 
 // Drain a range before starting a second one on the same pinned view.
-// For an indexed SELECT at most MAX_FRAME matching rows can be returned.
+// v4 uses the response size as a loose bound. v5 also counts live
+// materialized left rows and retained IN values, independently of output.
 static unsigned *pks;
 static size_t pk_count,pk_cap,pk_at;
 static int push_pk(unsigned pk) {
@@ -92,12 +93,17 @@ static unsigned used_index;
 uint64_t sql_index_seek(uint64_t i, uint64_t x) {
     used_index=objects[i].idx;
     if (index_range(used_index,1,x)) return INTERNAL;
+    size_t max_keys=protocol>=5 ? QUERY_ROWS-held : MAX_FRAME;
     pk_count=pk_at=0;
     int found;
     while ((found=next_pair())==1) {
         if (expired()) return TX_TIMEOUT;
+        if (protocol>=5 && !(pk_count%256)) {
+            int status=sql_poll_query();
+            if (status) return status;
+        }
         if (!valid_entry(used_index) || key[5] || number(key+6,4)!=x) return INTERNAL;
-        if (pk_count==MAX_FRAME || push_pk(number(key+10,4))) return LIMIT;
+        if (pk_count==max_keys || push_pk(number(key+10,4))) return LIMIT;
     }
     return found<0 ? INTERNAL : 0;
 }

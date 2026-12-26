@@ -1,0 +1,126 @@
+import { Expr } from './expr.nx';
+import { Query } from './query.nx';
+import { sql_cell, sql_compare, sql_member, sql_acc, sql_at } from '../io.nx';
+
+class Evaluate {
+  // Return 0/1 for false/true, 2 for unknown. Empty takes precedence
+  // even over a null left operand. Duplicates cannot change membership.
+  contains(qs: List<Query>, q: int, value: int, divisor: int): int {
+    if (qs[q].result == 0) { return 0; }
+    if (divisor == 0) { return 2; }
+    if (sql_member(u64(q), u64(value), u64(divisor), u64(0)) == u64(1)) { return 1; }
+    if (sql_member(u64(q), u64(0), u64(0), u64(0)) == u64(1)) { return 2; }
+    return 0;
+  }
+
+  compare(op: int, order: int): boolean {
+    if (op == 20) { return order == 1; }
+    if (op == 21) { return order != 1; }
+    if (op == 22) { return order == 0; }
+    if (op == 23) { return order <= 1; }
+    if (op == 24) { return order == 2; }
+    return order >= 1;
+  }
+
+  eval(tree: List<Expr>, qs: List<Query>, n: int): int {
+    let op = tree[n].op;
+    if (op == 1) { return 0; }
+    if (op == 6) { return 0; }
+    tree[n].value = 0;
+    tree[n].divisor = 1;
+    if (op == 2) {
+      let v = int(sql_cell(u64(tree[n].slot)));
+      if (v == 4294967296) { tree[n].divisor = 0; }
+      else { tree[n].value = v - 2147483648; }
+      return 0;
+    }
+    let a = tree[n].left;
+    let b = tree[n].right;
+    if (op == 16) { tree[n].value = qs[b].result; return 0; }
+    if (op >= 10) {
+      if (op <= 15) {
+        let slot = tree[n].slot * 2;
+        let count = int(sql_acc(u64(slot)));
+        if (op <= 11) { tree[n].value = count; return 0; }
+        if (count == 0) { tree[n].divisor = 0; return 0; }
+        tree[n].value = int(sql_acc(u64(slot + 1)));
+        if (op == 15) { tree[n].divisor = count; }
+        return 0;
+      }
+    }
+    let error = this.eval(tree, qs, a);
+    if (error != 0) { return error; }
+    let x = tree[a].value;
+    let dx = tree[a].divisor;
+    if (op == 17) {
+      let answer = this.contains(qs, b, x, dx);
+      if (answer == 2) { tree[n].divisor = 0; } else { tree[n].value = answer; }
+      return 0;
+    }
+    if (op == 26) {
+      if (dx == 0) { tree[n].value = 1; }
+      return 0;
+    }
+    if (op == 27) {
+      if (dx != 0) { tree[n].value = 1; }
+      return 0;
+    }
+    if (dx != 0) {
+      if (op == 29) {
+        if (x == 0) { return 0; }
+      }
+      if (op == 30) {
+        if (x != 0) { tree[n].value = 1; return 0; }
+      }
+    }
+    let y = 0;
+    let dy = 1;
+    if (b != 0) {
+      error = this.eval(tree, qs, b);
+      if (error != 0) { return error; }
+      y = tree[b].value;
+      dy = tree[b].divisor;
+    }
+    if (dy != 0) {
+      if (op == 29) {
+        if (y == 0) { return 0; }
+      }
+      if (op == 30) {
+        if (y != 0) { tree[n].value = 1; return 0; }
+      }
+    }
+    if (dx == 0) { tree[n].divisor = 0; return 0; }
+    if (dy == 0) { tree[n].divisor = 0; return 0; }
+    if (op == 28) { tree[n].value = 1 - x; return 0; }
+    if (op == 29) { tree[n].value = 1; return 0; }
+    if (op == 30) { return 0; }
+    if (op >= 20) {
+      if (op <= 25) {
+        let cmp = int(sql_compare(u64(x), u64(dx), u64(y), u64(dy)));
+        if (this.compare(op, cmp)) { tree[n].value = 1; }
+        return 0;
+      }
+    }
+    let result = x;
+    if (op == 4) { result = 0 - x; }
+    if (op == 43) { result = x + y; }
+    if (op == 45) { result = x - y; }
+    if (op == 42) { result = x * y; }
+    if (op == 47) {
+      if (y == 0) { sql_at(u64(tree[n].position)); return 5; }
+      result = x / y;
+    }
+    if (result > 2147483647) { sql_at(u64(tree[n].position)); return 4; }
+    if (result < 0 - 2147483647 - 1) { sql_at(u64(tree[n].position)); return 4; }
+    tree[n].value = result;
+    return 0;
+  }
+
+  passes(tree: List<Expr>, qs: List<Query>, n: int): int {
+    if (n == 0) { return 1; }
+    let error = this.eval(tree, qs, n);
+    if (error != 0) { return 0 - error; }
+    if (tree[n].divisor == 0) { return 0; }
+    return tree[n].value;
+  }
+}

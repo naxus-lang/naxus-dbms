@@ -258,6 +258,20 @@ static size_t tuple(unsigned char *p, const void *key, size_t k, const void *val
 static int base_range(const unsigned char *lo, size_t l, const unsigned char *hi, size_t h) {
     unsigned char buf[5+31+512], reply[19];
     if (!l || l>256 || !h || h>256) return INTERNAL;
+#ifdef NX_FAULTS
+    // Observe the actual bytes sent to the pinned engine, before the stream
+    // is merged with private edits. No executor/plan metadata is consulted.
+    const char *trace=getenv("NX_SQL_TRACE");
+    if (trace && (lo[0]==0x20 || lo[0]==0x30)) {
+        FILE *log=fopen(trace,"a");
+        if (!log) return INTERNAL;
+        for (size_t i=0;i<l;++i) fprintf(log,"%02x",lo[i]);
+        fputc(' ',log);
+        for (size_t i=0;i<h;++i) fprintf(log,"%02x",hi[i]);
+        fputc('\n',log);
+        if (fclose(log)) return INTERNAL;
+    }
+#endif
     size_t n=tuple(buf+5,lo,l,hi,h);
     buf[0]=4;
     encode(buf+1,4,n);

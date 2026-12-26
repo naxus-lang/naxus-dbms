@@ -28,6 +28,10 @@ py=.work/layout312/bin/python
 "$py" -B -m tests.server.check_sql_alter
 "$py" -B -m tests.server.check_sql_indexes
 "$py" -B -m tests.server.check_sql_schema
+"$py" -B -m tests.server.check_sql_queries
+"$py" -B -m tests.server.check_sql_plans .work/sdk
+"$py" -B -m tests.server.check_sql_query_sessions
+"$py" -B -m tests.server.check_sql_query_limits
 "$py" -B -m tests.server.check_sql_standalone .work/sdk
 "$py" -B -m tests.recovery.check_sql_wal .work/sdk
 '''

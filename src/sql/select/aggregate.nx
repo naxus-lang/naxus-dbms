@@ -1,0 +1,116 @@
+import { Evaluate } from './evaluate.nx';
+import { Expr } from './expr.nx';
+import { Query } from './query.nx';
+import { sql_key, sql_bucket, sql_acc, sql_put_acc, sql_member, sql_result, sql_output, sql_groups, sql_group, sql_restore_key, sql_poll_query } from '../io.nx';
+
+class Aggregate {
+  constructor(private expr: Evaluate) {}
+
+  output(tree: List<Expr>, qs: List<Query>, q: int): int {
+    // EXISTS observes cardinality, never the value of the target list.
+    qs[q].result = 1;
+    if (qs[q].purpose == 16) { return 0; }
+    for (let n = qs[q].projection; n != 0; n = tree[n].next) {
+      let error = this.expr.eval(tree, qs, n);
+      if (error != 0) { return error; }
+      let x = u64(tree[n].value);
+      let d = u64(tree[n].divisor);
+      if (qs[q].purpose == 17) {
+        if (sql_member(u64(q), x, d, u64(1)) == u64(3)) { return 3; }
+        return 0;
+      }
+      sql_result(u64(tree[n].kind), x, d);
+    }
+    return int(sql_output());
+  }
+
+  // Each aggregate owns a pair (non-null count, signed state). Check before
+  // adding: the compiler's machine integer arithmetic alone cannot detect wrap.
+  step(tree: List<Expr>, qs: List<Query>, n: int): int {
+    let op = tree[n].op;
+    let x = 0;
+    if (op != 10) {
+      let arg = tree[n].left;
+      let error = this.expr.eval(tree, qs, arg);
+      if (error != 0) { return error; }
+      if (tree[arg].divisor == 0) { return 0; }
+      x = tree[arg].value;
+    }
+    let slot = tree[n].slot * 2;
+    let count = int(sql_acc(u64(slot)));
+    let maximum = 9223372036854775807;
+    if (count == maximum) { return 4; }
+    sql_put_acc(u64(slot), u64(count + 1));
+    if (op <= 11) { return 0; }
+    let state = int(sql_acc(u64(slot + 1)));
+    if (op == 13) {
+      if (count > 0) {
+        if (state <= x) { return 0; }
+      }
+      state = x;
+    } else {
+      if (op == 14) {
+        if (count > 0) {
+          if (state >= x) { return 0; }
+        }
+        state = x;
+      } else {
+        if (x > 0) {
+          if (state > maximum - x) { return 4; }
+        }
+        if (x < 0) {
+          if (state < 0 - maximum - 1 - x) { return 4; }
+        }
+        state = state + x;
+      }
+    }
+    sql_put_acc(u64(slot + 1), u64(state));
+    return 0;
+  }
+
+  accept(tree: List<Expr>, qs: List<Query>, q: int): int {
+    let pass = this.expr.passes(tree, qs, qs[q].filter);
+    if (pass <= 0) { return 0 - pass; }
+    if (qs[q].keys + qs[q].aggregates + qs[q].having == 0) {
+      return this.output(tree, qs, q);
+    }
+    let at = 0;
+    for (let k = qs[q].grouping; k != 0; k = tree[k].next) {
+      sql_key(u64(at), u64(tree[k].slot));
+      at = at + 1;
+    }
+    let error = int(sql_bucket());
+    if (error != 0) { return error; }
+    for (let n = qs[q].head; n != 0; n = tree[n].link) {
+      error = this.step(tree, qs, n);
+      if (error != 0) { return error; }
+    }
+    return 0;
+  }
+
+  finish(tree: List<Expr>, qs: List<Query>, q: int): int {
+    if (qs[q].keys + qs[q].aggregates + qs[q].having == 0) { return 0; }
+    if (qs[q].keys == 0) {
+      if (sql_bucket() != u64(0)) { return 3; }
+    }
+    for (let i = 0; i < int(sql_groups()); i = i + 1) {
+      if (i % 256 == 0) {
+        let status = int(sql_poll_query());
+        if (status != 0) { return status; }
+      }
+      sql_group(u64(i));
+      let at = 0;
+      for (let k = qs[q].grouping; k != 0; k = tree[k].next) {
+        sql_restore_key(u64(at), u64(tree[k].slot));
+        at = at + 1;
+      }
+      let pass = this.expr.passes(tree, qs, qs[q].having);
+      if (pass < 0) { return 0 - pass; }
+      if (pass == 1) {
+        let error = this.output(tree, qs, q);
+        if (error != 0) { return error; }
+      }
+    }
+    return 0;
+  }
+}

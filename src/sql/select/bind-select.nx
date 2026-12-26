@@ -1,0 +1,245 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { ParseSelect } from './parse-select.nx';
+import { Query } from './query.nx';
+import { Expr } from './expr.nx';
+import { sql_find, sql_schema, sql_keep_source, sql_source, sql_at } from '../io.nx';
+
+// Types: 0 INTEGER, 1 BIGINT, 2 NUMERIC, 3 BOOLEAN, 4 untyped NULL.
+// All sources use the one view opened by ReadQuery. Never call Catalog.open
+// here: in autocommit it would launch a fresh reader for each relation.
+class BindSelect {
+  constructor(private catalog: Catalog, private parser: ParseSelect) {}
+
+  source(tree: List<Expr>, n: int, source: int): int {
+    if (n == 0) { return 0; }
+    sql_at(u64(tree[n].position));
+    let error = int(sql_find(u64(tree[n].name)));
+    if (error != 0) { return error; }
+    if (sql_schema() != u64(0)) { return 6; }
+    if (this.catalog.validate() != 0) { return 6; }
+    return int(sql_keep_source(u64(source), u64(tree[n].alias)));
+  }
+
+  find(q: int, qualifier: int, name: int): int {
+    let slot = -13;
+    for (let side = 0; side < 2; side = side + 1) {
+      let s = u64(q * 2 + side);
+      let visible = qualifier == 0;
+      if (sql_source(s, u64(1)) == u64(qualifier)) { visible = true; }
+      if (visible) {
+        for (let i = 0; i < int(sql_source(s, u64(0))); i = i + 1) {
+          if (sql_source(s, u64(i + 4)) == u64(name)) {
+            if (slot >= 0) { return -31; }
+            slot = side * 128 + i;
+          }
+        }
+      }
+    }
+    return slot;
+  }
+
+  expand(tree: List<Expr>, qs: List<Query>, q: int): int {
+    let last = 0;
+    let width = 0;
+    for (let n = qs[q].projection; n != 0; n = tree[n].next) {
+      if (tree[n].op == 3) {
+        let before = width;
+        let qualifier = tree[n].left;
+        let at = tree[n].position;
+        for (let side = 0; side < 2; side = side + 1) {
+          let s = u64(q * 2 + side);
+          let alias = int(sql_source(s, u64(1)));
+          let visible = qualifier == 0;
+          if (qualifier == alias) { visible = true; }
+          if (visible) {
+            for (let i = 0; i < int(sql_source(s, u64(0))); i = i + 1) {
+              if (width == 128) { return 3; }
+              let name = int(sql_source(s, u64(i + 4)));
+              let col = this.parser.node(tree, 2, alias, 0, name, at);
+              if (col < 0) { return 3; }
+              if (last == 0) { qs[q].projection = col; } else { tree[last].next = col; }
+              last = col;
+              width = width + 1;
+            }
+          }
+        }
+        if (width == before) { sql_at(u64(at)); return 13; }
+        tree[last].next = tree[n].next;
+      } else {
+        width = width + 1;
+        if (width > 128) { return 3; }
+        last = n;
+      }
+    }
+    if (qs[q].purpose == 17) {
+      if (width != 1) { return 18; }
+    }
+    return 0;
+  }
+
+  // mode 0 row, 1 output/HAVING, 2 group key. Aggregate arguments are
+  // bound as row expressions so nested aggregates cannot slip through.
+  bind(tree: List<Expr>, qs: List<Query>, q: int, n: int, mode: int): int {
+    if (n == 0) { return 0; }
+    sql_at(u64(tree[n].position));
+    let op = tree[n].op;
+    let a = tree[n].left;
+    let b = tree[n].right;
+    if (op == 1) { tree[n].value = a; return 0; }
+    if (op == 6) { tree[n].kind = 4; tree[n].divisor = 0; return 0; }
+    if (op == 3) { return 1; }
+    if (op == 2) {
+      let slot = this.find(q, a, tree[n].name);
+      if (slot == -13) {
+        if (q > 0) {
+          if (this.find(0, a, tree[n].name) != -13) { return 2; }
+        }
+      }
+      if (slot < 0) { return 0 - slot; }
+      tree[n].slot = slot;
+      tree[n].owner = q;
+      return 0;
+    }
+    if (op == 16) { tree[n].kind = 3; return 0; }
+    if (op >= 10) {
+      if (op <= 15) {
+        if (mode != 1) { return 33; }
+        let err = this.bind(tree, qs, q, a, 0);
+        if (err != 0) { return err; }
+        if (op > 11) {
+          if (tree[a].kind == 3) { return 32; }
+        }
+        if (op <= 12) { tree[n].kind = 1; }
+        if (op == 15) { tree[n].kind = 2; }
+        tree[n].slot = qs[q].aggregates;
+        tree[n].link = qs[q].head;
+        qs[q].head = n;
+        qs[q].aggregates = qs[q].aggregates + 1;
+        return 0;
+      }
+    }
+    let error = this.bind(tree, qs, q, a, mode);
+    if (error != 0) { return error; }
+    let x = tree[a].kind;
+    if (op == 17) {
+      let y = tree[qs[b].projection].kind;
+      if (this.compatible(x, y) == false) { return 32; }
+      tree[n].kind = 3;
+      return 0;
+    }
+    if (b > 0) {
+      error = this.bind(tree, qs, q, b, mode);
+      if (error != 0) { return error; }
+    }
+    let y = tree[b].kind;
+    if (op >= 20) {
+      if (op <= 30) {
+        tree[n].kind = 3;
+        if (op <= 25) {
+          if (this.compatible(x, y) == false) { return 32; }
+        }
+        if (op >= 28) {
+          if (x < 3) { return 32; }
+          if (b > 0) {
+            if (y < 3) { return 32; }
+          }
+        }
+        return 0;
+      }
+    }
+    if (x == 4) { x = 0; }
+    if (y == 4) { y = 0; }
+    if (x + y != 0) { return 32; }
+    return 0;
+  }
+
+  compatible(x: int, y: int): boolean {
+    if (x == 4) { return true; }
+    if (y == 4) { return true; }
+    if (x == 3) { return y == 3; }
+    return y != 3;
+  }
+
+  grouped(tree: List<Expr>, n: int, keys: int): int {
+    if (n == 0) { return 0; }
+    let op = tree[n].op;
+    if (op == 2) {
+      for (let k = keys; k != 0; k = tree[k].next) {
+        if (tree[k].slot == tree[n].slot) { return 0; }
+      }
+      sql_at(u64(tree[n].position));
+      return 33;
+    }
+    if (op == 1) { return 0; }
+    if (op >= 10) {
+      if (op <= 16) { return 0; }
+    }
+    let error = this.grouped(tree, tree[n].left, keys);
+    if (error != 0) { return error; }
+    if (op == 17) { return 0; }
+    return this.grouped(tree, tree[n].right, keys);
+  }
+
+  predicate(tree: List<Expr>, qs: List<Query>, q: int, n: int, mode: int): int {
+    if (n == 0) { return 0; }
+    let error = this.bind(tree, qs, q, n, mode);
+    if (error != 0) { return error; }
+    if (tree[n].kind < 3) { return 32; }
+    return 0;
+  }
+
+  resolve(tree: List<Expr>, qs: List<Query>, q: int): int {
+    let error = this.expand(tree, qs, q);
+    if (error != 0) { return error; }
+    error = this.predicate(tree, qs, q, qs[q].condition, 0);
+    if (error != 0) { return error; }
+    error = this.predicate(tree, qs, q, qs[q].filter, 0);
+    if (error != 0) { return error; }
+    let keys = qs[q].grouping;
+    for (let k = keys; k != 0; k = tree[k].next) {
+      if (tree[k].op != 2) { return 2; }
+      error = this.bind(tree, qs, q, k, 2);
+      if (error != 0) { return error; }
+      qs[q].keys = qs[q].keys + 1;
+    }
+    for (let i = qs[q].projection; i != 0; i = tree[i].next) {
+      error = this.bind(tree, qs, q, i, 1);
+      if (error != 0) { return error; }
+    }
+    error = this.predicate(tree, qs, q, qs[q].having, 1);
+    if (error != 0) { return error; }
+    if (keys + qs[q].aggregates + qs[q].having > 0) {
+      for (let i = qs[q].projection; i != 0; i = tree[i].next) {
+        error = this.grouped(tree, i, keys);
+        if (error != 0) { return error; }
+      }
+      return this.grouped(tree, qs[q].having, keys);
+    }
+    return 0;
+  }
+
+  prepare(tree: List<Expr>, qs: List<Query>): int {
+    let snapshot = false;
+    for (let q = 0; q < qs.length(); q = q + 1) {
+      if (qs[q].first != 0) {
+        if (snapshot == false) {
+          let err = this.catalog.snapshot();
+          if (err != 0) { return err; }
+          snapshot = true;
+        }
+        let error = this.source(tree, qs[q].first, q * 2);
+        if (error != 0) { return error; }
+        if (qs[q].second != 0) {
+          if (tree[qs[q].first].alias == tree[qs[q].second].alias) { return 34; }
+          error = this.source(tree, qs[q].second, q * 2 + 1);
+          if (error != 0) { return error; }
+        }
+      }
+    }
+    for (let q = qs.length() - 1; q >= 0; q = q - 1) {
+      let error = this.resolve(tree, qs, q);
+      if (error != 0) { return error; }
+    }
+    return 0;
+  }
+}

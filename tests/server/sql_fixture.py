@@ -81,10 +81,10 @@ class Database:
             s.sendall(key)
             with s.makefile('rwb') as f:
                 hello = receive(f)
-                assert hello['ok'] and hello["maxVersion"] == 4
+                assert hello['ok'] and hello["maxVersion"] == 5
                 yield f
 
-    def cli(self, sql, key=READ, code=0, version=4):
+    def cli(self, sql, key=READ, code=0, version=5):
         p = run([*self.args, '--json', '-c', sql], key, code)
         assert not p.stderr, p.stderr
         result = json.loads(p.stdout)

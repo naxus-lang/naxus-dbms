@@ -4,11 +4,20 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
-## M29.9.4 SQL の表定義、二次索引、制約と依存関係
+## M29.9.5 SQL の結合、集約、副問い合わせと実行計画
 
-[SQL の起動例、API v4 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
+[SQL の起動例、API v5 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
 
 `out/release/naxus-dbms init -d <dir>` でユーザー表0件の DB を作成します。`serve` の読取鍵に加え、変更鍵と管理鍵を別々に設定できます。単一 INTEGER 主キーの任意の表で CREATE TABLE、SELECT、複数行 INSERT、UPDATE、DELETE、RETURNING、一覧・定義参照を使えます。
+
+API v5 では同じ世代で2表の INNER / LEFT JOIN、GROUP BY と HAVING、COUNT・SUM・MIN・MAX・AVG、非相関の IN・EXISTS を使えます。EXPLAIN SELECT は通常実行と同じ計画を返し、行を走査しません。例えば下記の2文を、空の DB で管理鍵を使って順に実行できます。
+
+~~~sql
+CREATE TABLE stock (id INTEGER PRIMARY KEY, units INTEGER);
+EXPLAIN SELECT a.id, COUNT(b.id) AS matches
+FROM stock AS a LEFT JOIN stock AS b ON a.units = b.id
+GROUP BY a.id;
+~~~
 
 新規 DB は NXSQL002 です。表・列の変更、DROP TABLE、CREATE / DROP INDEX、名前付きの UNIQUE・CHECK・外部キー制約、等値検索、`\dt`・`\d`・`\di` に対応します。変更列は取引全体で128 KiB、内部64操作までです。超過した場合は全体を拒否します。旧 NXSQL001 は従来の API で利用できます。停止後に `out/release/naxus-dbms migrate -d <old> --to <new>` を実行すると別ディレクトリに移行できます。
 
@@ -25,6 +34,10 @@ py=.work/layout312/bin/python
 "$py" -B -m tests.server.check_sql_alter
 "$py" -B -m tests.server.check_sql_indexes
 "$py" -B -m tests.server.check_sql_schema
+"$py" -B -m tests.server.check_sql_queries
+"$py" -B -m tests.server.check_sql_plans .work/sdk
+"$py" -B -m tests.server.check_sql_query_sessions
+"$py" -B -m tests.server.check_sql_query_limits
 "$py" -B -m tests.server.check_sql_standalone .work/sdk
 "$py" -B -m tests.recovery.check_sql_wal .work/sdk
 ```

@@ -71,7 +71,7 @@ def check(exe, directory, db):
                 ("select -2147483648 / -1", "NUMERIC_OUT_OF_RANGE"),
                 ("select 2147483647*2147483647", "NUMERIC_OUT_OF_RANGE"),
                 ("select * from articles", "UNKNOWN_TABLE"),
-                ("select 1 from arbitrary", "UNSUPPORTED"),
+                ("select 1 from arbitrary", "UNKNOWN_TABLE"),
                 ("create table t(id integer)", "PERMISSION_DENIED"),
                 ("select "+"("*70+"1"+")"*70, "LIMIT_EXCEEDED"),
                 ("select "+",".join(["1"]*129), "LIMIT_EXCEEDED"),
@@ -79,7 +79,7 @@ def check(exe, directory, db):
             ]:
                 result = cli(stmt, 1)
                 assert not result["ok"] and "rows" not in result, result
-                assert result["error"]["code"] == code and not result["error"]["retryable"], result
+                assert result["error"]["code"] == code and not result["error"]["retryable"], (stmt,result)
             with socket.socket(socket.AF_UNIX) as s:
                 s.settimeout(5)
                 s.connect(str(endpoint))
@@ -89,7 +89,7 @@ def check(exe, directory, db):
                     request = dict(v=1, id="1", op="execute", sql=sql)
                     assert send(f, request) == expected | {"v": 1}
                     for patch, error in [
-                        (dict(v=5), "UNSUPPORTED"),
+                        (dict(v=6), "UNSUPPORTED"),
                         (dict(sql="select * from articles"), "UNSUPPORTED"),
                         (dict(sql="create table t(id integer primary key)"), "UNSUPPORTED"), (dict(op="inspect"), "UNSUPPORTED"),
                         (dict(sql="select 1\0;"), "INVALID_INPUT"),

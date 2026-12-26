@@ -1,0 +1,142 @@
+import { Expr } from './expr.nx';
+import { Query } from './query.nx';
+import { Evaluate } from './evaluate.nx';
+import { Aggregate } from './aggregate.nx';
+import { sql_setup, sql_need, sql_capture, sql_cell, sql_save_left, sql_left, sql_match, sql_activate, sql_range, sql_read, sql_row, sql_index_seek, sql_index_row, sql_label, sql_poll_query } from '../io.nx';
+
+class ExecuteSelect {
+  constructor(private expr: Evaluate, private aggregate: Aggregate) {}
+
+  scan(source: int, path: int, value: int): int {
+    sql_activate(u64(source));
+    if (path == -1) { return int(sql_range(u64(0), u64(4294967295))); }
+    if (path == -2) { return int(sql_range(u64(value), u64(value))); }
+    return int(sql_index_seek(u64(path), u64(value)));
+  }
+
+  next(path: int, key: int, value: int): int {
+    if (path < 0) { return int(sql_row()); }
+    let status = int(sql_index_row());
+    if (status == 1) {
+      if (sql_read(u64(key)) != u64(value)) { return 6; }
+    }
+    return status;
+  }
+
+  pair(tree: List<Expr>, qs: List<Query>, q: int, i: int): int {
+    let pass = this.expr.passes(tree, qs, qs[q].condition);
+    if (pass <= 0) { return 0 - pass; }
+    // ON establishes a match even if WHERE discards this pair.
+    sql_match(u64(i));
+    return this.aggregate.accept(tree, qs, q);
+  }
+
+  full(tree: List<Expr>, qs: List<Query>, q: int, count: int): int {
+    let error = this.scan(q * 2 + 1, -1, 0);
+    if (error != 0) { return error; }
+    let status = int(sql_row());
+    for (; status == 1; ) {
+      sql_capture(u64(1), u64(0));
+      for (let i = 0; i < count; i = i + 1) {
+        if (i % 256 == 0) {
+          error = int(sql_poll_query());
+          if (error != 0) { return error; }
+        }
+        sql_left(u64(i));
+        error = this.pair(tree, qs, q, i);
+        if (error != 0) { return error; }
+      }
+      status = int(sql_row());
+    }
+    return status;
+  }
+
+  indexed(tree: List<Expr>, qs: List<Query>, q: int, count: int): int {
+    let path = qs[q].probe;
+    for (let i = 0; i < count; i = i + 1) {
+      let error = int(sql_poll_query());
+      if (error != 0) { return error; }
+      sql_left(u64(i));
+      let x = int(sql_cell(u64(qs[q].outerKey)));
+      if (x != 4294967296) {
+        error = this.scan(q * 2 + 1, path, x);
+        if (error != 0) { return error; }
+        let status = this.next(path, qs[q].innerKey, x);
+        for (; status == 1; ) {
+          sql_capture(u64(1), u64(0));
+          error = this.pair(tree, qs, q, i);
+          if (error != 0) { return error; }
+          status = this.next(path, qs[q].innerKey, x);
+        }
+        if (status != 0) { return status; }
+      }
+    }
+    return 0;
+  }
+
+  runQuery(tree: List<Expr>, qs: List<Query>, q: int): int {
+    let error = int(sql_setup(u64(qs[q].keys), u64(qs[q].aggregates), u64(qs[q].join)));
+    if (error != 0) { return error; }
+    if (qs[q].first == 0) { return this.aggregate.accept(tree, qs, q); }
+    for (let n = 1; n < tree.length(); n = n + 1) {
+      if (tree[n].op == 2) {
+        if (tree[n].owner == q) { sql_need(u64(tree[n].slot)); }
+      }
+    }
+    let path = qs[q].access;
+    let key = qs[q].lookup;
+    let x = qs[q].input;
+    error = this.scan(q * 2, path, x);
+    if (error != 0) { return error; }
+    let count = 0;
+    let status = this.next(path, key, x);
+    for (; status == 1; ) {
+      if (count % 256 == 0) {
+        error = int(sql_poll_query());
+        if (error != 0) { return error; }
+      }
+      sql_capture(u64(0), u64(0));
+      if (qs[q].join == 0) { error = this.aggregate.accept(tree, qs, q); }
+      else { error = int(sql_save_left()); }
+      if (error != 0) { return error; }
+      count = count + 1;
+      status = this.next(path, key, x);
+    }
+    if (status != 0) { return status; }
+    if (qs[q].join == 0) { return 0; }
+    if (count == 0) { return 0; }
+    // The outer COPY stream is drained before any new range is opened.
+    if (qs[q].probe == -1) { error = this.full(tree, qs, q, count); }
+    else { error = this.indexed(tree, qs, q, count); }
+    if (error != 0) { return error; }
+    if (qs[q].join == 2) {
+      sql_capture(u64(1), u64(1));
+      for (let i = 0; i < count; i = i + 1) {
+        if (i % 256 == 0) {
+          error = int(sql_poll_query());
+          if (error != 0) { return error; }
+        }
+        if (sql_left(u64(i)) == u64(0)) {
+          error = this.aggregate.accept(tree, qs, q);
+          if (error != 0) { return error; }
+        }
+      }
+    }
+    return 0;
+  }
+
+  execute(tree: List<Expr>, qs: List<Query>): int {
+    for (let n = qs[0].projection; n != 0; n = tree[n].next) {
+      let name = tree[n].alias;
+      if (name == 0) { name = tree[n].name; }
+      sql_label(u64(name), u64(tree[n].kind));
+    }
+    for (let q = qs.length() - 1; q >= 0; q = q - 1) {
+      let error = this.runQuery(tree, qs, q);
+      if (error != 0) { return error; }
+      error = this.aggregate.finish(tree, qs, q);
+      if (error != 0) { return error; }
+    }
+    return 0;
+  }
+}
