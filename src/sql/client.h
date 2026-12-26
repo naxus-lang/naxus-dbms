@@ -48,6 +48,7 @@ static int display(Json *r) {
         if (outcome && !strcmp(outcome,"pending")) printf(" (pending)");
         puts("");
       }
+      if (get(r,"plan")) puts(json_object_to_json_string_ext(get(r,"plan"),JSON_C_TO_STRING_PRETTY));
       if (get(r,"columns")) {
         Json *cols=get(r,"columns"), *data=get(r,"rows");
         size_t n=json_object_array_length(data);
@@ -279,6 +280,7 @@ uint64_t sql_start(uint64_t count) {
         json_object_get_int64(get(hello,"maxVersion"))>=2;
     if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=3) protocol=3;
     if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=4) protocol=4;
+    if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=5) protocol=5;
     json_object_put(hello);
     if (!compatible || (file && protocol<3)) return display(response(NULL,"UNSUPPORTED"));
     if (file) {

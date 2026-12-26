@@ -6,6 +6,7 @@ import { Transaction } from './transaction/transaction.nx';
 import { Update } from './update/update.nx';
 import { Delete } from './delete/delete.nx';
 import { Process } from '@naxus/process/process';
+import { ReadQuery } from './select/read-query.nx';
 import { Select } from './select/select.nx';
 import { TableSelect } from './select/table-select.nx';
 import { Store } from './storage/store.nx';
@@ -16,7 +17,7 @@ import { Inspect } from './inspect/inspect.nx';
 import { sql_tx, sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_migrate, sql_publish, sql_release, sql_serve } from './io.nx';
 
 class App {
-  constructor(private query: Select, private process: Process, private store: Store,
+  constructor(private readQuery: ReadQuery, private query: Select, private process: Process, private store: Store,
               private catalog: Catalog, private create: CreateTable, private insert: Insert,
               private tableSelect: TableSelect, private inspect: Inspect,
               private tx: Transaction, private update: Update, private remove: Delete,
@@ -29,6 +30,14 @@ class App {
     let kind = int(sql_token());
     if (sql_tx() == u64(2)) {
       if (kind != 281) { return 22; }
+    }
+    if (sql_version() == u64(5)) {
+      if (kind == 256) { return this.readQuery.execute(false); }
+      if (kind == 287) {
+        sql_advance();
+        if (sql_token() != u64(256)) { return 2; }
+        return this.readQuery.execute(true);
+      }
     }
     if (kind == 286) { return this.inspect.execute(true); }
     if (kind == 282) {

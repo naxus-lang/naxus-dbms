@@ -1,0 +1,21 @@
+// Index zero is the absent expression. A comma list links its roots by next.
+// op: 1 literal, 2 column, 3 wildcard, 4 unary minus, 5 unary plus, 6 NULL,
+// 10..15 COUNT(*), COUNT, SUM, MIN, MAX, AVG, 16 EXISTS, 17 IN,
+// 20..25 = <> < <= > >=, 26 IS NULL, 27 IS NOT NULL, 28 NOT, 29 AND,
+// 30 OR. Arithmetic uses ASCII. A value is numerator/divisor (0 divisor = NULL).
+struct Expr {
+  op: int;
+  left: int;
+  right: int;
+  name: int;
+  alias: int;
+  next: int;
+  slot: int;
+  link: int;
+  owner: int;
+  kind: int;
+  value: int;
+  divisor: int;
+  position: int;
+  height: int;
+}

@@ -1,0 +1,72 @@
+import { Expr } from './expr.nx';
+import { Query } from './query.nx';
+import { sql_bound, sql_source, sql_activate, sql_objects, sql_owner, sql_kind, sql_position, sql_force_scan } from '../io.nx';
+
+// Only an equality required by the predicate is a candidate. Never move a
+// right-side WHERE condition across a LEFT JOIN or extract a term from OR.
+class PlanSelect {
+  access(source: int, col: int): int {
+    if (sql_force_scan() != u64(0)) { return -1; }
+    if (sql_source(u64(source), u64(3)) == u64(col)) { return -2; }
+    sql_activate(u64(source));
+    let id = sql_source(u64(source), u64(2));
+    for (let i = 0; i < int(sql_objects()); i = i + 1) {
+      if (sql_owner(u64(i)) == id) {
+        if (sql_kind(u64(i)) <= u64(2)) {
+          if (sql_position(u64(i)) == u64(col)) { return i; }
+        }
+      }
+    }
+    return -1;
+  }
+
+  choose(tree: List<Expr>, qs: List<Query>, q: int, n: int, join: boolean): int {
+    let a = tree[n].left;
+    let b = tree[n].right;
+    if (tree[n].op == 29) {
+      this.choose(tree, qs, q, a, join);
+      this.choose(tree, qs, q, b, join);
+      return 0;
+    }
+    if (tree[n].op != 20) { return 0; }
+    if (join) {
+      if (tree[a].op != 2) { return 0; }
+      if (tree[b].op != 2) { return 0; }
+      if (tree[a].slot >= 128) { let swap = a; a = b; b = swap; }
+      if (tree[a].slot >= 128) { return 0; }
+      if (tree[b].slot < 128) { return 0; }
+      let col = tree[b].slot - 128;
+      let path = this.access(q * 2 + 1, col);
+      if (path == -1) { return 0; }
+      if (qs[q].probe != -1) {
+        if (path != -2) { return 0; }
+      }
+      qs[q].outerKey = tree[a].slot;
+      qs[q].innerKey = col;
+      qs[q].probe = path;
+    } else {
+      if (tree[b].op == 2) { let swap = a; a = b; b = swap; }
+      if (tree[a].op != 2) { return 0; }
+      if (tree[b].op != 1) { return 0; }
+      let col = tree[a].slot;
+      if (col >= 128) { return 0; }
+      let path = this.access(q * 2, col);
+      if (path == -1) { return 0; }
+      if (qs[q].access != -1) {
+        if (path != -2) { return 0; }
+      }
+      qs[q].access = path;
+      qs[q].lookup = col;
+      qs[q].input = tree[b].left + 2147483648;
+    }
+    return 0;
+  }
+
+  build(tree: List<Expr>, qs: List<Query>): void {
+    sql_bound();
+    for (let q = 0; q < qs.length(); q = q + 1) {
+      this.choose(tree, qs, q, qs[q].filter, false);
+      this.choose(tree, qs, q, qs[q].condition, true);
+    }
+  }
+}

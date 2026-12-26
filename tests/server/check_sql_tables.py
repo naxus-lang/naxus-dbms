@@ -60,7 +60,7 @@ def check(db, pg):
         assert db.cli('SELECT * FROM bins', READ, 1)['error']['code'] == 'UNKNOWN_TABLE'
         assert db.cli('SELECT * FROM articles', READ, 1)['error']['code'] == 'UNKNOWN_TABLE'
         with db.api(ADMIN) as f:
-            assert send(f, dict(v=4, id='1', op='inspect')) == empty
+            assert send(f, dict(v=4, id='1', op='inspect')) == empty | {'v':4}
             assert execute(f, BINS)['command'] == 'CREATE TABLE'
             assert execute(f, 'SELECT * FROM bins;') == db.cli('SELECT * FROM bins;') | {'v':3}
             first = db.cli('SELECT * FROM bins;')
@@ -73,7 +73,7 @@ def check(db, pg):
             assert inserts['affected'] == 1 and create['command'] == 'CREATE TABLE'
             assert info['rows'] == [[1,'bins'],[2,'rates']]
             assert execute(f, 'INSERT INTO rates VALUES (1, -3);')['generation']['seq'] == '5'
-            assert send(f, dict(v=4, id='1', op='inspect', table='bins')) == db.cli(r'\d bins')
+            assert send(f, dict(v=4, id='1', op='inspect', table='bins')) == db.cli(r'\d bins') | {'v':4}
             assert db.cli(r'\d bins')['rows'] == [
                 [1,1,'id','INTEGER',False,True], [1,2,'qty','INTEGER',False,False]]
             for sql in (BINS, ADD, 'INSERT INTO bins VALUES (2, 0);', RATES,
@@ -81,7 +81,7 @@ def check(db, pg):
                 pg.sql(sql)
             for sql in ('SELECT id, qty FROM bins;', 'SELECT * FROM rates;'):
                 got = db.cli(sql)
-                assert got == execute(f, sql) | {'v':4}
+                assert got == execute(f, sql) | {'v':5}
                 assert Counter(map(tuple,got['rows'])) == Counter(
                     tuple(map(int, line.split('|'))) for line in pg.sql(sql).splitlines())
             assert execute(f, 'SELECT qty, id, qty FROM BINS WHERE ID = 1;')['rows'] == [[7,1,7]]
@@ -127,7 +127,7 @@ def check(db, pg):
                 got = db.cli(sql, key, 1)
                 assert got['error']['code'] == code, (sql,got)
                 assert execute(f, 'select 1')['ok']
-                assert send(f, dict(v=4, id='1', op='inspect')) == snapshot[0]
+                assert send(f, dict(v=4, id='1', op='inspect')) == snapshot[0] | {'v':4}
             assert db.state() == snapshot
         db.cli('create table t3 (nullable INTEGER NULL, pk INTEGER PRIMARY KEY, n INTEGER)', ADMIN)
         for i in (2147483647, -2147483648, 0, -1):

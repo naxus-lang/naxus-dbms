@@ -1,0 +1,23 @@
+// Source handles are 2*q and 2*q+1. A column slot is side*128+ordinal.
+// Access paths: -1 scan, -2 primary key, otherwise a catalog object index.
+struct Query {
+  projection: int;
+  first: int;
+  second: int;
+  join: int;
+  condition: int;
+  filter: int;
+  grouping: int;
+  having: int;
+  aggregates: int;
+  head: int;
+  keys: int;
+  access: int;
+  lookup: int;
+  input: int;
+  probe: int;
+  outerKey: int;
+  innerKey: int;
+  purpose: int;
+  result: int;
+}

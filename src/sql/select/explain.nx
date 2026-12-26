@@ -1,0 +1,19 @@
+import { Query } from './query.nx';
+import { sql_plan, sql_plan_source } from '../io.nx';
+
+class Explain {
+  render(qs: List<Query>): void {
+    for (let q = 0; q < qs.length(); q = q + 1) {
+      let flags = 0;
+      if (qs[q].filter > 0) { flags = 1; }
+      if (qs[q].having > 0) { flags = flags + 2; }
+      sql_plan(u64(q), u64(qs[q].purpose), u64(qs[q].join), u64(qs[q].keys), u64(qs[q].aggregates), u64(flags));
+      if (qs[q].first > 0) {
+        sql_plan_source(u64(q * 2), u64(qs[q].access), u64(qs[q].lookup), u64(0));
+      }
+      if (qs[q].second > 0) {
+        sql_plan_source(u64(q * 2 + 1), u64(qs[q].probe), u64(qs[q].innerKey), u64(qs[q].outerKey));
+      }
+    }
+  }
+}
