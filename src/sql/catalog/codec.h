@@ -259,7 +259,10 @@ uint64_t sql_create(void) {
     if (!err) err=save_name(table_name,6);
     return err ? err : save_schema(6);
 }
+#include "../preview/origin.h"
+
 void sql_assign(uint64_t i, uint64_t biased, uint64_t null) {
+    if (want_details && statement==UPDATE_K) assignments[i]=1;
     fields[i].biased=biased;
     fields[i].null=null;
 }
@@ -281,6 +284,7 @@ uint64_t sql_present(void) {
 uint64_t sql_stage(uint64_t op) {
     unsigned char k[9];
     row_key(k,fields[primary].biased);
+    if (want_details && record_origins(op)) return LIMIT;
     ++affected;
     if (op==8) return stage(8,k,sizeof k,NULL,0);
     size_t prefix=layout==1 ? 2 : 5;
@@ -308,14 +312,11 @@ uint64_t sql_range(uint64_t lo, uint64_t hi) {
     row_key(upper,hi);
     return range(lower,9,upper,9) ? INTERNAL : 0;
 }
-uint64_t sql_row(void) {
-    if (expired()) return TX_TIMEOUT;
-    int found=next_pair();
-    if (!found) return 0;
+static int decode_row(Field *fields, unsigned field_count, unsigned primary, Word layout,
+                      const unsigned char *key, const unsigned char *value, size_t value_size) {
     size_t prefix=layout==1 ? 2 : 5;
     size_t at=prefix+(field_count+7)/8;
-    if (found<0 || key_size!=9 || memcmp(key,lower,9)<0 || memcmp(key,upper,9)>0 ||
-        value_size<at || (layout==1 ? value[0]!=1 || value[1]!=1 :
+    if (value_size<at || (layout==1 ? value[0]!=1 || value[1]!=1 :
                           value[0]!=2 || number(value+1,4)!=layout)) return INTERNAL;
     for (unsigned i=0;i<field_count;++i) {
         fields[i].null=(value[prefix+i/8]>>(i%8))&1;
@@ -329,6 +330,14 @@ uint64_t sql_row(void) {
         }
     }
     if (at!=value_size) return INTERNAL;
+    return 0;
+}
+uint64_t sql_row(void) {
+    if (expired()) return TX_TIMEOUT;
+    int found=next_pair();
+    if (!found) return 0;
+    if (found<0 || key_size!=9 || memcmp(key,lower,9)<0 || memcmp(key,upper,9)>0 ||
+        decode_row(fields,field_count,primary,layout,key,value,value_size)) return INTERNAL;
     memcpy(previous,fields,sizeof fields);
     return 1;
 }

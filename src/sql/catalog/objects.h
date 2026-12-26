@@ -33,6 +33,31 @@ static int object_push(Object o) {
     objects[object_count++]=o;
     return 0;
 }
+static int decode_object(const unsigned char *key, size_t key_size, unsigned char *value,
+                         size_t value_size, Object *out) {
+    if (key_size!=5 || value_size<25 || value[0]!=1) return INTERNAL;
+    Object o={.id=number(key+1,4),.kind=value[1],.owner=number(value+2,4),
+              .col=number(value+6,4),.idx=number(value+10,4),
+              .target=number(value+14,4),.ref=number(value+18,4),.comparison=value[22]};
+    unsigned n=value[23];
+    if (!o.id || !o.owner || o.owner>last_id || o.kind<SECONDARY || o.kind>FOREIGN_RULE ||
+        key[0]!=(o.kind==SECONDARY ? 0x13 : 0x14) || !n || n>63 || value_size<24+n ||
+        o.idx>last_index || (o.kind==SECONDARY ? o.id!=o.idx : o.id>last_constraint) ||
+        !!o.idx!=(o.kind<=UNIQUE_RULE) || !!o.col!=(o.kind!=CHECK_RULE) ||
+        !!o.target!=(o.kind==FOREIGN_RULE) || !!o.ref!=!!o.target) return INTERNAL;
+    memcpy(o.name,value+24,n);
+    for (unsigned j=0;j<n;++j) {
+        unsigned char c=o.name[j];
+        if (!(islower(c) || c=='_' || (j && isdigit(c)))) return INTERNAL;
+    }
+    o.length=value_size-24-n;
+    if (o.length%8 || !!o.length!=(o.kind==CHECK_RULE) ||
+        !!o.comparison!=!!o.length || o.comparison>8) return INTERNAL;
+    o.code=value+24+n;
+    *out=o;
+    return 0;
+}
+
 static int load_objects(void) {
     for (size_t i=0;i<object_count;++i) free(objects[i].code);
     object_count=predicate_size=ref_table=ref_column=0;
@@ -43,25 +68,8 @@ static int load_objects(void) {
     int found;
     while ((found=next_pair())==1) {
         if (expired()) return TX_TIMEOUT;
-        if (key_size!=5 || value_size<25 || value[0]!=1) return INTERNAL;
-        Object o={.id=number(key+1,4),.kind=value[1],.owner=number(value+2,4),
-                  .col=number(value+6,4),.idx=number(value+10,4),
-                  .target=number(value+14,4),.ref=number(value+18,4),.comparison=value[22]};
-        unsigned n=value[23];
-        if (!o.id || !o.owner || o.owner>last_id || o.kind<SECONDARY || o.kind>FOREIGN_RULE ||
-            key[0]!=(o.kind==SECONDARY ? 0x13 : 0x14) || !n || n>63 || value_size<24+n ||
-            o.idx>last_index || (o.kind==SECONDARY ? o.id!=o.idx : o.id>last_constraint) ||
-            !!o.idx!=(o.kind<=UNIQUE_RULE) || !!o.col!=(o.kind!=CHECK_RULE) ||
-            !!o.target!=(o.kind==FOREIGN_RULE) || !!o.ref!=!!o.target) return INTERNAL;
-        memcpy(o.name,value+24,n);
-        for (unsigned j=0;j<n;++j) {
-            unsigned char c=o.name[j];
-            if (!(islower(c) || c=='_' || (j && isdigit(c)))) return INTERNAL;
-        }
-        o.length=value_size-24-n;
-        if (o.length%8 || !!o.length!=(o.kind==CHECK_RULE) ||
-            !!o.comparison!=!!o.length || o.comparison>8) return INTERNAL;
-        o.code=value+24+n;
+        Object o;
+        if (decode_object(key,key_size,value,value_size,&o)) return INTERNAL;
         if (o.idx) ++indexes;
         if (o.kind!=SECONDARY) ++rules;
         if (object_push(o)) return INTERNAL;

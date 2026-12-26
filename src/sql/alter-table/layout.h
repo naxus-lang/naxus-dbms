@@ -1,5 +1,8 @@
 // Keep decoding the old layout until every replacement has been staged.
-uint64_t sql_default(uint64_t i) { return fields[i].default_value; }
+uint64_t sql_default(uint64_t i) {
+    if (want_details && statement==INSERT_K) assignments[i]=1;
+    return fields[i].default_value;
+}
 void sql_set_default(uint64_t i, uint64_t x) { fields[i].default_value=x; }
 void sql_rename_field(uint64_t i, uint64_t name) { fields[i].name=name; }
 uint64_t sql_rename_table(uint64_t name) {
@@ -41,6 +44,7 @@ uint64_t sql_layout(uint64_t at, uint64_t name, uint64_t flags, uint64_t x) {
     old_count=field_count;
     old_primary=primary;
     old_layout=layout++;
+    if (want_details) rewrite_column=name ? last_column+1 : fields[at].id;
     if (name) {
         fields[field_count++]=(Field){.id=++last_column,.name=name,.flags=flags,
             .constraint_id=flags ? ++last_constraint : 0,.default_value=x,

@@ -45,6 +45,40 @@ static U nanos(void) {
 enum { HEAD = 32 };
 static char nodes[32], previous[32];
 static U token, head_bytes;
+#ifdef NX_SQL
+#include "src/engine/snapshot/branch-api.h"
+static int branch_peer = -1;
+static U branch_limit, branch_budget, branch_token;
+static void branch_fetch(unsigned char *out, U pos, U n);
+#ifdef NX_FAULTS
+// Count actual positional reads from the start of pinning through root capture.
+static BranchBase *watch_pin;
+static ssize_t observed_pread(int fd, void *buf, size_t bytes, off_t at) {
+    ssize_t n=pread(fd,buf,bytes,at);
+    if (watch_pin && n>0) {
+        if (fd==store) watch_pin->node_reads+=n;
+        else watch_pin->metadata_reads+=n;
+    }
+    return n;
+}
+#endif
+#endif
+
+#if defined(NX_FAULTS) && defined(NX_SQL)
+#define node_pread observed_pread
+#else
+#define node_pread pread
+#endif
+
+// Tree references remain logical. The private file contains only the suffix.
+static U file_offset(U pos) {
+#ifdef NX_SQL
+    if (pos < branch_limit) _exit(2);
+    return pos-branch_limit;
+#else
+    return pos;
+#endif
+}
 static int new_nodes, appending;
 
 #ifdef NX_PROFILE
@@ -213,18 +247,21 @@ static void load_extents(int h, const unsigned char *b, U total, int writable, U
     U n = total-HEAD;
     unsigned char *p = malloc(n);
     if (!p) exit(7);
-    if (pread(h,p,n,offset+HEAD) != (ssize_t)n ||
+    if (node_pread(h,p,n,offset+HEAD) != (ssize_t)n ||
         unpack(b+28,4) != crc32(crc32(0,b,28),p,(uInt)n)) exit(2);
     memcpy(footer_bytes,p,FOOT);
     if (extra) {
         durable_seq = unpack(p+FOOT,8);
         if (!durable_seq) exit(2);
     }
-    if (writable) {
+    if (writable || managed_wal) {
+        U end_pos=0;
         for (U i=FOOT+extra; i<n; i+=ENTRY) {
             U pos = unpack(p+i,8);
-            if (count && holes[count-1].pos+holes[count-1].len >= pos) exit(2);
-            remember(pos,unpack(p+i+8,8),committed);
+            U len = unpack(p+i+8,8);
+            if ((i>FOOT+extra && end_pos>=pos) || !len || pos>committed || len>committed-pos) exit(2);
+            end_pos=pos+len;
+            if (writable) remember(pos,len,committed);
         }
         original = count;
     }
@@ -245,6 +282,9 @@ static unsigned char *encode_extents(U seq, U *bytes) {
     unsigned char *p = malloc(prefix+count*ENTRY);
     if (!p) exit(7);
     memcpy(p,article_index ? (seq ? "NXA3" : "NXA2") : (seq ? "NXH3" : "NXH2"),4);
+#ifdef NX_SQL
+    if (branch_peer>=0) p[2]='B'; // Never mount a suffix as a standalone tree.
+#endif
     if (seq) pack(p+PREFIX,8,seq);
     pack(p+4,8,token);
     pack(p+12,8,size);
@@ -299,7 +339,15 @@ static int snapshot(int writable) {
         struct stat st;
         if (fstat(h, &st) || !S_ISREG(st.st_mode)) { close(h); return 7; }
         unsigned char b[HEAD];
-        if (pread(h,b,HEAD,0) != HEAD) { close(h); return 2; }
+        if (node_pread(h,b,HEAD,0) != HEAD) { close(h); return 2; }
+#ifdef NX_SQL
+        int branch = branch_peer>=0;
+        if (branch && (memcmp(b,"NXB",3) || (b[3]!='2' && b[3]!='3') ||
+                       unpack(b+4,8)!=branch_token || unpack(b+12,8)<branch_limit ||
+                       unpack(b+12,8)-branch_limit>branch_budget)) { close(h); return 2; }
+#else
+        const int branch = 0;
+#endif
         if (st.st_size >= 72 && !memcmp(b,"NXP1",4)) {
             // Original single-file snapshot, read as-is. Only its first
             // append needs a private clone to migrate to the new layout.
@@ -315,7 +363,7 @@ static int snapshot(int writable) {
         U limit = unpack(b+12,8);
         article_index = !memcmp(b,"NXA2",4) || !memcmp(b,"NXA3",4);
         if (article_index && !managed_wal) { article_index = 0; close(h); return 2; }
-        int managed = article_index || !memcmp(b,"NXH2",4) || (managed_wal && !memcmp(b,"NXH3",4));
+        int managed = branch || article_index || !memcmp(b,"NXH2",4) || (managed_wal && !memcmp(b,"NXH3",4));
         if ((!managed && (total != HEAD || memcmp(b,"NXH1",4) ||
              unpack(b+28,4) != crc32(0,b,28) || limit < 72)) ||
             limit > INT64_MAX-FOOT || unpack(b+20,8) != ~limit) {
@@ -337,7 +385,11 @@ static int snapshot(int writable) {
             // Lock before re-checking the publication. A reader that paused
             // between opening the head and pinning its data must retry.
             if (!writable) {
-                if (flock(store,LOCK_SH)) { close(h); return 7; }
+                if (flock(store,LOCK_SH|(managed_wal ? LOCK_NB : 0))) {
+                    int rc=errno==EWOULDBLOCK ? 9 : 7;
+                    close(h);
+                    return rc;
+                }
                 struct stat current;
                 if (lstat("tree.nxb",&current)) { close(h); return 7; }
                 if (current.st_ino != st.st_ino) {
@@ -365,7 +417,8 @@ static int snapshot(int writable) {
         }
         close(h);
         if (fstat(store,&st) || !S_ISREG(st.st_mode)) return 7;
-        if ((U)st.st_size < limit) return 2;
+        if ((U)st.st_size < file_offset(limit)) return 2;
+        if (branch) pinned=1; // TX_APPEND on every commit, even after a reopen.
         size = limit;
         head_bytes = total;
         return 0;
@@ -485,6 +538,18 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     head_at = nanos();
     MARK(prepared);
     boundary("head");
+#if defined(NX_SQL) && defined(NX_FAULTS)
+    // At this instant the complete NWR5, suffix and both heads coexist.
+    const char *gate=getenv("NX_PREVIEW_PEAK");
+    if (branch_peer>=0 && gate) {
+        int f=open(gate,O_CREAT|O_EXCL|O_WRONLY,0600);
+        if (f<0 || dprintf(f,"%d %d\n",getpid(),getppid())<0 || close(f)) _exit(7);
+        for (int i=0;!access(gate,F_OK);++i) {
+            if (i>=1000) _exit(7);
+            usleep(10000);
+        }
+    }
+#endif
     if ((!recycling || new_nodes) && syncfd(dir)) return 7;
     before_at = nanos();
     MARK(presync);
@@ -522,6 +587,9 @@ extern void sql_committed(U token, U seq);
 #include "src/client/response/receive.h"
 #endif
 #include "src/engine/wal/tree-wal.h"
+#ifdef NX_SQL
+#include "src/engine/snapshot/branch.h"
+#endif
 #ifndef NX_SQL
 #include "src/server/response/reply.h"
 #endif
@@ -616,9 +684,21 @@ U bk_extent(U s, U bytes, U reserve, U together) {
 }
 U bk_write(U s, U bytes) { return bk_extent(s,bytes,bytes,0); }
 static void fetch_file(unsigned char *data, U offset, U bytes) {
+#ifdef NX_SQL
+    // A sequential prefetch can straddle the fork point.
+    if (offset<branch_limit) {
+        U n = bytes<branch_limit-offset ? bytes : branch_limit-offset;
+        branch_fetch(data,offset,n);
+        offset += n;
+        bytes -= n;
+        data += n;
+        if (!bytes) return;
+    }
+    offset = file_offset(offset);
+#endif
     U t = wal_enabled && bytes ? wal_clock() : 0;
     for (U p=0; p<bytes;) {
-        ssize_t n = pread(store, data+p, bytes-p, (off_t)(offset+p));
+        ssize_t n = node_pread(store, data+p, bytes-p, (off_t)(offset+p));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) exit(7);
         if (!n) exit(2);

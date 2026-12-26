@@ -49,6 +49,9 @@ static U begin_group(U kind, U bytes) {
     if (!group_left || group_left>TX_MAX) exit(2);
     group_at = 4;
     group_crc = 0;
+#ifdef NX_SQL
+    if (branch_peer>=0 && kind!=TX_APPEND) exit(2);
+#endif
     if (kind==TX_APPEND) cursor = original;
     return group_next();
 }
@@ -114,6 +117,19 @@ static U finish_operation(U crc) {
         length = group_bytes;
         memcpy(wire,group,length);
 #ifdef NX_SQL
+        if (branch_peer>=0) {
+            // No deferred writes or log reservation on a private branch.
+            // At rename both manifests, the full suffix and NWR5 coexist.
+            // Encode the exact new manifest once, before granting admission.
+            if (!active->length || !managed_wal || active->log_bytes ||
+                other(active)->log_bytes || size<branch_limit) exit(2);
+            seal_generation(active);
+            U suffix=size-branch_limit;
+            U peak=suffix+head_bytes+active->manifest_bytes+RECORD+length;
+            if (peak>branch_budget) exit(6);
+            int err=bk_branch_space(store,active->length+active->manifest_bytes+RECORD+length);
+            if (err) exit(err);
+        }
         sql_before_log();
 #else
         before_article_log();

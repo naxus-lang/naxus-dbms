@@ -87,7 +87,7 @@ static void trace_read(U start, U ns, U pos, U bytes) {
 
 static void read_at(int fd, unsigned char *p, U n, U at) {
     while (n) {
-        ssize_t k = pread(fd,p,n,at);
+        ssize_t k = node_pread(fd,p,n,at);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) exit(7);
         p += k;
@@ -98,6 +98,7 @@ static void read_at(int fd, unsigned char *p, U n, U at) {
 #include "src/engine/insert/input.h"
 
 static U write_at(int fd, const unsigned char *p, U n, U at) {
+    if (fd==store) at=file_offset(at);
     U calls = 0;
     while (n) {
         ++calls;
@@ -245,7 +246,8 @@ static void checkpoint(void) {
     join_cut();
     if (!active->length) return;
     U t = wal_clock();
-    seal_generation(active);
+    // A branch seals before WAL admission to charge the exact peak.
+    if (!active->manifest) seal_generation(active);
     active->prepare_insert = sync_policy>=2 && mode==6;
     frozen = active;
     active = other(frozen);
@@ -350,6 +352,13 @@ U bk_wal_open(U reuse) {
         if (unpack(footer+4,4) != 2 || unpack(footer+48,4) != crc32(0,footer,48)) return 2;
     }
     configure_pages();
+#ifdef NX_SQL
+    if (branch_peer>=0) {
+        // Requests share one serial reader. Never bypass it with direct pread.
+        parallel_points=0;
+        reserve_bytes=0;
+    }
+#endif
     if (!has_log()) create_logs();
     // A crash may have left a renamed head or a partially written suffix.
     // Persist the choice before discarding either log or any trailing bytes.
@@ -364,7 +373,7 @@ U bk_wal_open(U reuse) {
         // fsync. Persist the selected image before discarding its redo.
         if ((generations[0].log_bytes || generations[1].log_bytes) && syncfd(pair_fd)) return 7;
     }
-    if (close(d) || ftruncate(store,size)) return 7;
+    if (close(d) || ftruncate(store,file_offset(size))) return 7;
     active = a <= b ? generations : generations+1;
     active->base = position();
     if (setvbuf(stdout,(char *)output,_IOFBF,CHUNK)) return 7;

@@ -4,6 +4,35 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+## M29.9.6.4 隔離領域の容量・実行期限・回収
+
+隔離実行の既定上限は一時ファイルの合計64 MiB、実行時間5分です。WAL と公開情報の置換中の一時ファイルも含みます。次の例では上限を8 MiB、10秒に下げます。
+
+```sh
+out/release/naxus-dbms -d "$dir" --sandbox --diff -f migration.sql \
+  --max-bytes 8388608 --timeout-ms 10000 --json < "$key"
+```
+
+切断や期限切れで隔離処理を中止します。異常終了で残った領域は起動時と次回の隔離実行時に所有と使用状況を確かめて回収します。指定した上限に未対応の旧サーバーには本文を送りません。[上限の対象、失敗時の扱い、回収条件](../naxus-docs/development/dbms/sql.md#m29964-容量と実行時間の上限隔離領域の回収)
+
+## M29.9.6.3 列別の変更と検索結果・実行計画の比較
+
+`--sandbox --diff` は変更された列の旧値・新値、変更の種類と文番号を表示します。`--compare` を繰り返すと各 SELECT の結果と計画をファイルの実行前後で比較できます。[使用例と制限](../naxus-docs/development/dbms/sql.md#m29963-列別の変更と検索結果実行計画の比較)
+
+```sh
+out/release/naxus-dbms -d "$dir" --sandbox --diff -f migration.sql \
+  --compare 'SELECT qty FROM bins' \
+  --compare 'SELECT id FROM bins WHERE qty=7' --json < "$key"
+```
+
+比較用の表は利用者が作成します。新規 DB は空です。列や表が片側だけにある場合は比較不能の理由を返します。結果の順序は問わず、同じ行の出現回数と NULL を含めて比較します。
+
+## M29.9.6.2 SQL ファイルの隔離実行
+
+起動中の NXSQL002 で `out/release/naxus-dbms -d <dir> --sandbox --diff -f migration.sql --json < admin.key` を実行できます。`--sandbox` を省いた通常の `-f` は接続先の DB に適用します。`--diff` だけの指定や未対応サーバーへの隔離要求は拒否します。
+
+`preview` は開始世代を保持し、既存の木を共有して、変更を専用の追記ファイルと WAL に記録します。CLI は SQL の内容を送り、各文は通常と同じ権限で実行されます。成功時は文ごとの結果と隔離側の確定回数を返します。`--diff` は行・定義・索引等のキーの純増減と更新件数を加えます。失敗時はそこで停止し、隔離内容は破棄します。昇格・自動適用は行いません。[起動手順、API v6、上限と検証](../naxus-docs/development/dbms/sql.md#m29962-隔離実行の-api-と-cli)
+
 ## M29.9.5 SQL の結合、集約、副問い合わせと実行計画
 
 [SQL の起動例、API v5 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
@@ -28,6 +57,10 @@ SQL 版は記事例と kv-bulk を含めず、既存の多段索引と WAL を�
 ```sh
 py=.work/layout312/bin/python
 "$py" -B -m tools.build.sql .work/sdk
+"$py" -B -m tests.concurrency.check_sql_branch .work/sdk
+"$py" -B -m tests.server.check_sql_preview .work/sdk
+"$py" -B -m tests.server.check_sql_compare .work/sdk
+"$py" -B -m tests.server.check_sql_preview_limits .work/sdk
 "$py" -B -m tests.server.check_sql
 "$py" -B -m tests.server.check_sql_tables
 "$py" -B -m tests.server.check_sql_transactions

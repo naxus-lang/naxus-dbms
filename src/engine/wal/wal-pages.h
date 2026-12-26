@@ -47,6 +47,9 @@ static U place(U n) {
         return pos;
     }
     if (size > INT64_MAX-FOOT-n) exit(6);
+#ifdef NX_SQL
+    if (branch_peer>=0 && size+n-branch_limit>branch_budget) exit(6);
+#endif
     size += n;
     return size-n;
 }
