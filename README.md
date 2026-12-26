@@ -4,11 +4,13 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
-## M29.9.2 空の SQL DB とユーザー定義表
+## M29.9.3 行の変更と明示的な SQL トランザクション
 
-[SQL の起動例、API v2 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
+[SQL の起動例、API v3 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
 
-`out/release/naxus-dbms init -d <dir>` でユーザー表0件の DB を作成します。`serve` の読取鍵に加え、変更鍵と管理鍵を別々に設定できます。対話、`-c`、`--json` で CREATE TABLE、単一行 INSERT、SELECT、表の一覧・定義参照が可能です。単一 INTEGER 主キーが必要です。変更結果が不明な場合は終了値2で停止します。自動再送はしません。
+`out/release/naxus-dbms init -d <dir>` でユーザー表0件の DB を作成します。`serve` の読取鍵に加え、変更鍵と管理鍵を別々に設定できます。単一 INTEGER 主キーの任意の表で CREATE TABLE、SELECT、複数行 INSERT、UPDATE、DELETE、RETURNING、一覧・定義参照を使えます。
+
+対話・-f は同一接続で BEGIN、COMMIT、ROLLBACK を扱います。-c は1要求です。-f に --single-transaction を付けると明示的な取引制御を含まないファイル全体を1回で確定します。--json で機械可読の結果を得られます。変更結果が不明な場合は終了値2で停止します。自動再送はしません。
 
 SQL 版は記事例と kv-bulk を含めず、既存の多段索引と WAL を共用します。ビルドは macOS arm64、固定 SDK、Xcode コマンドラインツール、Homebrew の json-c を使います。配置は JSON_C_PREFIX で変更できます。比較試験のみ PostgreSQL 19 を使用します。
 
@@ -17,6 +19,8 @@ py=.work/layout312/bin/python
 "$py" -B -m tools.build.sql .work/sdk
 "$py" -B -m tests.server.check_sql
 "$py" -B -m tests.server.check_sql_tables
+"$py" -B -m tests.server.check_sql_transactions
+"$py" -B -m tests.server.check_sql_standalone .work/sdk
 "$py" -B -m tests.recovery.check_sql_wal .work/sdk
 ```
 

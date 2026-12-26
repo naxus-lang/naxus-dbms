@@ -1,0 +1,136 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { sql_token, sql_advance, sql_number, sql_read, sql_name } from '../io.nx';
+
+// Tokens above ASCII are SELECT (256), integer, identifier, AS and FROM.
+// Parse to postfix first so malformed input never evaluates a partial expression.
+class Expression {
+  constructor(private catalog: Catalog) {}
+
+  precedence(op: int): int {
+    if (op == 43) { return 1; }
+    if (op == 45) { return 1; }
+    if (op == 42) { return 2; }
+    if (op == 47) { return 2; }
+    return 0;
+  }
+
+  expression(program: List<int>, minimum: int, depth: int, row: boolean): int {
+    if (depth > 64) { return 3; }
+    let op = int(sql_token());
+    if (row) {
+      if (op == 258) {
+        let index = this.catalog.index(int(sql_name()));
+        if (index < 0) { return 13; }
+        program.add(2);
+        program.add(index);
+        op = -1;
+      }
+      if (op == 272) {
+        program.add(0);
+        program.add(2147483648);
+        sql_advance();
+        op = -1;
+      }
+    }
+    if (op == 257) {
+      let value = int(sql_number());
+      if (value > 2147483647) { return 4; }
+      program.add(0);
+      program.add(value);
+      sql_advance();
+    } else {
+      if (op != -1) {
+        if (op == 40) {
+          sql_advance();
+          let nested = this.expression(program, 1, depth + 1, row);
+          if (nested != 0) { return nested; }
+          if (sql_token() != u64(41)) { return 1; }
+          sql_advance();
+        } else {
+          if (op != 43) {
+            if (op != 45) {
+              if (op == 258) { return 2; }
+              return 1;
+            }
+          }
+          sql_advance();
+          let minimumLiteral = false;
+          if (op == 45) {
+            if (sql_token() == u64(257)) {
+              if (sql_number() == u64(2147483648)) {
+                program.add(0);
+                program.add(0 - 2147483647 - 1);
+                sql_advance();
+                minimumLiteral = true;
+              }
+            }
+          }
+          if (minimumLiteral == false) {
+            let sign = this.expression(program, 3, depth + 1, row);
+            if (sign != 0) { return sign; }
+            if (op == 45) { program.add(1); }
+          }
+        }
+      }
+    }
+    let next = int(sql_token());
+    for (; this.precedence(next) >= minimum; ) {
+      sql_advance();
+      let right = this.expression(program, this.precedence(next) + 1, depth + 1, row);
+      if (right != 0) { return right; }
+      program.add(next);
+      next = int(sql_token());
+    }
+    return 0;
+  }
+
+  // Stack uses signed INTEGER values. 2147483648 represents SQL NULL.
+  evaluate(program: List<int>, results: List<int>): int {
+    let stack = new List<int> {};
+    let top = 0;
+    let missing = 2147483648;
+    for (let i = 0; i < program.length(); i = i + 1) {
+      let op = program[i];
+      if (op == 44) {
+        if (top != 1) { return 6; }
+        results.add(stack[0]);
+        top = 0;
+      } else {
+        let operand = op == 0;
+        if (op == 2) { operand = true; }
+        if (operand) {
+          i = i + 1;
+          if (top == stack.length()) { stack.add(0); }
+          let value = program[i];
+          if (op == 2) { value = int(sql_read(u64(value))) - missing; }
+          stack[top] = value;
+          top = top + 1;
+        } else {
+          let b = stack[top - 1];
+          let a = 0;
+          if (op != 1) {
+            top = top - 1;
+            a = stack[top - 1];
+          }
+          let result = missing;
+          let present = a != missing;
+          if (b == missing) { present = false; }
+          if (present) {
+            result = 0 - b;
+            if (op == 43) { result = a + b; }
+            if (op == 45) { result = a - b; }
+            if (op == 42) { result = a * b; }
+            if (op == 47) {
+              if (b == 0) { return 5; }
+              result = a / b;
+            }
+            if (result > 2147483647) { return 4; }
+            if (result < 0 - 2147483647 - 1) { return 4; }
+          }
+          stack[top - 1] = result;
+        }
+      }
+    }
+    return 0;
+  }
+}

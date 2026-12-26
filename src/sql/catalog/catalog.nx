@@ -79,9 +79,4 @@ class Catalog {
     if (sql_schema() != u64(0)) { return 6; }
     return this.validate();
   }
-
-  commit(error: int): int {
-    if (error != 0) { return error; }
-    return this.store.start(6);
-  }
 }

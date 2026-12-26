@@ -6,7 +6,8 @@
 typedef unsigned long long Word;
 enum { LIMIT=3, INTERNAL=6, CONFLICT=7, BUSY=8, UNKNOWN=9, DUP_KEY=10,
        NO_TABLE=11, EXISTS=12, BAD_COLUMN=13, DUP_COLUMN=14, NOT_NULL=15,
-       DENIED=16, BAD_DEFINITION=17, ARITY=18, CANCELLED=19 };
+       DENIED=16, BAD_DEFINITION=17, ARITY=18, CANCELLED=19,
+       NO_TX=20, NESTED=21, ABORTED=22, TX_TIMEOUT=23 };
 static int link_fd=-1, data_fd=-1, root_fd=-1, creating;
 static pid_t engine;
 static Word db_token, base_seq;
@@ -117,6 +118,7 @@ void sql_before_log(void) {
     ssize_t n;
     do n=recv(channel,&byte,1,MSG_PEEK|MSG_DONTWAIT); while (n<0 && errno==EINTR);
     if (!n || (n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK)) _exit(20);
+    if (expired()) _exit(21);
     byte='W';
     if (!transfer(1,&byte,1,1)) _exit(7);
 }
@@ -139,7 +141,9 @@ static int reap(void) {
         case 6: return applying ? LIMIT : INTERNAL;
         case 9: return BUSY;
         case 10: return applying ? CONFLICT : INTERNAL;
+        case 11: return INTERNAL; // A staged key disappeared, never an SQL zero-row match.
         case 20: return CANCELLED;
+        case 21: return TX_TIMEOUT;
         default: return INTERNAL;
     }
 }
@@ -147,6 +151,7 @@ uint64_t sql_release(void) { return reap(); }
 void sql_child_exit(uint64_t code) { _exit((int)code); }
 
 static size_t tuple(unsigned char *p, const void *key, size_t k, const void *value, size_t v);
+static void clear_changes(void);
 static int admit(void); // Check the full success response before sending the group.
 static int commit_group(void) {
     unsigned char prefix[20], event, after[16];
@@ -174,6 +179,7 @@ static int commit_group(void) {
 
 // Return 0 only inside the child, 1 on parent success, otherwise a SQL error.
 uint64_t sql_launch(uint64_t mode) {
+    if (mode==4 && tx==ACTIVE) return link_fd>=0 ? 1 : INTERNAL;
     if (reap()) return INTERNAL;
     applying=0;
     if (mode==6) {
@@ -228,8 +234,7 @@ uint64_t sql_launch(uint64_t mode) {
     has_snapshot=1;
     memcpy(version,ready,sizeof ready);
     base_seq=number(ready+8,8);
-    used_change=4;
-    operations=0;
+    clear_changes();
     return 1;
 }
 
@@ -243,19 +248,9 @@ static size_t tuple(unsigned char *p, const void *key, size_t k, const void *val
     encode(p+29+k+v,2,65535);
     return 31+k+v;
 }
-static int stage(int op, const void *key, size_t k, const void *value, size_t v) {
-    if (!k || k>256 || v>65536 || operations>=64 ||
-        used_change+36+k+v>sizeof changes) return LIMIT;
-    unsigned char *p=changes+used_change;
-    p[0]=op;
-    size_t n=tuple(p+5,key,k,value,v);
-    encode(p+1,4,n);
-    used_change+=5+n;
-    ++operations;
-    return 0;
-}
+#include "../transaction/changes.h"
 
-static int range(const unsigned char *lo, size_t l, const unsigned char *hi, size_t h) {
+static int base_range(const unsigned char *lo, size_t l, const unsigned char *hi, size_t h) {
     unsigned char buf[5+31+512], reply[19];
     if (!l || l>256 || !h || h>256) return INTERNAL;
     size_t n=tuple(buf+5,lo,l,hi,h);
@@ -266,20 +261,22 @@ static int range(const unsigned char *lo, size_t l, const unsigned char *hi, siz
     return 0;
 }
 
-static unsigned char key[256], value[65536];
-static size_t key_size, value_size;
-static int next_pair(void) {
+static unsigned char base_key[256], base_value[65536];
+static size_t base_key_size, base_value_size;
+static int base_next(void) {
     unsigned char h[4];
     if (!transfer(link_fd,h,2,0)) return -1;
     if (number(h,2)==65535) return 0;
     if (number(h,2)!=2 || !transfer(link_fd,h,4,0)) return -1;
-    key_size=number(h,4);
-    if (!key_size || key_size>sizeof key || !transfer(link_fd,key,key_size,0) ||
+    base_key_size=number(h,4);
+    if (!base_key_size || base_key_size>sizeof base_key || !transfer(link_fd,base_key,base_key_size,0) ||
         !transfer(link_fd,h,4,0)) return -1;
-    value_size=number(h,4);
-    if (value_size>sizeof value || !transfer(link_fd,value,value_size,0)) return -1;
+    base_value_size=number(h,4);
+    if (base_value_size>sizeof base_value || !transfer(link_fd,base_value,base_value_size,0)) return -1;
     return 1;
 }
+#include "../transaction/view.h"
+
 static int lookup(const unsigned char *k, size_t n, int absent) {
     if (range(k,n,k,n)) return INTERNAL;
     int found=next_pair();

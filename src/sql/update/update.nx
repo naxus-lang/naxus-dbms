@@ -1,0 +1,66 @@
+import { Expression } from '../expression/expression.nx';
+import { Catalog } from '../catalog/catalog.nx';
+import { Rows } from '../rows/rows.nx';
+import { Transaction } from '../transaction/transaction.nx';
+import { sql_name, sql_row, sql_stage, sql_emit, sql_keyword, sql_flags, sql_assign } from '../io.nx';
+
+class Update {
+  constructor(private catalog: Catalog, private rows: Rows, private expr: Expression,
+              private tx: Transaction) {}
+
+  apply(targets: List<int>, program: List<int>): int {
+    // Evaluate every right-hand side before replacing even the first field.
+    let results = new List<int> {};
+    let error = this.expr.evaluate(program, results);
+    if (error != 0) { return error; }
+    for (let i = 0; i < targets.length(); i = i + 1) {
+      let field = u64(targets[i]);
+      if (results[i] == 2147483648) {
+        if (sql_flags(field) != u64(0)) { return 15; }
+        sql_assign(field, u64(0), u64(1));
+      } else {
+        sql_assign(field, u64(results[i] + 2147483648), u64(0));
+      }
+    }
+    error = int(sql_stage(u64(7)));
+    if (error != 0) { return error; }
+    return int(sql_emit());
+  }
+
+  execute(): int {
+    let table = int(sql_name());
+    if (table == 0) { return 1; }
+    if (sql_keyword(u64(0)) == u64(0)) { return 1; }
+    let error = this.catalog.open(table);
+    if (error != 0) { return error; }
+    let targets = new List<int> {};
+    let program = new List<int> {};
+    let more = true;
+    for (; more; ) {
+      let name = int(sql_name());
+      if (name == 0) { return 1; }
+      let field = this.catalog.index(name);
+      if (field < 0) { return 13; }
+      if (sql_flags(u64(field)) == u64(2)) { return 2; }
+      for (let j = 0; j < targets.length(); j = j + 1) {
+        if (targets[j] == field) { return 14; }
+      }
+      targets.add(field);
+      if (this.catalog.take(61) == false) { return 1; }
+      error = this.expr.expression(program, 1, 0, true);
+      if (error != 0) { return error; }
+      program.add(44);
+      more = this.catalog.take(44);
+    }
+    error = this.rows.scan(true);
+    if (error != 0) { return error; }
+    let status = int(sql_row());
+    if (status == 0) { return 0; }
+    for (; status == 1; ) {
+      error = this.apply(targets, program);
+      if (error != 0) { return error; }
+      status = int(sql_row());
+    }
+    return this.tx.finish(status, 2);
+  }
+}

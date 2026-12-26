@@ -81,14 +81,14 @@ class Database:
             s.sendall(key)
             with s.makefile('rwb') as f:
                 hello = receive(f)
-                assert hello['ok'] and hello['maxVersion'] == 2
+                assert hello['ok'] and hello["maxVersion"] == 3
                 yield f
 
-    def cli(self, sql, key=READ, code=0):
+    def cli(self, sql, key=READ, code=0, version=3):
         p = run([*self.args, '--json', '-c', sql], key, code)
         assert not p.stderr, p.stderr
         result = json.loads(p.stdout)
-        assert result['ok'] == (code == 0) and result['id'] == '1' and result['v'] == 2
+        assert result['ok'] == (code == 0) and result['id'] == '1' and result['v'] == version
         if code:
             assert result['error']['retryable'] is False and 'rows' not in result
         return result
@@ -108,4 +108,4 @@ def request(sql, version=2):
 
 
 def execute(f, sql):
-    return send(f, request(sql))
+    return send(f, request(sql,3))

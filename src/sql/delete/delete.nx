@@ -1,0 +1,26 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { Rows } from '../rows/rows.nx';
+import { Transaction } from '../transaction/transaction.nx';
+import { sql_name, sql_row, sql_stage, sql_emit } from '../io.nx';
+
+class Delete {
+  constructor(private catalog: Catalog, private rows: Rows, private tx: Transaction) {}
+
+  execute(): int {
+    if (this.catalog.take(260) == false) { return 1; }
+    let error = this.catalog.open(int(sql_name()));
+    if (error != 0) { return error; }
+    error = this.rows.scan(true);
+    if (error != 0) { return error; }
+    let status = int(sql_row());
+    if (status == 0) { return 0; }
+    for (; status == 1; ) {
+      error = int(sql_emit());
+      if (error != 0) { return error; }
+      error = int(sql_stage(u64(8)));
+      if (error != 0) { return error; }
+      status = int(sql_row());
+    }
+    return this.tx.finish(status, 2);
+  }
+}

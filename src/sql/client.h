@@ -1,4 +1,5 @@
-static int machine, disconnected;
+static int machine, disconnected, file_mode, implicit;
+static unsigned file_statement, confirmed;
 
 static int display(Json *r) {
     if (!r) r=response(NULL,"TRANSPORT_ERROR");
@@ -6,13 +7,25 @@ static int display(Json *r) {
     Json *e=get(r,"error");
     const char *code=e ? string_field(e,"code") : NULL;
     int unknown=code && !strcmp(code,"OUTCOME_UNKNOWN");
+    if (file_mode) {
+        if (ok && string_field(r,"outcome") && !strcmp(string_field(r,"outcome"),"committed"))
+            ++confirmed;
+        put(r,"statement",json_object_new_int64(file_statement));
+        put(r,"confirmedCommits",json_object_new_int64(confirmed));
+        if (implicit) put(r,"implicit",json_object_new_boolean(1));
+        if (!machine && !ok) fprintf(stderr,"statement %u, %u confirmed commits: ",file_statement,confirmed);
+    }
     if (machine) puts(json_object_to_json_string_ext(r,JSON_C_TO_STRING_PLAIN));
     else if (!ok) fprintf(stderr,"%s\n",code ? code : "TRANSPORT_ERROR");
-    else if (get(r,"command")) {
+    else {
+      if (get(r,"command")) {
         printf("%s",string_field(r,"command"));
         if (get(r,"affected")) printf(" %d",json_object_get_int(get(r,"affected")));
+        const char *outcome=string_field(r,"outcome");
+        if (outcome && !strcmp(outcome,"pending")) printf(" (pending)");
         puts("");
-    } else {
+      }
+      if (get(r,"columns")) {
         Json *cols=get(r,"columns"), *data=get(r,"rows");
         size_t n=json_object_array_length(data);
         for (size_t i=0;i<json_object_array_length(cols);++i)
@@ -27,6 +40,7 @@ static int display(Json *r) {
             puts("");
         }
         printf("(%zu row%s)\n",n,n==1 ? "" : "s");
+      }
     }
     json_object_put(r);
     int failed=fflush(stdout);
@@ -40,46 +54,7 @@ static int decimal(Json *obj, const char *field, Word *v) {
     *v=strtoull(s,NULL,10);
     return !errno;
 }
-static int valid_response(Json *r, const char *id, int kind) {
-    const char *rid=string_field(r,"id");
-    if (!rid || strcmp(id,rid) || !json_object_is_type(get(r,"v"),json_type_int) ||
-        json_object_get_int64(get(r,"v"))!=2 ||
-        !json_object_is_type(get(r,"ok"),json_type_boolean)) return 0;
-    if (!json_object_get_boolean(get(r,"ok"))) {
-        Json *e=get(r,"error");
-        const char *code=string_field(e,"code");
-        if (!code || !*code || !json_object_is_type(get(e,"retryable"),json_type_boolean) ||
-            get(r,"command") || get(r,"generation")) return 0;
-        if (!mutating(kind)) return 1;
-        const char *outcome=string_field(r,"outcome");
-        return outcome && !json_object_get_boolean(get(e,"retryable")) &&
-            !strcmp(outcome,!strcmp(code,"OUTCOME_UNKNOWN") ? "unknown" : "not_committed");
-    }
-    const char *tx=string_field(r,"tx");
-    if (get(r,"error") || !tx || strcmp(tx,"idle")) return 0;
-    if (mutating(kind)) {
-        Json *before=get(r,"before"), *after=get(r,"generation");
-        const char *cmd=string_field(r,"command");
-        Word a,b,x,y;
-        return cmd && !strcmp(cmd,kind==CREATE_K ? "CREATE TABLE" : "INSERT") &&
-            (kind==CREATE_K ? !get(r,"affected") :
-             json_object_is_type(get(r,"affected"),json_type_int) &&
-             json_object_get_int64(get(r,"affected"))==1) &&
-            decimal(before,"token",&a) && decimal(after,"token",&b) && a==b &&
-            decimal(before,"seq",&x) && decimal(after,"seq",&y) && x<ULLONG_MAX && y==x+1;
-    }
-    Json *cols=get(r,"columns"), *data=get(r,"rows");
-    if (get(r,"command") || !json_object_is_type(cols,json_type_array) ||
-        !json_object_is_type(data,json_type_array)) return 0;
-    size_t width=json_object_array_length(cols);
-    if (!width || width>128) return 0;
-    for (size_t i=0;i<width;++i)
-        if (!string_field(item(cols,i),"name") || !string_field(item(cols,i),"type")) return 0;
-    for (size_t j=0;j<json_object_array_length(data);++j)
-        if (!json_object_is_type(item(data,j),json_type_array) ||
-            json_object_array_length(item(data,j))!=width) return 0;
-    return 1;
-}
+#include "response.h"
 
 static int execute(const char *sql) {
     static unsigned count;
@@ -88,8 +63,15 @@ static int execute(const char *sql) {
     if (strlen(sql)>MAX_SQL) return display(response(id,"LIMIT_EXCEEDED"));
     struct scanner p={.s=sql};
     int kind=lex(&p);
+    // Continuing on a v2 connection after a rejected BEGIN could publish
+    // the following statements independently.
+    if (protocol<3 && kind==OTHER_SQL &&
+        (word(&p,"begin") || word(&p,"commit") || word(&p,"rollback"))) {
+        disconnected=1;
+        return display(response(id,"UNSUPPORTED"));
+    }
     Json *q=json_object_new_object();
-    put(q,"v",json_object_new_int(2));
+    put(q,"v",json_object_new_int(protocol));
     put(q,"id",str(id));
     if (!strcmp(sql,"\\dt") || !strncmp(sql,"\\d ",3)) {
         put(q,"op",str("inspect"));
@@ -98,21 +80,30 @@ static int execute(const char *sql) {
         put(q,"op",str("execute"));
         put(q,"sql",str(sql));
     }
+    if (!fits(q)) {
+        json_object_put(q);
+        return display(response(id,"LIMIT_EXCEEDED"));
+    }
     int sent=send_json(q);
     json_object_put(q);
     Json *r=sent ? receive_json() : NULL;
-    if (!r || !valid_response(r,id,kind)) {
+    if (!r || !valid_response(r,id,kind,p)) {
         json_object_put(r);
         disconnected=1;
-        if (sent && mutating(kind)) {
+        if (sent && (kind==COMMIT_K || (mutating(kind) && client_tx==IDLE))) {
             Json *lost=response(id,"OUTCOME_UNKNOWN");
             put(lost,"outcome",str("unknown"));
             return display(lost);
         }
-        return display(response(id,"TRANSPORT_ERROR"));
+        Json *failure=response(id,"TRANSPORT_ERROR");
+        if (client_tx!=IDLE) put(get(failure,"error"),"retryable",json_object_new_boolean(0));
+        return display(failure);
     }
+    if (is_text(get(r,"error"),"code","OUTCOME_UNKNOWN")) disconnected=1;
     return display(r);
 }
+
+#include "file.h"
 
 static volatile sig_atomic_t cancelled;
 static void interrupt(int n) { (void)n; cancelled=1; }
@@ -127,7 +118,7 @@ static int interactive(void) {
     sigaction(SIGINT,&action,NULL);
     for (;;) {
         if (isatty(0)) {
-            fprintf(stderr,"%s",used ? "...> " : "sql> ");
+            fprintf(stderr,"%s",used ? "...> " : client_tx==FAILED ? "failed> " : client_tx==ACTIVE ? "tx> " : "sql> ");
             fflush(stderr);
         }
         if (!fgets(text+used,sizeof text-used,stdin)) {
@@ -176,12 +167,15 @@ static const char *arg(int i) { return nx_process_arg(i)->data; }
 
 uint64_t sql_start(uint64_t count) {
     int server=0, init=0, keyfd[3]={0,-1,-1}, argc=(int)count;
-    const char *dir=".", *sql=NULL;
+    const char *dir=".", *sql=NULL, *file=NULL;
+    int single=0;
     for (int i=0;i<argc;++i) {
         const char *a=arg(i);
         if (!strcmp(a,"serve")) server=1;
         else if (!strcmp(a,"init")) init=1;
         else if (!strcmp(a,"--json")) machine=1;
+        else if (!strcmp(a,"--single-transaction")) single=1;
+        else if (!strcmp(a,"-f") && !file && i+1<argc) file=arg(++i);
         else if (!strcmp(a,"-d") && i+1<argc) dir=arg(++i);
         else if (!strcmp(a,"-c") && !sql && i+1<argc) sql=arg(++i);
         else if ((!strcmp(a,"--key-fd") || !strcmp(a,"--write-key-fd") ||
@@ -195,11 +189,12 @@ uint64_t sql_start(uint64_t count) {
             enabled[index]=1;
         } else {
             fprintf(stderr,"usage: naxus-dbms [init|serve] [-d directory] [--key-fd fd] "
-                    "[--write-key-fd fd] [--admin-key-fd fd] [--json] [-c SQL]\n");
+                    "[--write-key-fd fd] [--admin-key-fd fd] [--json] [-c SQL | -f FILE [--single-transaction]]\n");
             return 1;
         }
     }
-    if (((server || init) && (sql || machine)) || (server && init) ||
+    if ((file && sql) || (single && !file) || (file && !strcmp(file,"-") && !keyfd[0]) ||
+        ((server || init) && (sql || machine || file)) || (server && init) ||
         (!server && (enabled[1] || enabled[2]))) return 1;
     signal(SIGPIPE,SIG_IGN);
     umask(077);
@@ -216,6 +211,9 @@ uint64_t sql_start(uint64_t count) {
         if (result<=0) return display(response(NULL,result<0 ? "BUSY" : "INVALID_DIRECTORY"));
         return init ? 100 : 101;
     }
+    // Resolve relative paths in the caller's directory, before entering the DB.
+    char *script=file ? read_script(file) : NULL;
+    if (file && !script) return display(response(NULL,"INVALID_FILE"));
     struct stat st;
     if (chdir(dir) || stat(".",&st) || st.st_uid!=geteuid() || (st.st_mode&077))
         return display(response(NULL,"INVALID_DIRECTORY"));
@@ -238,7 +236,20 @@ uint64_t sql_start(uint64_t count) {
         json_object_get_int64(get(hello,"v"))==1 &&
         json_object_is_type(get(hello,"maxVersion"),json_type_int) &&
         json_object_get_int64(get(hello,"maxVersion"))>=2;
+    if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=3) protocol=3;
     json_object_put(hello);
-    if (!compatible) return display(response(NULL,"UNSUPPORTED"));
-    return sql ? execute(sql) : interactive();
+    if (!compatible || (file && protocol<3)) return display(response(NULL,"UNSUPPORTED"));
+    if (file) {
+        int result=run_file(script,single);
+        free(script);
+        return result;
+    }
+    if (sql) {
+        struct scanner p={.s=sql};
+        if (lex(&p)==BEGIN_K) return display(response("1","UNFINISHED_TRANSACTION"));
+    }
+    int result=sql ? execute(sql) : interactive();
+    if (!disconnected && client_tx!=IDLE && !result)
+        return display(response(NULL,"UNFINISHED_TRANSACTION"));
+    return result;
 }

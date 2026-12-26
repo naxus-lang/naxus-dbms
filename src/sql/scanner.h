@@ -1,7 +1,8 @@
 // Byte offsets are relative to the original UTF-8 statement.
 enum { SELECT_K=256, NUMBER, IDENT, AS_K, FROM_K, OTHER_SQL, BAD,
        CREATE_K, TABLE_K, INSERT_K, INTO_K, VALUES_K, INTEGER_K, PRIMARY_K,
-       KEY_K, NOT_K, NULL_K, WHERE_K, LIST_K, DESCRIBE_K, TOO_LONG };
+       KEY_K, NOT_K, NULL_K, WHERE_K, LIST_K, DESCRIBE_K, TOO_LONG,
+       UPDATE_K, DELETE_K, BEGIN_K, COMMIT_K, ROLLBACK_K };
 static int protocol=2;
 struct scanner {
     const char *s;
@@ -47,7 +48,11 @@ static int lex(struct scanner *p) {
         if (word(p,"select")) return SELECT_K;
         if (word(p,"as")) return AS_K;
         if (word(p,"from")) return FROM_K;
-        if (protocol==2) {
+        if (protocol==3) {
+            const char *more[]={"update","delete","begin","commit","rollback",NULL};
+            for (int i=0;more[i];++i) if (word(p,more[i])) return UPDATE_K+i;
+        }
+        if (protocol>=2) {
             const char *words[]={"create","table","insert","into","values","integer",
                                  "primary","key","not","null","where",NULL};
             for (int i=0;words[i];++i) if (word(p,words[i])) return CREATE_K+i;
@@ -107,4 +112,11 @@ uint64_t sql_name(void) {
 uint64_t sql_peek(void) {
     struct scanner p=scan;
     return lex(&p);
+}
+
+// Contextual keywords keep previously valid v2 column and table names usable.
+uint64_t sql_keyword(uint64_t which) {
+    if (protocol!=3 || scan.kind!=IDENT || !word(&scan,which ? "returning" : "set")) return 0;
+    sql_advance();
+    return 1;
 }

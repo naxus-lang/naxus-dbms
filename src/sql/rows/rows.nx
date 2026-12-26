@@ -1,0 +1,65 @@
+import { Catalog } from '../catalog/catalog.nx';
+import { sql_name, sql_fields, sql_flags, sql_project, sql_range, sql_keyword } from '../io.nx';
+
+class Rows {
+  constructor(private catalog: Catalog) {}
+
+  columns(names: List<int>): int {
+    if (this.catalog.take(42)) { return 0; }
+    let more = true;
+    for (; more; ) {
+      if (names.length() >= 128) { return 3; }
+      let name = int(sql_name());
+      if (name == 0) { return 1; }
+      names.add(name);
+      more = this.catalog.take(44);
+    }
+    return 0;
+  }
+
+  project(names: List<int>): int {
+    if (names.length() == 0) {
+      for (let i = 0; i < int(sql_fields()); i = i + 1) { sql_project(u64(i)); }
+    } else {
+      for (let i = 0; i < names.length(); i = i + 1) {
+        let index = this.catalog.index(names[i]);
+        if (index < 0) { return 13; }
+        sql_project(u64(index));
+      }
+    }
+    return 0;
+  }
+
+  returning(): int {
+    if (sql_keyword(u64(1)) != u64(0)) {
+      let names = new List<int> {};
+      let error = this.columns(names);
+      if (error != 0) { return error; }
+      error = this.project(names);
+      if (error != 0) { return error; }
+    }
+    return this.catalog.end();
+  }
+
+  scan(change: boolean): int {
+    let low = 0;
+    let high = 4294967295;
+    if (this.catalog.take(273)) {
+      let field = int(sql_name());
+      if (field == 0) { return 1; }
+      if (this.catalog.take(61) == false) { return 2; }
+      low = this.catalog.literal();
+      if (low == -1) { return 1; }
+      if (low == -2) { return 4; }
+      high = low;
+      let key = this.catalog.index(field);
+      if (key < 0) { return 13; }
+      if (sql_flags(u64(key)) != u64(2)) { return 2; }
+    }
+    let error = 0;
+    if (change) { error = this.returning(); }
+    else { error = this.catalog.end(); }
+    if (error != 0) { return error; }
+    return int(sql_range(u64(low), u64(high)));
+  }
+}

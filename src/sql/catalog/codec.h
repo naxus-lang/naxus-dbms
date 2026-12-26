@@ -105,12 +105,12 @@ uint64_t sql_create(void) {
     table_id=last_id+1;
     unsigned char meta[5]={1}, k[64]={0x10};
     encode(meta+1,4,table_id);
-    int err=stage(7,k,1,meta,5);
+    int err=record(7,k,1,meta,5);
     if (err) return err;
     k[0]=0x11;
     size_t n=strlen(names[table_name]);
     memcpy(k+1,names[table_name],n);
-    err=stage(6,k,n+1,meta+1,4);
+    err=record(6,k,n+1,meta+1,4);
     if (err) return err;
     k[0]=0x12;
     encode(k+1,4,table_id);
@@ -124,7 +124,7 @@ uint64_t sql_create(void) {
         value[at++]=fields[i].flags;
         at+=encode_name(value+at,fields[i].name);
     }
-    return stage(6,k,5,value,at);
+    return record(6,k,5,value,at);
 }
 void sql_assign(uint64_t i, uint64_t biased, uint64_t null) {
     fields[i].biased=biased;
@@ -135,9 +135,21 @@ static void row_key(unsigned char *k, Word pk) {
     encode(k+1,4,table_id);
     encode(k+5,4,pk);
 }
-uint64_t sql_insert(void) {
+uint64_t sql_read(uint64_t i) {
+    return fields[i].null ? 4294967296ULL : fields[i].biased;
+}
+uint64_t sql_present(void) {
+    if (expired()) return TX_TIMEOUT;
     unsigned char k[9];
     row_key(k,fields[primary].biased);
+    int err=lookup(k,9,1);
+    return err==1 ? 0 : err ? err : DUP_KEY;
+}
+uint64_t sql_stage(uint64_t op) {
+    unsigned char k[9];
+    row_key(k,fields[primary].biased);
+    ++affected;
+    if (op==8) return stage(8,k,sizeof k,NULL,0);
     size_t at=2+(field_count+7)/8;
     memset(value,0,at);
     value[0]=value[1]=1;
@@ -149,41 +161,45 @@ uint64_t sql_insert(void) {
             at+=4;
         }
     }
-    return stage(6,k,sizeof k,value,at);
+    return stage(op,k,sizeof k,value,at);
 }
 void sql_project(uint64_t i) {
     column(names[fields[i].name],"INTEGER");
     projection[projected++]=i;
 }
-uint64_t sql_scan(uint64_t lo, uint64_t hi) {
-    unsigned char a[9],b[9];
-    row_key(a,lo);
-    row_key(b,hi);
-    if (range(a,9,b,9)) return INTERNAL;
-    for (;;) {
-        int found=next_pair();
-        if (!found) return 0;
-        size_t at=2+(field_count+7)/8;
-        if (found<0 || key_size!=9 || memcmp(key,a,9)<0 || memcmp(key,b,9)>0 ||
-            value_size<at || value[0]!=1 || value[1]!=1) return INTERNAL;
-        for (unsigned i=0;i<field_count;++i) {
-            fields[i].null=(value[2+i/8]>>(i%8))&1;
-            if (fields[i].null) {
-                if (fields[i].flags) return INTERNAL;
-            } else if (i==primary) fields[i].biased=number(key+5,4);
-            else {
-                if (at+4>value_size) return INTERNAL;
-                fields[i].biased=number(value+at,4);
-                at+=4;
-            }
+static unsigned char lower[9],upper[9];
+uint64_t sql_range(uint64_t lo, uint64_t hi) {
+    row_key(lower,lo);
+    row_key(upper,hi);
+    return range(lower,9,upper,9) ? INTERNAL : 0;
+}
+uint64_t sql_row(void) {
+    if (expired()) return TX_TIMEOUT;
+    int found=next_pair();
+    if (!found) return 0;
+    size_t at=2+(field_count+7)/8;
+    if (found<0 || key_size!=9 || memcmp(key,lower,9)<0 || memcmp(key,upper,9)>0 ||
+        value_size<at || value[0]!=1 || value[1]!=1) return INTERNAL;
+    for (unsigned i=0;i<field_count;++i) {
+        fields[i].null=(value[2+i/8]>>(i%8))&1;
+        if (fields[i].null) {
+            if (fields[i].flags) return INTERNAL;
+        } else if (i==primary) fields[i].biased=number(key+5,4);
+        else {
+            if (at+4>value_size) return INTERNAL;
+            fields[i].biased=number(value+at,4);
+            at+=4;
         }
-        if (at!=value_size) return INTERNAL;
-        Json *r=json_object_new_array();
-        for (unsigned i=0;i<projected;++i) {
-            Field f=fields[projection[i]];
-            add(r,f.null ? NULL : json_object_new_int64((int64_t)f.biased-2147483648LL));
-        }
-        int error=append_row(r);
-        if (error) return error;
     }
+    if (at!=value_size) return INTERNAL;
+    return 1;
+}
+uint64_t sql_emit(void) {
+    if (!projected) return 0;
+    Json *r=json_object_new_array();
+    for (unsigned i=0;i<projected;++i) {
+        Field f=fields[projection[i]];
+        add(r,f.null ? NULL : json_object_new_int64((int64_t)f.biased-2147483648LL));
+    }
+    return append_row(r);
 }

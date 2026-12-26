@@ -1,3 +1,6 @@
+import { Transaction } from './transaction/transaction.nx';
+import { Update } from './update/update.nx';
+import { Delete } from './delete/delete.nx';
 import { Process } from '@naxus/process/process';
 import { Select } from './select/select.nx';
 import { TableSelect } from './select/table-select.nx';
@@ -6,17 +9,41 @@ import { Catalog } from './catalog/catalog.nx';
 import { CreateTable } from './create-table/create-table.nx';
 import { Insert } from './insert/insert.nx';
 import { Inspect } from './inspect/inspect.nx';
-import { sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_publish, sql_release, sql_serve } from './io.nx';
+import { sql_tx, sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_publish, sql_release, sql_serve } from './io.nx';
 
 class App {
   constructor(private query: Select, private process: Process, private store: Store,
               private catalog: Catalog, private create: CreateTable, private insert: Insert,
-              private tableSelect: TableSelect, private inspect: Inspect) {}
+              private tableSelect: TableSelect, private inspect: Inspect,
+              private tx: Transaction, private update: Update, private remove: Delete) {}
 
   execute(): int {
     if (sql_access() < u64(1)) { return 16; }
     if (sql_version() == u64(1)) { return this.query.execute(); }
     let kind = int(sql_token());
+    if (sql_tx() == u64(2)) {
+      if (kind != 281) { return 22; }
+    }
+    // Scanner tokens 279..281 are BEGIN, COMMIT and ROLLBACK in API v3.
+    if (kind >= 279) {
+      if (kind > 281) { return 2; }
+      sql_advance();
+      let end = this.catalog.end();
+      if (end != 0) { return end; }
+      if (kind == 279) { return this.tx.begin(); }
+      if (kind == 280) { return this.tx.commit(); }
+      return this.tx.rollback();
+    }
+    if (kind == 277) {
+      if (sql_access() < u64(2)) { return 16; }
+      sql_advance();
+      return this.update.execute();
+    }
+    if (kind == 278) {
+      if (sql_access() < u64(2)) { return 16; }
+      sql_advance();
+      return this.remove.execute();
+    }
     if (kind == 263) {
       if (sql_access() < u64(3)) { return 16; }
       sql_advance();
@@ -54,6 +81,7 @@ class App {
     for (; sql_next() == u64(1); ) {
       sql_finish(u64(this.execute()));
     }
+    sql_release();
     return 0.0;
   }
 }

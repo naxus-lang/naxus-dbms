@@ -89,7 +89,7 @@ def check(exe, directory, db):
                     request = dict(v=1, id="1", op="execute", sql=sql)
                     assert send(f, request) == expected | {"v": 1}
                     for patch, error in [
-                        (dict(v=3), "UNSUPPORTED"),
+                        (dict(v=4), "UNSUPPORTED"),
                         (dict(sql="select * from articles"), "UNSUPPORTED"),
                         (dict(sql="create table t(id integer primary key)"), "UNSUPPORTED"), (dict(op="inspect"), "UNSUPPORTED"),
                         (dict(sql="select 1\0;"), "INVALID_INPUT"),

@@ -1,8 +1,9 @@
+import { Transaction } from '../transaction/transaction.nx';
 import { Catalog } from '../catalog/catalog.nx';
 import { sql_name, sql_define, sql_create, sql_fields } from '../io.nx';
 
 class CreateTable {
-  constructor(private catalog: Catalog) {}
+  constructor(private catalog: Catalog, private tx: Transaction) {}
 
   execute(): int {
     if (this.catalog.take(264) == false) { return 2; }
@@ -46,6 +47,6 @@ class CreateTable {
     let status = this.catalog.resolve(name);
     if (status == 0) { return 12; }
     if (status != 11) { return status; }
-    return this.catalog.commit(int(sql_create()));
+    return this.tx.finish(int(sql_create()), 3);
   }
 }

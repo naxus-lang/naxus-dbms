@@ -12,6 +12,7 @@ class Store {
     if (code == 6.0) { sql_child_exit(u64(6)); }
     if (code == 9.0) { sql_child_exit(u64(9)); }
     if (code == 10.0) { sql_child_exit(u64(10)); }
+    if (code == 11.0) { sql_child_exit(u64(11)); }
     sql_child_exit(u64(7));
   }
 

@@ -1,0 +1,39 @@
+import { Store } from '../storage/store.nx';
+import { sql_tx, sql_begin, sql_reset, sql_required, sql_require, sql_seal, sql_access, sql_meta, sql_release } from '../io.nx';
+
+class Transaction {
+  constructor(private store: Store) {}
+
+  begin(): int {
+    if (sql_tx() != u64(0)) { return 21; }
+    let error = this.store.start(4);
+    if (error != 0) { return error; }
+    if (sql_meta() != u64(0)) { return 6; }
+    sql_begin();
+    return 0;
+  }
+
+  commit(): int {
+    if (sql_tx() == u64(0)) { return 20; }
+    if (sql_required() > sql_access()) { return 16; }
+    if (sql_required() == u64(0)) { return int(sql_release()); }
+    return this.store.start(6);
+  }
+
+  rollback(): int {
+    if (sql_tx() == u64(0)) { return 20; }
+    if (sql_release() != u64(0)) { return 6; }
+    sql_reset();
+    return 0;
+  }
+
+  // SQL validates a whole statement before exposing it to the next one.
+  finish(error: int, role: int): int {
+    if (error != 0) { return error; }
+    let status = int(sql_seal());
+    if (status != 0) { return status; }
+    sql_require(u64(role));
+    if (sql_tx() == u64(1)) { return 0; }
+    return this.store.start(6);
+  }
+}

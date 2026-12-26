@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <poll.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,9 +35,28 @@ static int enabled[3]={1,0,0};
 static unsigned char secret[3][KEY];
 static Json *request, *columns, *row, *rows;
 
+enum { IDLE, ACTIVE, FAILED };
+static int tx;
+static uint64_t deadline;
+
+static uint64_t now_ms(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) _exit(7);
+    return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+static int expired(void) { return tx==ACTIVE && now_ms()>=deadline; }
 static int transfer(int fd, void *buf, size_t n, int send) {
     unsigned char *p=buf;
     while (n) {
+        if (fd==channel && tx==ACTIVE) {
+            uint64_t now=now_ms();
+            if (now>=deadline) return 0;
+            int ms=deadline-now>60000 ? 60000 : (int)(deadline-now);
+            struct pollfd ready={fd,send ? POLLOUT : POLLIN,0};
+            int count=poll(&ready,1,ms);
+            if (count<0 && errno==EINTR) continue;
+            if (count<=0) return 0;
+        }
         ssize_t r=send ? write(fd,p,n) : read(fd,p,n);
         if (r<0 && errno==EINTR) continue;
         if (r<=0) return 0;
@@ -106,6 +127,31 @@ uint64_t sql_start_error(uint64_t error) {
     return 1;
 }
 
+uint64_t sql_tx(void) { return tx; }
+void sql_begin(void) {
+    tx=ACTIVE;
+    deadline=now_ms()+300000;
+#ifdef NX_FAULTS
+    if (getenv("NX_SQL_SHORT_TX")) deadline=now_ms()+500;
+#endif
+}
+void sql_reset(void) {
+    tx=IDLE;
+    clear_changes();
+}
+void sql_require(uint64_t access) { if (access>required_role) required_role=access; }
+uint64_t sql_required(void) { return required_role; }
+static const char *tx_name(void) {
+    return tx==ACTIVE ? "active" : tx==FAILED ? "failed" : "idle";
+}
+static void fail_tx(void) {
+    if (tx==ACTIVE) {
+        tx=FAILED;
+        clear_changes();
+        reap();
+    }
+}
+
 uint64_t sql_access(void) { return role; }
 uint64_t sql_version(void) { return protocol; }
 void sql_column(uint64_t biased) {
@@ -127,21 +173,42 @@ static Json *generation(Word seq) {
     put(g,"seq",str(s));
     return g;
 }
-static int mutating(int kind) { return kind==INSERT_K || kind==CREATE_K; }
+static const char *command(int kind) {
+    switch (kind) {
+        case CREATE_K: return "CREATE TABLE";
+        case INSERT_K: return "INSERT";
+        case UPDATE_K: return "UPDATE";
+        case DELETE_K: return "DELETE";
+        case BEGIN_K: return "BEGIN";
+        case COMMIT_K: return "COMMIT";
+        case ROLLBACK_K: return "ROLLBACK";
+        default: return NULL;
+    }
+}
+static int mutating(int kind) {
+    return kind==INSERT_K || kind==CREATE_K || kind==UPDATE_K || kind==DELETE_K;
+}
 
 static Json *success(void) {
     Json *r=response(string_field(request,"id"),NULL);
-    if (mutating(statement)) {
-        put(r,"command",str(statement==CREATE_K ? "CREATE TABLE" : "INSERT"));
-        if (statement==INSERT_K) put(r,"affected",json_object_new_int(1));
-        put(r,"before",generation(base_seq));
-        put(r,"generation",generation(base_seq+1));
-    } else {
+    const char *cmd=command(statement);
+    int commit=statement==COMMIT_K;
+    if (cmd) put(r,"command",str(cmd));
+    if (mutating(statement) || commit) {
+        int changed=commit ? operations!=0 : statement==CREATE_K || affected;
+        int pending=tx==ACTIVE && !commit;
+        if (!commit && statement!=CREATE_K) put(r,"affected",json_object_new_int(affected));
+        if (protocol==3) put(r,"outcome",str(!changed ? "unchanged" : pending ? "pending" : "committed"));
+        if (!pending) put(r,"before",generation(base_seq));
+        put(r,"generation",generation(base_seq+(changed && !pending)));
+    } else if (has_snapshot || tx==ACTIVE) {
+        put(r,"generation",generation(base_seq));
+    }
+    if (!cmd || projected) {
         put(r,"columns",json_object_get(columns));
         put(r,"rows",json_object_get(rows));
-        if (has_snapshot) put(r,"generation",generation(base_seq));
     }
-    put(r,"tx",str("idle"));
+    put(r,"tx",str(commit ? "idle" : tx_name()));
     return r;
 }
 static int fits(Json *r) {
@@ -162,14 +229,15 @@ uint64_t sql_next(void) {
         int fields_in_request=json_object_object_length(request);
         int inspect=0;
         const char *error=NULL;
-        protocol=json_object_get_int64(v)==2 ? 2 : 1;
+        int64_t version_number=json_object_get_int64(v);
+        protocol=version_number==3 ? 3 : version_number==2 ? 2 : 1;
         if (!id || !*id || strlen(id)>64 || !op || !json_object_is_type(v,json_type_int))
             error="INVALID_INPUT";
-        else if (json_object_get_int64(v)!=protocol) error="UNSUPPORTED";
+        else if (version_number!=protocol || (tx!=IDLE && protocol!=3)) error="UNSUPPORTED";
         else if (!strcmp(op,"execute")) {
             if (!sql || fields_in_request!=4) error="INVALID_INPUT";
             else if (strlen(sql)>MAX_SQL) error="LIMIT_EXCEEDED";
-        } else if (protocol==2 && !strcmp(op,"inspect")) {
+        } else if (protocol>=2 && !strcmp(op,"inspect")) {
             if (fields_in_request==3) inspect=LIST_K;
             else if (fields_in_request==4 && table && *table && strlen(table)<64) {
                 struct scanner p={.s=table};
@@ -179,7 +247,10 @@ uint64_t sql_next(void) {
             else error="INVALID_INPUT";
         } else error="UNSUPPORTED";
         if (error) {
-            int ok=reply(response(id && strlen(id)<=64 ? id : NULL,error));
+            fail_tx();
+            Json *r=response(id && strlen(id)<=64 ? id : NULL,error);
+            if (protocol==3) put(r,"tx",str(tx_name()));
+            int ok=reply(r);
             json_object_put(request);
             if (!ok) break;
             continue;
@@ -187,7 +258,8 @@ uint64_t sql_next(void) {
         columns=json_object_new_array();
         rows=json_object_new_array();
         row=NULL;
-        label=has_snapshot=0;
+        if (tx==IDLE) clear_changes();
+        label=has_snapshot=affected=0;
         name_count=field_count=projected=0;
         result_bytes=0;
         memset(labels,0,sizeof labels);
@@ -204,8 +276,12 @@ void sql_finish(uint64_t code) {
         "NUMERIC_OUT_OF_RANGE","DIVISION_BY_ZERO","INTERNAL_ERROR","GENERATION_CONFLICT",
         "BUSY","OUTCOME_UNKNOWN","DUPLICATE_KEY","UNKNOWN_TABLE","DUPLICATE_TABLE",
         "UNKNOWN_COLUMN","DUPLICATE_COLUMN","NOT_NULL","PERMISSION_DENIED",
-        "INVALID_DEFINITION","COLUMN_COUNT_MISMATCH","CANCELLED"};
-    if (reap() && !code) code=INTERNAL;
+        "INVALID_DEFINITION","COLUMN_COUNT_MISMATCH","CANCELLED",
+        "NO_TRANSACTION","TRANSACTION_ACTIVE","TRANSACTION_ABORTED","TRANSACTION_TIMEOUT"};
+    int committing=statement==COMMIT_K;
+    int can_publish=committing || (tx==IDLE && mutating(statement));
+    if (tx!=ACTIVE && reap() && !code) code=INTERNAL;
+    if (!code && !committing && expired()) code=TX_TIMEOUT;
     if (code>=sizeof errors/sizeof *errors) code=INTERNAL;
     if (scan.kind==TOO_LONG && (code==1 || code==2)) code=LIMIT;
     Json *r=NULL;
@@ -213,19 +289,22 @@ void sql_finish(uint64_t code) {
         r=success();
         if (!fits(r)) {
             json_object_put(r);
-            code=mutating(statement) ? UNKNOWN : LIMIT;
+            code=can_publish && operations ? UNKNOWN : LIMIT;
         }
     }
+    if (!code && committing) sql_reset();
     if (code) {
+        fail_tx();
         r=response(string_field(request,"id"),errors[code]);
         if (code<=3 && !has_snapshot) put(get(r,"error"),"byteOffset",json_object_new_int64(scan.start));
-        if (mutating(statement)) put(r,"outcome",str(code==UNKNOWN ? "unknown" : "not_committed"));
+        if (protocol==3 && code!=UNKNOWN) put(r,"tx",str(tx_name()));
+        if (mutating(statement) || committing) put(r,"outcome",str(code==UNKNOWN ? "unknown" : "not_committed"));
     }
     json_object_put(columns);
     json_object_put(rows);
     json_object_put(request);
 #ifdef NX_FAULTS
-    if (!code && mutating(statement)) {
+    if (!code && can_publish) {
         stop_at("reply-before");
         const char *fault=getenv("NX_BULK_KILL");
         if (fault && !strcmp(fault,"reply-part")) {
@@ -236,7 +315,7 @@ void sql_finish(uint64_t code) {
         }
     }
 #endif
-    if (!reply(r) || code==UNKNOWN) exit(1);
+    if (!reply(r) || code==UNKNOWN) { reap(); exit(1); }
 }
 
 static volatile sig_atomic_t workers;
@@ -296,7 +375,7 @@ uint64_t sql_serve(void) {
         return 1;
     }
     Json *hello=response(NULL,NULL);
-    put(hello,"maxVersion",json_object_new_int(2));
+    put(hello,"maxVersion",json_object_new_int(3));
     return !reply(hello);
 }
 

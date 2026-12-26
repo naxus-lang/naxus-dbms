@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from tests.server.check_sql_tables import BINS, RATES, ADD, contents
 from tests.server.sql_fixture import ADMIN, WRITE, READ, Database, request, receive, run, wait_for
 from tools.build.sql import build
+from tests.recovery import sql_transactions
 
 
 def frame(obj):
@@ -111,7 +112,7 @@ def invalid_reply(exe):
                       dict(generation=dict(token='9',seq='3')), dict(affected=0),
                       dict(ok=False, error=dict(code='DUPLICATE_KEY',retryable=False))):
             with ThreadPoolExecutor(1) as pool:
-                client = pool.submit(db.cli, ADD, WRITE, 2)
+                client = pool.submit(db.cli, ADD, WRITE, 2, 2)
                 with listener.accept()[0] as s:
                     s.settimeout(5)
                     assert s.recv(32,socket.MSG_WAITALL) == WRITE
@@ -150,8 +151,12 @@ if __name__ == '__main__':
             for point in ('tx-staged', 'wal-half', 'wal-sync', 'wal-written', 'wal-data',
                           'head', 'ready', 'renamed', 'published', 'wal-reset',
                           'reply-before', 'reply-part'):
+                sql_transactions.stopped(exe,point)
                 for sql in (BINS, ADD):
                     stopped(exe,point,sql)
+            sql_transactions.disconnect_and_timeout(exe)
+            sql_transactions.invalid_reply(exe)
+            print(profile, '12 multi-table stops, independent audit, timeout, disconnect and v3 replies OK')
             print(profile, '24 SQL recovery cases, interrupted init and invalid replies OK')
             with TemporaryDirectory() as root:
                 concurrent(Database(exe,root))
