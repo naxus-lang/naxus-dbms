@@ -109,6 +109,7 @@ extern "C" function sql_label(name: u64, kind: u64): void;
 extern "C" function sql_result(kind: u64, x: u64, d: u64): void;
 extern "C" function sql_output(): u64;
 extern "C" function sql_force_scan(): u64;
+extern "C" function sql_preview_plan(): u64;
 extern "C" function sql_plan(q: u64, purpose: u64, join: u64, keys: u64, aggregates: u64, flags: u64): void;
 extern "C" function sql_plan_source(s: u64, path: u64, pos: u64, outer: u64): void;
 extern "C" function sql_multi_source(): void;

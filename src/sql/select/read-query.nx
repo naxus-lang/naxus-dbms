@@ -6,7 +6,7 @@ import { Catalog } from '../catalog/catalog.nx';
 import { Query } from './query.nx';
 import { Expr } from './expr.nx';
 import { ParseSelect } from './parse-select.nx';
-import { sql_advance, sql_token, sql_multi_source } from '../io.nx';
+import { sql_advance, sql_token, sql_preview_plan, sql_multi_source } from '../io.nx';
 
 class ReadQuery {
   constructor(private catalog: Catalog, private parser: ParseSelect, private binder: BindSelect,
@@ -26,6 +26,7 @@ class ReadQuery {
     if (error != 0) { return error; }
     this.planner.build(tree, qs);
     if (explain) { this.show.render(qs); return 0; }
+    if (sql_preview_plan() != u64(0)) { this.show.render(qs); }
     error = this.executor.execute(tree, qs);
     if (qs.length() + qs[0].join > 1) { sql_multi_source(); }
     return error;

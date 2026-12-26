@@ -137,6 +137,7 @@ static int execute(const char *sql) {
 }
 
 #include "file.h"
+#include "preview/client.h"
 
 static volatile sig_atomic_t cancelled;
 static void interrupt(int n) { (void)n; cancelled=1; }
@@ -202,7 +203,7 @@ uint64_t sql_start(uint64_t count) {
     int server=0, init=0, keyfd[3]={0,-1,-1}, argc=(int)count;
     const char *dir=".", *sql=NULL, *file=NULL;
     const char *dest=NULL;
-    int migrate=0, single=0;
+    int migrate=0, single=0, sandbox=0, diff=0;
     for (int i=0;i<argc;++i) {
         const char *a=arg(i);
         if (!strcmp(a,"serve")) server=1;
@@ -211,6 +212,20 @@ uint64_t sql_start(uint64_t count) {
         else if (!strcmp(a,"--to") && !dest && i+1<argc) dest=arg(++i);
         else if (!strcmp(a,"--json")) machine=1;
         else if (!strcmp(a,"--single-transaction")) single=1;
+        else if (!strcmp(a,"--sandbox") && !sandbox) sandbox=1;
+        else if (!strcmp(a,"--diff") && !diff) diff=1;
+        else if (!strcmp(a,"--max-bytes") && i+1<argc) {
+            if (!preview_limit(arg(++i),&requested_bytes,BRANCH_BYTES)) return 1;
+        }
+        else if (!strcmp(a,"--timeout-ms") && i+1<argc) {
+            if (!preview_limit(arg(++i),&requested_ms,PREVIEW_MS)) return 1;
+        }
+        else if (!strcmp(a,"--compare") && i+1<argc) {
+            if (probes.count==MAX_COMPARE) return display(response(NULL,"LIMIT_EXCEEDED"));
+            if (!probes.queries) probes.queries=json_object_new_array();
+            add(probes.queries,str(arg(++i)));
+            ++probes.count;
+        }
         else if (!strcmp(a,"-f") && !file && i+1<argc) file=arg(++i);
         else if (!strcmp(a,"-d") && i+1<argc) dir=arg(++i);
         else if (!strcmp(a,"-c") && !sql && i+1<argc) sql=arg(++i);
@@ -225,11 +240,13 @@ uint64_t sql_start(uint64_t count) {
             enabled[index]=1;
         } else {
             fprintf(stderr,"usage: naxus-dbms [init|serve|migrate --to new-directory] [-d directory] [--key-fd fd] "
-                    "[--write-key-fd fd] [--admin-key-fd fd] [--json] [-c SQL | -f FILE [--single-transaction]]\n");
+                    "[--write-key-fd fd] [--admin-key-fd fd] [--json] [-c SQL | -f FILE [--single-transaction] [--sandbox [--max-bytes N] [--timeout-ms N] [--diff [--compare SELECT]...]]]\n");
             return 1;
         }
     }
-    if ((file && sql) || (single && !file) || (file && !strcmp(file,"-") && !keyfd[0]) ||
+    if (((requested_bytes || requested_ms) && !sandbox) ||
+        (probes.count && !diff) || (sandbox && !file) || (diff && !sandbox) || (file && sql) || (single && !file) ||
+        (file && !strcmp(file,"-") && !keyfd[0]) ||
         ((server || init) && (sql || machine || file)) || (server && init) ||
         (!server && (enabled[1] || enabled[2]))) return 1;
     signal(SIGPIPE,SIG_IGN);
@@ -254,7 +271,9 @@ uint64_t sql_start(uint64_t count) {
         return init ? 100 : 101;
     }
     // Resolve relative paths in the caller's directory, before entering the DB.
-    char *script=file ? read_script(file) : NULL;
+    int too_big=0;
+    char *script=file ? read_script(file,sandbox,&too_big) : NULL;
+    if (too_big) return display(response(NULL,"LIMIT_EXCEEDED"));
     if (file && !script) return display(response(NULL,"INVALID_FILE"));
     struct stat st;
     if (chdir(dir) || stat(".",&st) || st.st_uid!=geteuid() || (st.st_mode&077))
@@ -262,7 +281,7 @@ uint64_t sql_start(uint64_t count) {
     channel=socket(AF_UNIX,SOCK_STREAM,0);
     if (channel<0) return display(NULL);
     struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path="sql.sock"};
-    struct timeval timeout={10,0};
+    struct timeval timeout={sandbox ? 310 : 10,0};
     if (setsockopt(channel,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout) ||
         setsockopt(channel,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout) ||
         connect(channel,(struct sockaddr *)&addr,sizeof addr) || !transfer(channel,secret[0],KEY,1))
@@ -281,10 +300,16 @@ uint64_t sql_start(uint64_t count) {
     if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=3) protocol=3;
     if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=4) protocol=4;
     if (compatible && json_object_get_int64(get(hello,"maxVersion"))>=5) protocol=5;
+    if (sandbox && (protocol!=5 || !plan_number(hello,"previewVersion",6,6))) compatible=0;
+    want_details=diff && flag_is(hello,"previewDetails",1);
+    if (probes.count && !want_details) compatible=0;
+    if ((requested_bytes || requested_ms) && !flag_is(hello,"previewLimits",1)) compatible=0;
     json_object_put(hello);
     if (!compatible || (file && protocol<3)) return display(response(NULL,"UNSUPPORTED"));
+    if (probes.count && wire_bytes(probes.queries)>COMPARE_BYTES)
+        return display(response(NULL,"LIMIT_EXCEEDED"));
     if (file) {
-        int result=run_file(script,single);
+        int result=sandbox ? run_preview(script,single,diff) : run_file(script,single);
         free(script);
         return result;
     }

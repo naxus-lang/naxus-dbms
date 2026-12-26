@@ -2,6 +2,8 @@
 // directory and owns the legacy stdin/stdout, globals and exit paths.
 #include <dirent.h>
 #include <limits.h>
+#include "../../engine/snapshot/branch-api.h"
+static int isolated;
 
 typedef unsigned long long Word;
 enum { LIMIT=3, INTERNAL=6, CONFLICT=7, BUSY=8, UNKNOWN=9, DUP_KEY=10,
@@ -56,7 +58,7 @@ static int read_file(int dir, const char *name, void *out, size_t n, int exact) 
 static int check_head(void) {
     unsigned char h[12];
     if (!read_file(data_fd,"tree.nxb",h,sizeof h,0) ||
-        (memcmp(h,"NXH2",4) && memcmp(h,"NXH3",4))) return 0;
+        (memcmp(h,isolated ? "NXB2" : "NXH2",4) && memcmp(h,isolated ? "NXB3" : "NXH3",4))) return 0;
     if (creating) db_token=number(h+4,8);
     if (db_token!=number(h+4,8)) return 0;
     char name[32];
@@ -119,11 +121,13 @@ void sql_storage_ready(Word token, Word seq) {
     if (!transfer(1,h,sizeof h,1)) _exit(7);
 }
 void sql_before_log(void) {
+    if (isolated && !bk_branch_alive()) _exit(20);
     char byte;
     ssize_t n;
     do n=recv(channel,&byte,1,MSG_PEEK|MSG_DONTWAIT); while (n<0 && errno==EINTR);
     if (!n || (n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK)) _exit(20);
     if (expired()) _exit(21);
+    if (progress) atomic_fetch_or(&progress->counts,WAL_ADMITTED);
     byte='W';
     if (!transfer(1,&byte,1,1)) _exit(7);
 }
@@ -182,9 +186,15 @@ static int commit_group(void) {
     return 1;
 }
 
+static int preview_changes(void);
+
 // Return 0 only inside the child, 1 on parent success, otherwise a SQL error.
 uint64_t sql_launch(uint64_t mode) {
     if (mode==4 && tx==ACTIVE) return link_fd>=0 ? 1 : INTERNAL;
+    if (isolated && mode==6) {
+        int error=preview_changes();
+        if (error) return error;
+    }
     if (reap()) return INTERNAL;
     applying=0;
     if (mode==6) {
@@ -203,6 +213,7 @@ uint64_t sql_launch(uint64_t mode) {
 #endif
         if (!operations || operations>64 || base_seq==ULLONG_MAX || !admit()) return LIMIT;
     }
+    if (isolated && (mode==1 || !bk_branch_alive())) return CANCELLED;
     if (mode!=1 && !check_head()) return INTERNAL;
     int pair[2];
     if (socketpair(AF_UNIX,SOCK_STREAM,0,pair)) return INTERNAL;

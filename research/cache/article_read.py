@@ -25,7 +25,8 @@ def optimize(root,edit,workers=True,eager=False):
 extern "C" function bk_public_put(bytes: u64): void;
 extern "C" function bk_public_remove(): void;
 extern "C" function bk_article_enable''')
-    edit("src/engine/select/tree-reader.nx","import { Article }", "import { bk_public_range } from '../index/io.nx';\nimport { Article }")
+    policy = "import { RowPolicy } from '../adapter/row-policy.nx';"
+    edit("src/engine/select/tree-reader.nx",policy,"import { bk_public_range } from '../index/io.nx';\n"+policy)
     edit("src/engine/select/tree-reader.nx","        stats[3] = 1;\n        width = 4;", """        let cached = int(bk_public_range());
         if (cached > 0) {
           stats[2] = cached - 1;
@@ -37,7 +38,7 @@ extern "C" function bk_article_enable''')
     for op in ("insert","update","delete"):
         name = f"src/engine/{op}/{op}-batch.nx"
         fn = "bk_public_remove" if op=="delete" else "bk_public_put"
-        edit(name,"import { Article }", "import { "+fn+" } from '../index/io.nx';\nimport { Article }")
+        edit(name,policy,"import { "+fn+" } from '../index/io.nx';\n"+policy)
         edit(name,"      this.buf.move(35, pos, 0, 0, bytes);",
              "      if (articles) { "+fn+"("+("" if op=="delete" else "u64(bytes)")+"); }\n"
              "      this.buf.move(35, pos, 0, 0, bytes);")

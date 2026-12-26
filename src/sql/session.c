@@ -37,27 +37,34 @@ static Json *request, *columns, *row, *rows;
 
 enum { IDLE, ACTIVE, FAILED };
 static int tx,tx_protocol;
-static uint64_t deadline, query_deadline;
+static uint64_t deadline, query_deadline, preview_deadline;
 
 static uint64_t now_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC,&t)) _exit(7);
     return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
-static int expired(void) { return tx==ACTIVE ? now_ms()>=deadline : query_deadline && now_ms()>=query_deadline; }
-static int transfer(int fd, void *buf, size_t n, int send) {
+static int expired(void) {
+    if (preview_deadline && now_ms()>=preview_deadline) return 1;
+    return tx==ACTIVE ? now_ms()>=deadline : query_deadline && now_ms()>=query_deadline;
+}
+static int transfer(int fd, void *buf, size_t n, int writing) {
     unsigned char *p=buf;
     while (n) {
-        if (fd==channel && tx==ACTIVE) {
-            uint64_t now=now_ms();
-            if (now>=deadline) return 0;
-            int ms=deadline-now>60000 ? 60000 : (int)(deadline-now);
-            struct pollfd ready={fd,send ? POLLOUT : POLLIN,0};
+        if (fd==channel && (tx==ACTIVE || preview_deadline)) {
+            uint64_t now=now_ms(), until=preview_deadline ? preview_deadline : deadline;
+            if (now>=until) return 0;
+            int ms=until-now>60000 ? 60000 : (int)(until-now);
+            struct pollfd ready={fd,writing ? POLLOUT : POLLIN,0};
             int count=poll(&ready,1,ms);
             if (count<0 && errno==EINTR) continue;
             if (count<=0) return 0;
         }
-        ssize_t r=send ? write(fd,p,n) : read(fd,p,n);
+        ssize_t r;
+        if (fd==channel && preview_deadline) {
+            r=writing ? send(fd,p,n,MSG_DONTWAIT) : recv(fd,p,n,MSG_DONTWAIT);
+            if (r<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) continue;
+        } else r=writing ? write(fd,p,n) : read(fd,p,n);
         if (r<0 && errno==EINTR) continue;
         if (r<=0) return 0;
         p+=r;
@@ -117,6 +124,7 @@ static int reply(Json *r) {
     return ok;
 }
 
+#include "preview/limits.h"
 #include "storage/bridge.h"
 #include "catalog/codec.h"
 #include "catalog/objects.h"
@@ -124,6 +132,7 @@ static int reply(Json *r) {
 #include "index/keys.h"
 #include "inspect/metadata.h"
 #include "migrate/copy.h"
+#include "storage/branch.h"
 #include "alter-table/layout.h"
 #include "select/workspace.h"
 #include "select/output.h"
@@ -173,15 +182,16 @@ void sql_column(uint64_t biased) {
     add(row,json_object_new_int64((int64_t)biased-2147483648LL));
 }
 
-static Json *generation(Word seq) {
+static Json *generation_of(Word token, Word seq) {
     char t[24],s[24];
-    snprintf(t,sizeof t,"%llu",db_token);
+    snprintf(t,sizeof t,"%llu",token);
     snprintf(s,sizeof s,"%llu",seq);
     Json *g=json_object_new_object();
     put(g,"token",str(t));
     put(g,"seq",str(s));
     return g;
 }
+static Json *generation(Word seq) { return generation_of(db_token,seq); }
 static const char *command(int kind) {
     switch (kind) {
         case EXPLAIN_K: return "EXPLAIN";
@@ -235,15 +245,25 @@ static Json *success(void) {
 static int fits(Json *r) {
     return strlen(json_object_to_json_string_ext(r,JSON_C_TO_STRING_PLAIN))<=MAX_FRAME;
 }
+#include "preview/script.h"
+#include "preview/diff.h"
+#include "preview/samples.h"
+#include "preview/compare.h"
+#include "preview/details.h"
+#include "preview/server.h"
+
 static int admit(void) {
     Json *r=success();
-    int ok=fits(r);
+    int ok=preview.started ? preview.result_bytes+preview_size(r)<=RESULT_BYTES : fits(r);
     json_object_put(r);
     return ok;
 }
 
 uint64_t sql_next(void) {
-    while ((request=receive_json())) {
+    while ((request=preview.started ? preview_request() : receive_json())) {
+#ifdef NX_FAULTS
+        if (test_branch_request()) continue;
+#endif
         const char *id=string_field(request,"id"), *op=string_field(request,"op");
         const char *sql=string_field(request,"sql"), *table=string_field(request,"table");
         Json *v=get(request,"v");
@@ -252,6 +272,23 @@ uint64_t sql_next(void) {
         sections=15;
         const char *error=NULL;
         int64_t version_number=json_object_get_int64(v);
+        if (version_number==6 && json_object_is_type(v,json_type_int) && format==2 &&
+            op && !strcmp(op,"preview")) {
+            if (tx==IDLE) {
+                start_preview(id);
+                continue;
+            }
+            fail_tx();
+            protocol=6;
+            Json *r=response(id && strlen(id)<=64 ? id : NULL,"TRANSACTION_ACTIVE");
+            put(r,"sandbox",json_object_new_boolean(1));
+            put(r,"completedStatements",json_object_new_int(0));
+            put(r,"confirmedCommits",json_object_new_int(0));
+            put(r,"tx",str(tx_name()));
+            json_object_put(request);
+            if (!reply(r)) break;
+            continue;
+        }
         protocol=version_number==5 && format==2 ? 5 : version_number==4 && format==2 ? 4 : version_number==3 ? 3 : version_number==2 ? 2 : 1;
         if (!id || !*id || strlen(id)>64 || !op || !json_object_is_type(v,json_type_int))
             error="INVALID_INPUT";
@@ -276,6 +313,7 @@ uint64_t sql_next(void) {
             } else error="INVALID_INPUT";
         } else error="UNSUPPORTED";
         if (error) {
+            if (preview.started) end_preview(error,preview.script.token);
             fail_tx();
             Json *r=response(id && strlen(id)<=64 ? id : NULL,error);
             if (protocol>=3) put(r,"tx",str(tx_name()));
@@ -362,6 +400,7 @@ void sql_finish(uint64_t code) {
         }
     }
 #endif
+    if (preview.started) { preview_result(r); return; }
     if (!reply(r) || code==UNKNOWN) { reap(); exit(1); }
 }
 
@@ -374,6 +413,10 @@ static void collect(int sig) {
 }
 
 uint64_t sql_serve(void) {
+    preview_recover();
+#ifdef NX_FAULTS
+    test_branch_recover();
+#endif
     struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path="sql.sock"};
     int fd=socket(AF_UNIX,SOCK_STREAM,0);
     struct stat st;
@@ -423,6 +466,11 @@ uint64_t sql_serve(void) {
     }
     Json *hello=response(NULL,NULL);
     put(hello,"maxVersion",json_object_new_int(format==2 ? 5 : 3));
+    if (format==2) {
+        put(hello,"previewVersion",json_object_new_int(6));
+        put(hello,"previewDetails",json_object_new_boolean(1));
+        put(hello,"previewLimits",json_object_new_boolean(1));
+    }
     return !reply(hello);
 }
 
