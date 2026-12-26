@@ -57,6 +57,9 @@ static U place(U n) {
 static U reserve_span(U n) {
     Generation *g = active;
     if (n > arena_limit-g->length) exit(6);
+#ifdef NX_EMBEDDED
+    resident_reserve(g->length+n);
+#endif
     U pos = place(n);
     Span *last = g->ranges ? &g->spans[g->ranges-1] : NULL;
     if (last && last->pos+last->length > pos) exit(2);
@@ -98,6 +101,9 @@ static Slot *slots;
 static unsigned bins[BINS], used_slots, slot_capacity;
 static U folded, generation_folded;
 static size_t first_retire;
+#ifdef NX_EMBEDDED
+static U group_start;
+#endif
 static const unsigned char *cover(const Generation *g, U pos, U *n);
 
 static void collect_retired(void) {
@@ -107,6 +113,11 @@ static void collect_retired(void) {
         U part = e.len;
         const unsigned char *p = cover(active,e.pos,&part);
         if (!p || part!=e.len) continue;
+#ifdef NX_EMBEDDED
+        // Even a retirement in this group may refer to a page still
+        // reachable from the committed root if the group is cancelled.
+        if ((U)(p-active->bytes)<group_start) continue;
+#endif
         if (used_slots==slot_capacity) {
             slot_capacity = slot_capacity ? slot_capacity*2 : 128;
             Slot *more = realloc(slots,slot_capacity*sizeof(Slot));
@@ -154,6 +165,12 @@ static U wal_stage(const unsigned char *data, U n, U level) {
         // New bytes are covered by wal_end; reused slots precede its slice.
         if (recycled) allocation_crc = crc32(allocation_crc,data,(uInt)n);
     }
+#ifdef NX_EMBEDDED
+    if (call.preview && offset<group_start) {
+        preview_write(offset,data,n);
+        return pos;
+    }
+#endif
     memcpy(active->bytes+offset,data,n);
     return pos;
 }
@@ -164,6 +181,14 @@ static void seal_generation(Generation *g) {
     if (!managed_wal) return;
     memset(bins,0,sizeof bins);
     used_slots = generation_folded = 0;
+#ifdef NX_EMBEDDED
+    // Slot indices are dead now. Keep the sorted prefix intact and omit
+    // consumed retirements before sorting, just as the encoder skips them.
+    size_t live=original;
+    for (size_t i=original;i<count;i++)
+        if (holes[i].len) holes[live++]=holes[i];
+    count=live;
+#endif
     g->manifest = encode_extents(seq,&g->manifest_bytes);
     // Restore exactly the canonical ordering that a restart would read.
     count = original = cursor = free_bytes = 0;
@@ -207,6 +232,10 @@ static void wal_fetch(unsigned char *p, U pos, U n) {
     while (n) {
         U part = n;
         const unsigned char *source = cover(active,pos,&part);
+#ifdef NX_EMBEDDED
+        if (source && call.preview && group_start)
+            source=preview_read(source,&part);
+#endif
         if (!source) source = cover(frozen,pos,&part);
         if (source) memcpy(p,source,part);
         else fetch_file(p,pos,part);
@@ -275,6 +304,9 @@ static void cache_read(unsigned char *out, U pos, U n) {
         if (t->pos==pos && t->length==n) {
             memcpy(out,c->bytes+(t-c->tags)*c->width,n);
             t->age = ++age;
+#ifdef NX_EMBEDDED_STOP
+            KV_STOP("resident-hit");
+#endif
             ++times.hits;
             return;
         }

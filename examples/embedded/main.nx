@@ -1,0 +1,24 @@
+import { Database } from '../embedded/database.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  run() {
+    let id = this.db.openPersistent("example.kv");
+    if (id == u64(0)) { return double(this.db.openError()); }
+    let key: Array<u8, 2> = [u8(0), u8(255)];
+    let value: Array<u8, 3> = [u8(10), u8(0), u8(42)];
+    let bytes = new List<int> {};
+    let status = this.db.get(id, key.slice(0, 2), bytes);
+    // Only a confirmed absence permits a new insert.
+    if (status == 11) {
+      status = this.db.insert(id, key.slice(0, 2), value.slice(0, 3));
+      if (status == 0) { status = this.db.get(id, key.slice(0, 2), bytes); }
+    }
+    let closed = this.db.close(id);
+    if (status != 0) { return double(status); }
+    if (closed != 0) { return double(closed); }
+    for (let i = 0; i < bytes.length(); i = i + 1) { console.log(bytes[i]); }
+    return 0.0;
+  }
+}

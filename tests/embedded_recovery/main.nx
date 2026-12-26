@@ -1,0 +1,42 @@
+import { Database } from '../embedded/database.nx';
+import { scenario, acknowledged } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  run() {
+    let step = int(scenario());
+    if (step == 5) {
+      let tmp = this.db.openTemporary();
+      if (tmp == u64(0)) { return 1.0; }
+      return double(this.db.close(tmp));
+    }
+    let id = this.db.openPersistent("store");
+    if (step == 3) {
+      if (id != u64(0)) { return 2.0; }
+      if (this.db.openError() != 9) { return 3.0; }
+      return 0.0;
+    }
+    if (step == 4) {
+      if (id != u64(0)) { return 4.0; }
+      if (this.db.openError() == 9) { return 5.0; }
+      return 0.0;
+    }
+    if (id == u64(0)) { return 6.0; }
+    let a: Array<u8, 4> = [u8(0),u8(8),u8(42),u8(255)];
+    if (step == 1) {
+      if (this.db.insert(id,a.slice(0,1),a.slice(1,2)) != 0) { return 7.0; }
+    }
+    if (step == 6) {
+      if (this.db.insert(id,a.slice(1,2),a.slice(2,3)) != 0) { return 11.0; }
+    }
+    if (step == 2) {
+      let tx = this.db.begin(id);
+      if (this.db.update(tx,a.slice(0,1),a.slice(2,3)) != 0) { return 8.0; }
+      if (this.db.insert(tx,a.slice(3,4),a.slice(0,0)) != 0) { return 9.0; }
+      if (this.db.commit(tx) != 0) { return 10.0; }
+      acknowledged();
+    }
+    return double(this.db.close(id));
+  }
+}

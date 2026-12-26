@@ -1,0 +1,48 @@
+import { Database } from '../embedded/database.nx';
+import { KvRow } from '../embedded/kv-row.nx';
+import { sample, permuted } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+  run() {
+    let id = this.db.openPersistent("store");
+    if (id == u64(0)) { return 1.0; }
+    let k: Array<u8, 4> = [u8(0),u8(0),u8(0),u8(0)];
+    let v = new Array<u8, 32> {};
+    let step = 1;
+    if (permuted() == u64(1)) { step = 73; }
+    for (let i = 0; i < 4096; i = i + 1) {
+      let j = i * step % 4096;
+      k[0] = u8(j / 256);
+      k[1] = u8(j % 256);
+      v[0] = k[0];
+      v[1] = k[1];
+      if (this.db.insert(id,k.slice(0,2),v.slice(0,32)) != 0) { return 2.0; }
+    }
+    if (this.db.close(id) != 0) { return 3.0; }
+    id = this.db.openPersistent("store");
+    if (id == u64(0)) { return 4.0; }
+    for (let i = 0; i < 512; i = i + 1) {
+      let low = i * 811 % 4081;
+      k[0] = u8(low / 256);
+      k[1] = u8(low % 256);
+      k[2] = u8((low + 15) / 256);
+      k[3] = u8((low + 15) % 256);
+      sample(u64(0));
+      let rows = new List<KvRow> {};
+      let bytes = new List<int> {};
+      let code = this.db.range(id,k.slice(0,2),k.slice(2,4),rows,bytes);
+      sample(u64(i + 1));
+      if (code != 0) { return 5.0; }
+      if (rows.length() != 16) { return 6.0; }
+      for (let j = 0; j < 16; j = j + 1) {
+        let row = rows[j];
+        if (row.keyLength != 2) { return 7.0; }
+        if (row.valueLength != 32) { return 8.0; }
+        if (bytes[row.keyOffset] * 256 + bytes[row.keyOffset + 1] != low + j) { return 9.0; }
+        if (bytes[row.valueOffset] * 256 + bytes[row.valueOffset + 1] != low + j) { return 10.0; }
+      }
+    }
+    return double(this.db.close(id));
+  }
+}

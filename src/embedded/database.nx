@@ -1,0 +1,135 @@
+import { KvRow } from './kv-row.nx';
+import { kv_invalid, kv_begin, kv_begun, kv_begin_error, kv_commit, kv_rollback, kv_path, kv_put, kv_transient, kv_open, kv_open_error, kv_created, kv_opened, kv_close, kv_request, kv_result, kv_next, kv_key_length, kv_release, kv_length, kv_byte, kv_finish } from './io.nx';
+import { TreeOperations } from '../engine/transaction/tree-operations.nx';
+import { BulkTree } from '../engine/bulk-load/bulk-tree.nx';
+
+class Database {
+  constructor(private engine: TreeOperations, private tree: BulkTree) {}
+
+  status(code: double): int {
+    if (code == 0.0) { return 0; }
+    if (code == 2.0) { return 2; }
+    if (code == 5.0) { return 5; }
+    if (code == 6.0) { return 6; }
+    if (code == 8.0) { return 8; }
+    if (code == 9.0) { return 9; }
+    if (code == 10.0) { return 10; }
+    if (code == 11.0) { return 11; }
+    return 7;
+  }
+
+  openPersistent(path: string): u64 {
+    for (let i = 0; i < path.length(); i = i + 1) { kv_path(u64(path.codePointAt(i))); }
+    let action = kv_open();
+    if (action == u64(0)) { return u64(0); }
+    if (action == u64(1)) {
+      let status = kv_created(u64(this.status(this.tree.createSplit(11))));
+      if (status != u64(0)) { return kv_opened(action, status); }
+    }
+    return kv_opened(action, u64(this.status(this.engine.serve(3))));
+  }
+
+  openMemory(): u64 {
+    let action = kv_transient(u64(0));
+    if (action == u64(0)) { return u64(0); }
+    return kv_opened(action, u64(this.status(this.tree.createSplit(11))));
+  }
+
+  openTemporary(): u64 {
+    let action = kv_transient(u64(1));
+    if (action == u64(0)) { return u64(0); }
+    return kv_opened(action, u64(this.status(this.tree.createSplit(11))));
+  }
+
+  openError(): int { return int(kv_open_error()); }
+  close(id: u64): int { return int(kv_close(id)); }
+
+  begin(id: u64): u64 {
+    if (kv_begin(id) != u64(0)) { return u64(0); }
+    return kv_begun(u64(this.status(this.engine.serve(3))));
+  }
+
+  beginError(): int { return int(kv_begin_error()); }
+
+  commit(tx: u64): int {
+    let code = kv_commit(tx);
+    if (code != u64(0)) { return int(code); }
+    return int(kv_finish(u64(this.status(this.engine.serve(3)))));
+  }
+
+  rollback(tx: u64): int { return int(kv_rollback(tx)); }
+
+  stage(key: Slice<u8>, value: Slice<u8>): void {
+    for (let i = 0; i < key.length(); i = i + 1) { kv_put(u64(i), u64(key[i])); }
+    for (let i = 0; i < value.length(); i = i + 1) { kv_put(u64(256 + i), u64(value[i])); }
+  }
+
+  insert(id: u64, key: Slice<u8>, value: Slice<u8>): int {
+    return this.write(id, 6, key, value);
+  }
+
+  update(id: u64, key: Slice<u8>, value: Slice<u8>): int {
+    return this.write(id, 7, key, value);
+  }
+
+  delete(id: u64, key: Slice<u8>): int {
+    if (key.length() < 1) { return int(kv_invalid(id)); }
+    if (key.length() > 256) { return int(kv_invalid(id)); }
+    for (let i = 0; i < key.length(); i = i + 1) { kv_put(u64(i), u64(key[i])); }
+    let code = kv_request(id, u64(8), u64(key.length()), u64(0));
+    if (code != u64(0)) { return int(code); }
+    return int(kv_finish(u64(this.status(this.engine.serve(3)))));
+  }
+
+  write(id: u64, operation: int, key: Slice<u8>, value: Slice<u8>): int {
+    if (key.length() < 1) { return int(kv_invalid(id)); }
+    if (key.length() > 256) { return int(kv_invalid(id)); }
+    if (operation < 6) { return int(kv_invalid(id)); }
+    if (operation > 7) { return int(kv_invalid(id)); }
+    if (value.length() > 65536) { return int(kv_invalid(id)); }
+    this.stage(key, value);
+    let code = kv_request(id, u64(operation), u64(key.length()), u64(value.length()));
+    if (code != u64(0)) { return int(code); }
+    return int(kv_finish(u64(this.status(this.engine.serve(3)))));
+  }
+
+  get(id: u64, key: Slice<u8>, result: List<int>): int {
+    if (result.length() != 0) { return int(kv_invalid(id)); }
+    if (key.length() < 1) { return int(kv_invalid(id)); }
+    if (key.length() > 256) { return int(kv_invalid(id)); }
+    this.stage(key, key);
+    let code = kv_request(id, u64(4), u64(key.length()), u64(key.length()));
+    if (code != u64(0)) { return int(code); }
+    let status = kv_result(u64(this.status(this.engine.serve(3))), u64(1));
+    if (status == u64(0)) {
+      kv_next();
+      let n = int(kv_length());
+      for (let i = 0; i < n; i = i + 1) { result.add(int(kv_byte(u64(key.length() + i)))); }
+      kv_release();
+    }
+    return int(status);
+  }
+
+  range(id: u64, lower: Slice<u8>, upper: Slice<u8>, rows: List<KvRow>, bytes: List<int>): int {
+    if (rows.length() != 0) { return int(kv_invalid(id)); }
+    if (bytes.length() != 0) { return int(kv_invalid(id)); }
+    if (lower.length() < 1) { return int(kv_invalid(id)); }
+    if (lower.length() > 256) { return int(kv_invalid(id)); }
+    if (upper.length() < 1) { return int(kv_invalid(id)); }
+    if (upper.length() > 256) { return int(kv_invalid(id)); }
+    this.stage(lower, upper);
+    let code = kv_request(id, u64(4), u64(lower.length()), u64(upper.length()));
+    if (code != u64(0)) { return int(code); }
+    let status = kv_result(u64(this.status(this.engine.serve(3))), u64(0));
+    if (status != u64(0)) { return int(status); }
+    for (; kv_next() != u64(0); ) {
+      let k = int(kv_key_length());
+      let n = int(kv_length());
+      let start = bytes.length();
+      for (let i = 0; i < k + n; i = i + 1) { bytes.add(int(kv_byte(u64(i)))); }
+      rows.add(new KvRow { keyOffset: start, keyLength: k, valueOffset: start + k, valueLength: n });
+    }
+    kv_release();
+    return 0;
+  }
+}

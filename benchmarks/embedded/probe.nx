@@ -1,0 +1,6 @@
+extern "C" function close_timer(end: u64): void;
+extern "C" function storage_mode(): u64;
+extern "C" function start_sample(): void;
+extern "C" function finish_sample(op: u64): void;
+extern "C" function snapshot_usage(point: u64): void;
+extern "C" function live_heap(slot: u64): void;

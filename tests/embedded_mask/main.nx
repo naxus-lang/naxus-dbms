@@ -1,0 +1,78 @@
+import { Database } from '../embedded/database.nx';
+import { KvRow } from '../embedded/kv-row.nx';
+import { mask_start, mask_check, mask_inject, mask_done } from './probe.nx';
+
+class App {
+  constructor(private db: Database) {}
+
+  value(id: u64, key: Slice<u8>, expected: int): boolean {
+    let bytes = new List<int> {};
+    let status = this.db.get(id,key,bytes);
+    mask_check();
+    if (status != 0) {
+      if (bytes.length() != 0) { return false; }
+      return expected == 0 - status;
+    }
+    if (bytes.length() != 1) { return false; }
+    return bytes[0] == expected;
+  }
+
+  run() {
+    let mode = int(mask_start());
+    let id = u64(0);
+    if (mode == 0) { id = this.db.openPersistent("store"); }
+    if (mode == 1) { id = this.db.openTemporary(); }
+    if (mode == 2) { id = this.db.openMemory(); }
+    if (id == u64(0)) { return 1.0; }
+    mask_check();
+    let a: Array<u8, 5> = [u8(0),u8(1),u8(255),u8(8),u8(42)];
+    let k: Array<u8, 2> = [u8(0),u8(0)];
+    let large = new Array<u8, 4096> {};
+    for (let i = 0; i < 256; i = i + 1) {
+      k[1] = u8(i);
+      large[0] = u8(i);
+      if (this.db.insert(id,k.slice(0,2),large.slice(0,4096)) != 0) { return 2.0; }
+    }
+    if (this.db.insert(id,a.slice(2,3),a.slice(3,4)) != 0) { return 3.0; }
+    mask_check();
+    let tx = this.db.begin(id);
+    if (this.db.update(tx,a.slice(2,3),a.slice(4,5)) != 0) { return 4.0; }
+    if (this.value(tx,a.slice(2,3),42) == false) { return 5.0; }
+    // The COPY limit trips in embedded_output after previous rows succeeded.
+    let rows = new List<KvRow> {};
+    let bytes = new List<int> {};
+    if (this.db.range(tx,a.slice(0,1),a.slice(1,2),rows,bytes) != 6) { return 6.0; }
+    mask_check();
+    if (rows.length() != 0) { return 7.0; }
+    if (bytes.length() != 0) { return 8.0; }
+    if (this.db.commit(tx) != 12) { return 9.0; }
+    if (this.db.rollback(tx) != 0) { return 10.0; }
+    if (this.value(id,a.slice(2,3),8) == false) { return 11.0; }
+    if (mode != 0) {
+      if (mask_inject(u64(2)) != u64(0)) {
+        if (this.value(id,a.slice(2,3),-7) == false) { return 12.0; }
+        if (this.value(id,a.slice(2,3),8) == false) { return 13.0; }
+      }
+    }
+    tx = this.db.begin(id);
+    if (this.db.update(tx,a.slice(2,3),a.slice(4,5)) != 0) { return 14.0; }
+    mask_check();
+    let unknown = false;
+    if (mode == 0) { unknown = mask_inject(u64(1)) == u64(1); }
+    let status = this.db.commit(tx);
+    mask_check();
+    if (unknown) {
+      if (status != 8) { return 15.0; }
+      if (this.value(id,a.slice(2,3),-8) == false) { return 16.0; }
+      if (this.db.close(id) != 0) { return 17.0; }
+      id = this.db.openPersistent("store");
+      mask_check();
+    } else {
+      if (status != 0) { return 18.0; }
+    }
+    if (this.value(id,a.slice(2,3),42) == false) { return 19.0; }
+    if (this.db.close(id) != 0) { return 20.0; }
+    mask_done();
+    return 0.0;
+  }
+}

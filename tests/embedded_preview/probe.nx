@@ -1,0 +1,1 @@
+extern "C" function probe(step: u64): u64;

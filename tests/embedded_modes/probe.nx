@@ -1,0 +1,1 @@
+extern "C" function mode_probe(phase: u64): u64;

@@ -1,0 +1,2 @@
+extern "C" function sample(i: u64): void;
+extern "C" function permuted(): u64;

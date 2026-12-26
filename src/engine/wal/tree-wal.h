@@ -236,7 +236,9 @@ static void *write_cut(void *arg) {
 static void join_cut(void) {
     if (!frozen) return;
     U t = wal_clock();
+#ifndef NX_EMBEDDED
     if (pthread_join(worker,NULL)) exit(7);
+#endif
     times.join += wal_clock()-t;
     release_generation(frozen);
     frozen = NULL;
@@ -254,7 +256,11 @@ static void checkpoint(void) {
     if (active->length || active->log_bytes) exit(2);
     active->base = position();
     atomic_store(&worker_done,0);
+#ifdef NX_EMBEDDED
+    write_cut(frozen);
+#else
     if (pthread_create(&worker,NULL,write_cut,frozen)) exit(7);
+#endif
     times.launch += wal_clock()-t;
 }
 
@@ -267,6 +273,7 @@ static void create_logs(void) {
         int f = openat(d,i ? "b" : "a",O_CREAT|O_EXCL|O_RDWR,0600);
         if (f < 0 || syncfd(f) || close(f)) exit(7);
     }
+    boundary("logs-ready");
     if (syncfd(d) || close(d) || rename(tmp,"wal.d")) exit(7);
 }
 
@@ -274,8 +281,10 @@ static U open_log(Generation *g, int d, const char *name) {
     struct stat st;
     g->fd = openat(d,name,O_RDWR|O_NOFOLLOW|O_NONBLOCK);
     if (g->fd < 0 || fstat(g->fd,&st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) exit(7);
+#ifndef NX_EMBEDDED
     g->bytes = malloc(arena_limit);
     if (!g->bytes) exit(7);
+#endif
     g->log_bytes = st.st_size;
     if (!g->log_bytes && reserve_bytes) {
         Reservation r = reserve_log(g->fd);
@@ -308,7 +317,13 @@ static void check_pair_log(Generation *g) {
     if (unpack(h+36,4)!=crc32(0,wire,(uInt)n)) exit(2);
 }
 
+#ifdef NX_EMBEDDED
+static void check_epochs(Generation *first);
+#endif
 U bk_wal_open(U reuse) {
+#ifdef NX_EMBEDDED
+    if (resident_resume()) return 0;
+#endif
     if (reuse>=TX_VIEW) {
         session = reuse;
         reuse = 3;
@@ -329,9 +344,14 @@ U bk_wal_open(U reuse) {
     dir = open(".",O_RDONLY|O_DIRECTORY);
     if (dir < 0) return 7;
     if (flock(dir,LOCK_EX|LOCK_NB)) return errno == EWOULDBLOCK ? 9 : 7;
+#ifdef NX_EMBEDDED
+    kv_head.enabled=1;
+#elif !defined(NX_SQL)
+    kv_head.enabled=(session==TX_VIEW && channel<0);
+#endif
     int err = snapshot(1);
     if (err) return err;
-#ifdef NX_SQL
+#if defined(NX_SQL) || defined(NX_EMBEDDED)
     if (article_index || pair_fd>=0) return 2;
 #else
     if (channel>=0 && (!article_index || pair_fd>=0)) return 2;
@@ -373,10 +393,34 @@ U bk_wal_open(U reuse) {
         // fsync. Persist the selected image before discarding its redo.
         if ((generations[0].log_bytes || generations[1].log_bytes) && syncfd(pair_fd)) return 7;
     }
-    if (close(d) || ftruncate(store,file_offset(size))) return 7;
     active = a <= b ? generations : generations+1;
+    int trim_suffix=1;
+#ifdef NX_EMBEDDED
+    check_epochs(active);
+    // A complete slot may still only be in the OS cache. Make the selected
+    // root durable before dropping redo, even if no replay is necessary.
+    if (kv_head.stride && (active->log_bytes || other(active)->log_bytes)) {
+        int h=open_kv_head();
+        if (HEAD_SYNC(h) || close(h)) return 7;
+    }
+#elif !defined(NX_SQL)
+    // Standalone viewing is limited to fully checkpointed embedded files.
+    if (kv_head.stride) {
+        struct stat st;
+        if (kv_head.damaged || active->log_bytes || other(active)->log_bytes) return 2;
+        if (fstat(store,&st)) return 7;
+        if ((U)st.st_size!=file_offset(size)) return 2;
+        trim_suffix=0;
+    }
+#endif
+    if (close(d) || (trim_suffix && ftruncate(store,file_offset(size)))) return 7;
     active->base = position();
+#ifdef NX_EMBEDDED
+    parallel_points = 0;
+    session = TX_APPLY; // also checkpoint standalone NWR5 redo before a group
+#else
     if (setvbuf(stdout,(char *)output,_IOFBF,CHUNK)) return 7;
+#endif
     recovering = wal_enabled = 1;
     return 0;
 }
@@ -394,7 +438,13 @@ static void log_edit(U delta_crc);
 
 static void log_edit(U delta_crc) {
     unsigned char h[RECORD] = {0};
+#ifdef NX_EMBEDDED
+    // A single group remains interoperable with NWR5 readers. Continuations
+    // require replay in the same allocation epoch. Old readers reject them.
+    memcpy(h,active->log_bytes ? "NXK6" : record_type(),4);
+#else
     memcpy(h,record_type(),4);
+#endif
     pack(h+4,4,mode);
     pack(h+8,8,token);
     pack(h+16,8,before);
@@ -404,6 +454,13 @@ static void log_edit(U delta_crc) {
     pack(h+40,4,delta_crc);
     pack(h+44,4,crc32(0,h,44));
     U t = wal_clock();
+#ifdef NX_EMBEDDED_STOP
+    if (host_half()) {
+        write_at(active->fd,h,RECORD,active->log_bytes);
+        write_at(active->fd,wire,length/2,active->log_bytes+RECORD);
+        boundary("wal-half");
+    }
+#endif
 #ifdef NX_FAULTS
     if (getenv("NX_BULK_KILL")) {
         write_at(active->fd,h,RECORD,active->log_bytes);
@@ -411,7 +468,11 @@ static void log_edit(U delta_crc) {
         boundary("wal-half");
     }
 #endif
-    if (mode == 6) {
+    if (mode == 6
+#ifdef NX_EMBEDDED
+        || mode == TX_GROUP || mode == TX_APPEND
+#endif
+    ) {
         memcpy(wire-RECORD,h,RECORD);
         times.wal_calls = write_at(active->fd,wire-RECORD,RECORD+length,active->log_bytes);
         times.combined_ns = wal_clock()-t;
@@ -478,7 +539,10 @@ static U wal_end(U rows, U height) {
         comparing = 0;
         if (!rows) return 4;
         return different || compared!=expected_bytes ? 10 : 0;
-    } else if (fflush(stdout)) return 7;
+    }
+#ifndef NX_EMBEDDED
+    else if (fflush(stdout)) return 7;
+#endif
     U stop = wal_clock(), cpu = wal_cpu()-times.cpu;
     struct rusage_info_v2 io;
     U ok = times.io_ok && sample_io(&io);
@@ -559,6 +623,10 @@ U bk_wal_next(void) {
                     wal_clock()-replay_start,token,replayed,size,seq,sync_policy,reserve_bytes,initial_reserve,initial_attempts,initial_errors,cache_budget,chunk_bytes,rate);
             reset_command();
         }
+#ifdef NX_EMBEDDED
+        // The caller owns the directory lock and releases scratch on return.
+        return embedded_next();
+#else
         unsigned char cmd;
         if (session && !session_done) {
             times.start = wal_clock();
@@ -618,5 +686,6 @@ U bk_wal_next(void) {
         times.copying = copied-checked;
         times.closing = done-copied;
         return mode;
+#endif
     }
 }
