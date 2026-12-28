@@ -552,6 +552,10 @@ U bk_resume(void) {
 
 #ifdef NX_SQL
 static int create_sql_head(void) {
+    // Never open or remove a pre-existing entry, including crash debris.
+    memcpy(temp,".bulk.sqltmp",sizeof temp);
+    int fd=open(temp,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    if (fd>=0 || errno!=EEXIST) return fd;
     memcpy(temp,".bulk.XXXXXX",sizeof temp);
     return mkstemp(temp);
 }
@@ -703,7 +707,7 @@ static unsigned char *ptr(U s, U p, U n) {
     if (s == BATCH) return changes+p;
     return (s ? pages[s] : input+begin)+p;
 }
-#include "src/engine/insert/offsets.h"
+#include "src/engine/storage/offsets.h"
 
 // A single temporary stream lets a non-seekable bulk import place its
 // entire index after the values. It is neither published nor reused.
@@ -923,7 +927,14 @@ static U read_into(U s, U offset, U bytes, U dst, U at) {
 #ifdef NX_SQL
             ready=sql_value_page(offset,bytes,limit);
 #endif
-            if (!ready && !(article_selective && mode==5) && next_read && offset == next_read) {
+            int sequential_read=next_read && offset==next_read;
+#ifdef NX_SQL
+            // Two unrelated point lookups can be physically adjacent.
+            // Only an actual range may start a new read-ahead window.
+            if (final_read==VIEW_LAST_POINT || final_read==VIEW_LAST_INDEX_ROW ||
+                follow_interval==VIEW_CHAIN || final_read==VIEW_CHAIN) sequential_read=0;
+#endif
+            if (!ready && !(article_selective && mode==5) && sequential_read) {
                 window = offset;
                 available = size-offset < CHUNK ? size-offset : CHUNK;
 #ifdef NX_SQL

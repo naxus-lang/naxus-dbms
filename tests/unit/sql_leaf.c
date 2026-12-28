@@ -208,8 +208,7 @@ int main(void) {
     leaf_buffer->tag[h-1].length=LEAF_BYTES;
     for (U i=0;i<LEAF_BYTES;++i) assert(body[i]==0);
     assert(bk_leaf_load(h,10000,100,0)==LEAF_BYTES);
-    assert(leaf_buffer->hint==h%LEAF_SLOTS);
-    leaf_buffer->hint=LEAF_SLOTS-1;
+    assert(leaf_buffer->candidates[leaf_bucket(10000,0)] & (UINT64_C(1)<<(h-1)));
     assert(bk_leaf_find(10000,100,0)==h);
     for (U i=0;i<LEAF_BYTES;++i) assert(body[i]==23);
     for (U i=0;i<LEAF_SLOTS;++i) bk_leaf_save(11000+i*100,100,0,0,i+1);
@@ -229,7 +228,7 @@ int main(void) {
     assert(!bk_leaf_find(9000,100,0) && !bk_leaf_find(9000,100,5));
     assert(!bk_leaf_load(a,9000,100,4) && !bk_leaf_load(b,9000,100,3));
     leaf_buffer->tag[a-1].begin^=1;
-    assert(bk_leaf_find(9000,100,2)==a);
+    assert(!bk_leaf_find(9000,100,2));
     assert(bk_leaf_load(a,9000,100,2)==(U)-1 && body[0]==0);
     leaf_buffer->tag[a-1].begin^=1;
     assert(body[0]==0 && bk_leaf_load(a,9000,100,3)==4 && body[3]==51);
@@ -240,7 +239,7 @@ int main(void) {
     // An end slot in the handle is not sufficient: the CRC also covers
     // the slot recorded beside the bytes, even after a fresh lookup.
     hand=leaf_buffer->hand;
-    bk_leaf_save(9200,100,1,3,4);
+    bk_leaf_save(9200,100,3,3,4);
     bk_leaf_save(9200,100,0,128,4);
     bk_leaf_save(9200,100,128,0,4);
     assert(leaf_buffer->hand==hand && !bk_leaf_find(9200,100,0));

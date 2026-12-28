@@ -34,7 +34,16 @@ static U group_next(void) {
     length = unpack(group+group_at+1,4);
     group_at += 5;
     if (mode<6 || mode>8 || length<21 || length>group_bytes-group_at) exit(2);
+#ifdef NX_SQL
+    operation_input=group+group_at;
+    // A mixed transaction or a later non-insert disqualifies the whole
+    // generation. Never infer placement from the last operation alone.
+    if (!recovering && !active->log_bytes && group_at==9)
+        active->insert_only=branch_peer<0 && mode==6;
+    if (recovering || mode!=6) active->insert_only=0;
+#else
     memcpy(wire,group+group_at,length);
+#endif
     group_at += length;
     --group_left;
     if (!group_left && group_at!=group_bytes) exit(2);
@@ -374,7 +383,8 @@ read_transaction:
 #ifdef NX_SQL
     // The continuation already carries a validated byte count. Short
     // malformed groups still reach begin_group and its usual exit code.
-    group = malloc(continuing ? (payload ? payload : 1) : WIRE);
+    // No next request is read until all operations and log_edit finish.
+    group = wire;
 #else
     group = malloc(WIRE);
 #endif
@@ -417,6 +427,9 @@ static U finish_operation(U crc) {
     unsigned char part[4];
     pack(part,4,crc);
     group_crc = crc32(group_crc,part,4);
+#ifdef NX_SQL
+    operation_input=NULL;
+#endif
     boundary("tx-staged");
     if (group_left) return 0;
 #ifdef NX_EMBEDDED
@@ -443,7 +456,7 @@ static U finish_group(void) {
         if (session==TX_COMMIT) revalidate();
         mode = group_mode;
         length = group_bytes;
-        memcpy(wire,group,length);
+        if (group!=wire) memcpy(wire,group,length);
 #ifdef NX_SQL
         if (branch_peer>=0) {
             // No deferred writes or log reservation on a private branch.
@@ -497,7 +510,9 @@ static U finish_group(void) {
             session_done = 1;
         }
     }
-#ifdef NX_EMBEDDED
+#ifdef NX_SQL
+    if (group!=wire)
+#elif defined(NX_EMBEDDED)
     if (recovering || !call.tx)
 #endif
         free(group);

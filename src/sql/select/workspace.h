@@ -23,6 +23,7 @@ static struct {
     unsigned char key_prefix[11]; // Field count, key length, row tag and table ID.
     uint16_t copy_offsets[128];
     size_t stride;
+    int adjacent_pair, key_first;
     uint32_t low,span;
 #endif
     uint16_t offsets[128]; // Zero selects the primary key.
@@ -113,6 +114,9 @@ static int prepare_full_row(void) {
         encode(full_row.key_prefix+2,4,9);
         memcpy(full_row.key_prefix+6,lower,5);
         encode(full_row.prefix,4,full_row.bytes);
+        full_row.key_first=needed && positions[0]==primary;
+        full_row.adjacent_pair=needed==2 &&
+            full_row.copy_offsets[1]==full_row.copy_offsets[0]+4;
         full_row.stride=19+full_row.bytes;
     }
 #endif
@@ -126,7 +130,7 @@ static int prepare_full_row(void) {
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
 #endif
-static inline const unsigned char *take_buffered_row(void) {
+static inline const unsigned char *take_buffered_row(uint32_t *key) {
     if (!full_row.stride || pending>=0 || cursor!=stop ||
         range_at>=range_end || range_end-range_at<full_row.stride) return 0;
     const unsigned char *p=range_input+range_at;
@@ -135,6 +139,7 @@ static inline const unsigned char *take_buffered_row(void) {
         uint32_t k=(uint32_t)number(p+11,4);
         // Below low, the unsigned difference exceeds even UINT32_MAX-low.
         if ((uint32_t)(k-full_row.low)>full_row.span) return 0;
+        if (key) *key=k;
     }
     size_t h=full_row.header_bytes;
     if (h==3 ? memcmp(p+15,full_row.prefix,7) : memcmp(p+15,full_row.prefix,4+h)) return 0;
@@ -142,10 +147,22 @@ static inline const unsigned char *take_buffered_row(void) {
     return p;
 }
 static int capture_buffered_row(void) {
-    const unsigned char *p=take_buffered_row();
+    uint32_t key=0;
+    const unsigned char *p=take_buffered_row(&key);
     if (!p) return 0;
-    for (unsigned i=0;i<needed;++i)
-        cells[positions[i]]=number(p+full_row.copy_offsets[i],4);
+    if (full_row.adjacent_pair) {
+        uint64_t pair=number(p+full_row.copy_offsets[0],8);
+        cells[positions[0]]=pair>>32;
+        cells[positions[1]]=(uint32_t)pair;
+    } else {
+        // Reuse the key decoded by the COPY interval check.
+        unsigned i=0;
+        if (full_row.key_first && full_row.span!=UINT32_MAX) {
+            cells[positions[0]]=key;
+            i=1;
+        }
+        for (;i<needed;++i) cells[positions[i]]=number(p+full_row.copy_offsets[i],4);
+    }
     return 1;
 }
 #endif
@@ -182,7 +199,10 @@ uint64_t sql_scan_cells(void) {
 uint64_t sql_scan_value(uint64_t column) {
     if (column>=128 || !marked[column]) return SQL_NULL+1+INTERNAL;
 #ifdef NX_SQL
-    if (needed==1) {
+    // A primary interval can mark the key as well as the aggregate
+    // argument. The single-value caller consumes only the latter.
+    if (needed==1 || (needed==2 && primary<128 && marked[primary])) {
+        unsigned index=positions[0]==column ? 0 : 1;
         // Regular v5 reads have exactly one cutoff. Leave precedence
         // between simultaneous limits to the common check.
 #if defined(__APPLE__)
@@ -191,9 +211,9 @@ uint64_t sql_scan_value(uint64_t column) {
         } else
 #endif
         if (expired()) return SQL_NULL+1+TX_TIMEOUT;
-        const unsigned char *p=take_buffered_row();
+        const unsigned char *p=take_buffered_row(NULL);
         if (p) {
-            uint64_t value=number(p+full_row.copy_offsets[0],4);
+            uint64_t value=number(p+full_row.copy_offsets[index],4);
             cells[column]=value;
             return value;
         }
@@ -271,9 +291,15 @@ uint64_t sql_bucket(void) {
         buckets=allocate_query(BUCKETS*sizeof *buckets);
         if (!group_list || !buckets) return LIMIT;
     }
-    size_t b=bucket_key(group_key,nkeys);
+    // Reserve a disjoint direct-address region for one INTEGER key
+    // in [-128,127]. NULL and all other keys stay in the hash region.
+    uint64_t offset=group_key[0]-(UINT64_C(2147483648)-128);
+    int direct=nkeys==1 && offset<256;
+    size_t b=direct ? (size_t)offset : bucket_key(group_key,nkeys);
+    if (!direct && nkeys==1 && b<256) b+=256;
     Group *g=buckets[b];
-    while (g && memcmp(g->data,group_key,nkeys*8)) g=g->next;
+    if (!direct)
+        while (g && memcmp(g->data,group_key,nkeys*8)) g=g->next;
     if (!g) {
         if (ngroups==QUERY_GROUPS) return LIMIT;
         g=allocate_group();

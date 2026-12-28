@@ -87,7 +87,46 @@ static void check_point(void) {
     reject(10,2);
 }
 
+static void grouped_input(void) {
+    active=generations;
+    group=wire;
+    group_bytes=56;
+    pack(group,4,2);
+    for (unsigned i=0;i<2;++i) {
+        unsigned off=4+i*26;
+        group[off]=6;
+        pack(group+off+1,4,21);
+        memset(group+off+5,41+i,21);
+    }
+    unsigned char copy[56],data[21];
+    memcpy(copy,group,sizeof copy);
+    group_at=4;
+    group_left=2;
+    assert(group_next()==6 && active->insert_only);
+    consumed=0;
+    assert(wal_input(data)==21 && !memcmp(data,copy+9,21));
+    assert(group_next()==6 && active->insert_only);
+    consumed=0;
+    assert(wal_input(data)==21 && !memcmp(data,copy+35,21));
+    assert(!memcmp(wire,copy,sizeof copy));
+    for (int i=0;i<3;++i) {
+        group[4]=i==0 ? 7 : 6;
+        group[30]=i==1 ? 8 : 6;
+        group_at=4;
+        group_left=2;
+        recovering=i==2;
+        group_next();
+        group_next();
+        assert(!active->insert_only);
+    }
+    recovering=0;
+    group=NULL;
+    operation_input=NULL;
+    active=NULL;
+}
+
 int main(void) {
+    grouped_input();
     available_in=0;
     assert(!decode());
     bytes_in[0]=VIEW_PARK;

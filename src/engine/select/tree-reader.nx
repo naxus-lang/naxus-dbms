@@ -118,8 +118,8 @@ class TreeReader {
   // A nonzero parent key requests a complete leaf: node matched the
   // first key to that separator, which must also meet the lower bound.
   // Otherwise start already located the first slot on the current page.
-  // For a partial final leaf the upper bound must also precede the
-  // first excluded key. Never probe its detached value.
+  // For a cached prefix return -(bytes * 128 + exclusive stop).
+  // Stops are in 1..127, so neither a miss nor -1 can be ambiguous.
   savedLeaf(pos: int, bytes: int, end: int, n: int, begin: int, lower: int, upper: int, parentKey: int): int {
     let firstSize = 0;
     if (parentKey != 0) {
@@ -131,15 +131,16 @@ class TreeReader {
     }
     let handle = bk_leaf_find(u64(pos), u64(bytes), u64(begin));
     if (handle == u64(0)) { return 0; }
+    let extend = false;
     let stop = int(handle >> 32);
     if (stop == 0) { stop = n; }
     else {
       if (parentKey != 0) { return 0; }
-      if (begin != 0) { return 0; }
+      if (stop <= begin) { return 0; }
       if (stop >= n) { return 0; }
       let next = this.checkedRecord(3, end, stop, n);
       if (next.keyOffset < 0) { return 0; }
-      if (this.buf.compare(3, next.keyOffset + 4, next.keySize, 0, 10 + lower, upper) <= 0) { return 0; }
+      if (this.buf.compare(3, next.keyOffset + 4, next.keySize, 0, 10 + lower, upper) <= 0) { extend = true; }
     }
     let last = this.checkedRecord(3, end, stop - 1, n);
     if (last.keyOffset < 0) { return 0; }
@@ -156,6 +157,7 @@ class TreeReader {
     }
     let length = int(bk_leaf_load(handle, u64(pos), u64(bytes), u64(begin)));
     if (length <= 0) { return length; }
+    if (extend) { return 0 - length * 128 - stop; }
     return this.flushLeaf(length, stop - begin, last.keyOffset, last.keySize);
   }
 
@@ -205,14 +207,25 @@ class TreeReader {
       if (begin < 0) { return -1; }
     }
     if (begin >= n) { cacheRun = false; }
+    let resume = begin;
     if (cacheRun) {
       let found = this.savedLeaf(pos, bytes, end, n, begin, lower, upper, 0);
-      if (found != 0) { return found; }
+      if (found < -1) {
+        pending = (0 - found) / 128;
+        resume = 0 - found - pending * 128;
+        count = resume - begin;
+        let previous = this.checkedRecord(3, end, resume - 1, n);
+        if (previous.keyOffset < 0) { return -1; }
+        lastKey = previous.keyOffset;
+        lastSize = previous.keySize;
+      } else {
+        if (found != 0) { return found; }
+      }
     }
     // Only uncached records use offsets. Slot 2 is fixed across the
     // subtree, so every child of this branch shares the same bound.
     let extentLimit = this.buf.limit(pos);
-    for (let j = begin; j < n; j = j + 1) {
+    for (let j = resume; j < n; j = j + 1) {
       // A negative budget means the original unbounded scan.
       if (count == remaining) { return this.flushLeaf(pending, count, lastKey, lastSize); }
       let i = j;
@@ -228,8 +241,8 @@ class TreeReader {
       if (upper > 0) {
         if (this.buf.compare(s, key + 4, len, 0, 10 + lower, upper) > 0) {
           if (cacheRun) {
-            if (begin == 0) {
-              if (count == j) { bk_leaf_save(u64(pos), u64(bytes), u64(0), u64(j), u64(pending)); }
+            if (count == j - begin) {
+              bk_leaf_save(u64(pos), u64(bytes), u64(begin), u64(j), u64(pending));
             }
           }
           return this.flushLeaf(pending, count, lastKey, lastSize);

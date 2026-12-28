@@ -48,7 +48,11 @@ static void copy_sql_arena(const Generation *g,U retained) {
     if (retained) {
         for (unsigned i=0;i<sql_overwrites_used;i++) {
             U at=sql_overwrites[i].offset;
-            memcpy(latest->bytes+at,g->bytes+at,sql_overwrites[i].length);
+            U length=sql_overwrites[i].length;
+            // Do not dirty unchanged large runs in the shared mapping.
+            // Small edits are cheaper to copy unconditionally.
+            if (length>=4096 && !memcmp(latest->bytes+at,g->bytes+at,length)) continue;
+            memcpy(latest->bytes+at,g->bytes+at,length);
         }
     }
     memcpy(latest->bytes+retained,g->bytes+retained,g->length-retained);
@@ -68,10 +72,17 @@ static int share_sql_root(Generation *g,U previous) {
         exit(7);
     }
     U retained=sql_retained(g,&root,previous);
+    // The arena appends spans in order. Only the last old span can
+    // grow. The same predecessor and lock checks as the bytes apply.
+    U old_count=latest->root.count;
+    U keep=retained && old_count && old_count<=g->ranges ? old_count-1 : 0;
     atomic_store(&latest->available,0);
     latest->root=root;
     memcpy(latest->footer,footer_bytes,FOOT);
-    memcpy(latest->spans,g->spans,g->ranges*sizeof(Span));
+    memcpy(latest->spans+keep,g->spans+keep,(g->ranges-keep)*sizeof(Span));
+#ifdef NX_FAULTS
+    if (memcmp(latest->spans,g->spans,g->ranges*sizeof(Span))) exit(7);
+#endif
     copy_sql_arena(g,retained);
     atomic_store(&latest->available,g->cut);
     if (flock(logs,LOCK_UN)) exit(7);

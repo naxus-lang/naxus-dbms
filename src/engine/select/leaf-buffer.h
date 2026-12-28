@@ -10,7 +10,8 @@ typedef struct {
 } LeafTag;
 typedef struct {
     U token, seq;
-    uint32_t hand, hint;
+    uint32_t hand;
+    uint64_t candidates[128];
     LeafTag tag[LEAF_SLOTS];
     unsigned char body[LEAF_SLOTS][LEAF_BYTES];
 } LeafBuffer;
@@ -44,23 +45,22 @@ static uint32_t leaf_run_crc(const unsigned char *p,unsigned length,uint16_t beg
     return (uint32_t)crc32(body,(const Bytef *)&bounds,sizeof bounds);
 #endif
 }
+// One bit per ring slot. Hash collisions only increase the number of
+// checked tags. The page, generation and CRC checks remain authoritative.
+static unsigned leaf_bucket(U pos,U begin) {
+    return (unsigned)((pos ^ (pos>>8) ^ (pos>>16) ^ begin)&127);
+}
 // The low word holds a one-based handle, the high word the exclusive stop.
 // Probing must not read or validate payload
 // bytes that a narrower query may never visit.
 U bk_leaf_find(U pos,U bytes,U begin) {
     LeafBuffer *b=leaf_buffer;
     if (!b || !leaf_view() || b->token!=token || b->seq!=seq) return 0;
-    // Probe the successor first, then restart at slot zero. The ring
-    // fills in order and never removes a tag, so an empty slot ends it.
-    U hint=b->hint%LEAF_SLOTS;
-    for (U j=0;j<=LEAF_SLOTS;++j) {
-        U i=j ? j-1 : hint;
-        if (j && i==hint) continue;
+    uint64_t mask=b->candidates[leaf_bucket(pos,begin)];
+    while (mask) {
+        unsigned i=(unsigned)__builtin_ctzll(mask);
+        mask&=mask-1;
         LeafTag *t=b->tag+i;
-        if (!t->length) {
-            if (j) break;
-            continue;
-        }
         if (t->begin==begin && t->pos==pos && t->bytes==bytes && t->page_crc==leaf_crc(bytes))
             return ((U)t->stop<<32)|(i+1);
     }
@@ -79,7 +79,6 @@ U bk_leaf_load(U handle,U pos,U bytes,U begin) {
     if (t->length>LEAF_BYTES || leaf_run_crc(b->body[i],t->length,t->begin,t->stop)!=t->run_crc)
         return (U)-1;
     memcpy(ptr(37,0,t->length),b->body[i],t->length);
-    b->hint=(i+1)%LEAF_SLOTS;
 #ifdef NX_FAULTS
     const char *path=getenv("NX_SQL_LEAF_TRACE");
     if (path) {
@@ -90,7 +89,7 @@ U bk_leaf_load(U handle,U pos,U bytes,U begin) {
     return t->length;
 }
 void bk_leaf_save(U pos,U bytes,U begin,U stop,U n) {
-    if (!n || n>LEAF_BYTES || begin>=128 || stop>=128 || (stop && begin) || !leaf_view()) return;
+    if (!n || n>LEAF_BYTES || begin>=128 || stop>=128 || (stop && stop<=begin) || !leaf_view()) return;
     if (!leaf_buffer) {
         leaf_buffer=calloc(1,sizeof *leaf_buffer);
         if (!leaf_buffer) { leaf_budget=0; return; }
@@ -102,6 +101,10 @@ void bk_leaf_save(U pos,U bytes,U begin,U stop,U n) {
     // Keep only one candidate per start position as upper bounds change.
     U old=(uint32_t)bk_leaf_find(pos,bytes,begin);
     U i=old ? old-1 : b->hand++ % LEAF_SLOTS;
+    LeafTag *prior=b->tag+i;
+    uint64_t bit=UINT64_C(1)<<i;
+    if (prior->length) b->candidates[leaf_bucket(prior->pos,prior->begin)]&=~bit;
+    b->candidates[leaf_bucket(pos,begin)]|=bit;
     memcpy(b->body[i],ptr(37,0,n),n);
     b->tag[i]=(LeafTag){pos,bytes,(uint32_t)n,(uint16_t)begin,(uint16_t)stop,leaf_crc(bytes),
                        leaf_run_crc(b->body[i],(unsigned)n,(uint16_t)begin,(uint16_t)stop)};

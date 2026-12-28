@@ -191,43 +191,45 @@ def leaf_reuse(db,root):
         _,pos,size,begin=hits[0]
         assert begin>0 and size%26==0 and size//26>3
         last=size//26-1
-        def check_first(lo,hi,hit):
+        def check_first(lo,hi,hit,end=None):
             lines=len(trace.read_text().splitlines())
             r=query(reader,f"select k,v from items where k>={lo} and k<={hi}")
             assert r["generation"]==generation
             assert r["rows"]==[[k,values[k]] for k in range(lo,hi+1)]
             logged=trace.read_text().splitlines()[lines:]
-            want=[f"{generation['seq']} {pos} {(last-lo+1)*26} {begin+lo}"] if hit else []
+            want=[f"{generation['seq']} {pos} {((last if end is None else end)-lo+1)*26} {begin+lo}"] if hit else []
             assert logged==want,(lo,hi,logged,want)
         check_first(0,last,True)
         check_first(1,last,False)
         check_first(1,last-1,False)
+        check_first(1,last-1,True,last-1)
+        check_first(1,last,True,last-1)
         check_first(1,last,True)
         check_first(0,last,True)
         check_first(2,last-1,False)
-        check_first(2,last,False)
+        check_first(2,last,True,last-1)
         check_first(2,last,True)
         # End partway into the next leaf. A wider interval must read
         # the previously excluded key, even when it equals the new bound.
         _,tail,extent,offset=hits[1]
         assert offset==0 and extent//26>6
-        def check_tail(n,hit):
+        def check_tail(n,hit,prefix=None):
             start=last+1
             lines=len(trace.read_text().splitlines())
             r=query(reader,f"select k,v from items where k>={start} and k<={last+n}")
             assert r["generation"]==generation
             assert r["rows"]==[[k,values[k]] for k in range(start,start+n)]
             logged=trace.read_text().splitlines()[lines:]
-            want=[f"{generation['seq']} {tail} {n*26} 0"] if hit else []
+            want=[f"{generation['seq']} {tail} {(prefix or n)*26} 0"] if hit else []
             assert logged==want,(n,logged,want)
         check_tail(3,False)
         check_tail(3,True)
         check_tail(2,False)
         check_tail(2,True)
-        check_tail(3,False)
+        check_tail(3,True,2)
         check_tail(1,False)
-        check_tail(3,True)
-        check_tail(extent//26,False)
+        check_tail(3,True)  # Equal bounds use the point path.
+        check_tail(extent//26,True,3)
         check_tail(extent//26,True)
         # This whole page is cached. Moving the lower bound just beyond
         # the separator must exclude the first entry even on a cache hit.

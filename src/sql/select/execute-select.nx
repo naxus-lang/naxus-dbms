@@ -130,11 +130,13 @@ class ExecuteSelect {
     let count = 0;
     let direct = false;
     if (path == -1) { direct = qs[q].join == 0; }
-    // A single group without WHERE accepts every input. Its aggregate
-    // list is fixed for the scan, including expressions used by HAVING.
+    // A complete primary interval is checked by the cursor, including
+    // the buffered rows. Residual predicates still use accept().
     if (direct) {
       if (qs[q].keys == 0) {
-        if (qs[q].filter == 0) {
+        let complete = qs[q].filter == 0;
+        if (qs[q].rangeKey >= 0) { complete = true; }
+        if (complete) {
           if (qs[q].head != 0) { return this.aggregate.scan(tree, qs, qs[q].head); }
         }
       }

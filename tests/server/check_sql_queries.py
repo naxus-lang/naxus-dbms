@@ -16,6 +16,11 @@ SETUP = [
     'insert into costs values (2,-1,7),(2,0,7),(4,1,null),(null,2,0),(5,3,-1)',
 ]
 QUERIES = [
+    "select count(*),sum(n) from units where id>=-1 and id<4",
+    "select avg(n) from units where 4>=id and -1<id",
+    "select count(*),sum(n) from units where id>1 and id<1",
+    "select count(*),sum(n) from units where id>=-1 and n>1",
+    "select n,count(*) from units group by n",
     'select 1 as constant, u.id, (u.n / 2) as half from units as u',
     # Alternate live row references, restored group keys and saved join rows.
     'select id,n,n,n-n from units where zone=2 or n is null',

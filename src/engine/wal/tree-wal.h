@@ -118,10 +118,19 @@ static U write_at(int fd, const unsigned char *p, U n, U at) {
 #include "src/engine/delete/io.h"
 #include "src/engine/wal/wal-reserve.h"
 
+#ifdef NX_SQL
+// A group owns its COPY bytes until finish_group. Only the byte reader
+// borrows a slice. The WAL always sees the original frame, headers included.
+static const unsigned char *operation_input;
+#endif
 static ssize_t wal_input(unsigned char *p) {
     U n = length-consumed;
     if (n > CHUNK) n = CHUNK;
-    memcpy(p,wire+consumed,n);
+    const unsigned char *source=wire;
+#ifdef NX_SQL
+    if (operation_input) source=operation_input;
+#endif
+    memcpy(p,source+consumed,n);
     consumed += n;
     return n;
 }
@@ -260,6 +269,9 @@ static void checkpoint(void) {
     // A branch seals before WAL admission to charge the exact peak.
     if (!active->manifest) seal_generation(active);
     active->prepare_insert = sync_policy>=2 && mode==6;
+#ifdef NX_SQL
+    if (active->insert_only && sync_policy>=2) active->prepare_insert=1;
+#endif
     frozen = active;
     active = other(frozen);
     if (active->length || active->log_bytes) exit(2);

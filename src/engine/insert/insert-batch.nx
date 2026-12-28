@@ -43,6 +43,8 @@ class InsertBatch {
   parse(keys: List<int>): int {
     if (this.buf.header() == false) { return 2; }
     let tmp = new List<int> {};
+    let sorted = true;
+    let previous = 0;
     let pos = 0;
     let articles = this.policy.active();
     let bytes = this.buf.frame();
@@ -53,14 +55,21 @@ class InsertBatch {
       if (keys.length() >= 65536) { return 6; }
       if (pos + bytes > 67108864) { return 6; }
       this.buf.move(35, pos, 0, 0, bytes);
+      if (sorted) {
+        if (pos > 0) { sorted = this.compare(previous, 35, pos + 2) < 0; }
+      }
+      previous = pos;
       keys.add(pos);
-      tmp.add(0);
       pos = pos + bytes;
       bk_take(u64(bytes));
       bytes = this.buf.frame();
     }
     if (bytes < 0) { return 2; }
     if (keys.length() == 0) { return 2; }
+    // A duplicate or inversion still takes the checked merge path,
+    // after the entire frame has passed its syntax and size checks.
+    if (sorted) { return 0; }
+    for (let i = 0; i < keys.length(); i = i + 1) { tmp.add(0); }
     if (this.sort(keys, tmp, 0, keys.length()) == false) { return 5; }
     return 0;
   }

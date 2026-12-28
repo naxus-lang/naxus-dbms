@@ -8,6 +8,9 @@ typedef struct {
     U base, length, log_bytes, limit, cut, manifest_bytes;
     Span *spans;
     U ranges, capacity, prepare_insert;
+#ifdef NX_SQL
+    int insert_only;
+#endif
 } Generation;
 static Generation generations[2], *active, *frozen;
 static U seq, physical_start, staged_start, reused_start, retired_start;
@@ -124,6 +127,19 @@ static void note_sql_write(U offset,U length) {
         sql_overwrites_used=SQL_OVERWRITES+1;
         return;
     }
+    // Publication copies the final bytes, not the sequence of edits.
+    // Coalesce adjacent or overlapping writes, never bridge a gap.
+    if (sql_overwrites_used) {
+        unsigned i=sql_overwrites_used-1;
+        U start=sql_overwrites[i].offset, end=start+sql_overwrites[i].length;
+        if (offset<=end && start<=offset+length) {
+            if (offset<start) start=offset;
+            if (offset+length>end) end=offset+length;
+            sql_overwrites[i].offset=start;
+            sql_overwrites[i].length=end-start;
+            return;
+        }
+    }
     if (sql_overwrites_used<SQL_OVERWRITES) {
         sql_overwrites[sql_overwrites_used].offset=offset;
         sql_overwrites[sql_overwrites_used].length=length;
@@ -230,6 +246,9 @@ static void seal_generation(Generation *g) {
 }
 
 static void release_generation(Generation *g) {
+#ifdef NX_SQL
+    g->insert_only=0;
+#endif
     free(g->manifest);
     g->manifest = NULL;
     g->manifest_bytes = g->ranges = g->length = g->log_bytes = 0;

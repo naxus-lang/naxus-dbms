@@ -103,6 +103,12 @@ static void check_sql_slot(void) {
     copy_sql_arena(active,0);
     assert(!memcmp(latest->bytes,buf,64));
     sql_overwrites_used=0;
+    note_sql_write(12,4);
+    note_sql_write(8,4);
+    note_sql_write(9,10);
+    assert(sql_overwrites_used==1 && sql_overwrites[0].offset==8 && sql_overwrites[0].length==11);
+    note_sql_write(20,1);
+    assert(sql_overwrites_used==2);
     note_sql_write(63,2);
     assert(!sql_retained(active,&r,8));
     assert(!munmap(latest,sizeof *latest));

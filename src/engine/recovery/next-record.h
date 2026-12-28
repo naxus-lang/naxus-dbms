@@ -98,9 +98,14 @@ static U next_record(void) {
         if (expected_end <= active->base) continue;
         if (before != position()) exit(2);
         if (mode==TX_GROUP || mode==TX_APPEND) {
+#ifdef NX_SQL
+            // The next record is fetched only after the last operation.
+            group = wire;
+#else
             group = malloc(length);
             if (!group) exit(7);
             memcpy(group,wire,length);
+#endif
             return begin_group(mode,length);
         }
         return mode;

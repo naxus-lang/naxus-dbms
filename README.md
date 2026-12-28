@@ -1041,7 +1041,7 @@ py=.work/layout312/bin/python
 
 ### 連続挿入の入力と書き込み
 
-- [挿入処理](src/engine/insert/insert-tree.nx)は葉の連続範囲をまとめてコピーし、[位置表を一括補正](src/engine/insert/offsets.h)します。挿入時の WAL はヘッダーと本文をまとめて書き、取引ごとに同期します。
+- [挿入処理](src/engine/insert/insert-tree.nx)は葉の連続範囲をまとめてコピーし、[位置表を一括補正](src/engine/storage/offsets.h)します。挿入時の WAL はヘッダーと本文をまとめて書き、取引ごとに同期します。
 - `wal-elastic` の挿入は [batch の読み取り専用マップ](src/engine/insert/input.h)から専用領域にコピーします。命令を送る前に入力を完成させ、応答までは同じファイルを変更・切り詰めないでください。マップの途中で切り詰めるとプロセスが異常終了するおそれがあります。更新・削除は従来の pread を使います。
 - [比較と再実行手順](../naxus-docs/development/dbms/ingest.md)の `baseline` は 6243fed に[同じ計時](research/storage/ingest-timing.patch)を加えた比較元と、pread を使う中間版を作ります。[再生試験](tests/regression/check_ingest.py)は baseline と現行版の両方が必要です。
 

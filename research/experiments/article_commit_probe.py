@@ -36,8 +36,8 @@ def variant(edit, mask):
         }""")
         edit(group, "    memcpy(wire,group+group_at,length);",
              "    if (group!=wire-9) memcpy(wire,group+group_at,length);")
-        edit(group, "        memcpy(wire,group,length);",
-             "        memmove(wire,group,length);")
+        edit(group, "        if (group!=wire) memcpy(wire,group,length);",
+             "        if (group!=wire) memmove(wire,group,length);")
         edit(group, "    free(group);", "    if (group!=wire-9) free(group);")
         guard = "\n#if defined(NX_EMBEDDED) || defined(NX_SQL)"
         edit(wal, "    if (mode == 6"+guard,

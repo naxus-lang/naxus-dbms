@@ -1,5 +1,5 @@
 import { bk_article_run, bk_article_add } from '../index/io.nx';
-import { bk_insert_offsets } from './offsets.nx';
+import { bk_rebase_offsets } from '../storage/offsets.nx';
 import { Buffers } from '../storage/buffers.nx';
 import { TreeReader } from '../select/tree-reader.nx';
 import { BulkTree } from '../bulk-load/bulk-tree.nx';
@@ -113,7 +113,7 @@ class InsertTree {
       if (pos == from) {
         this.buf.move(dst, target, s, end + first * 4, (stop - first) * 4);
       } else {
-        let ok = bk_insert_offsets(u64(s), u64(end + first * 4), u64(target),
+        let ok = bk_rebase_offsets(u64(s), u64(end + first * 4), u64(target),
                                    u64(stop - first), u64(from), u64(limit), u64(pos));
         if (int(ok) == 0) { return 2; }
       }
@@ -141,7 +141,9 @@ class InsertTree {
     let first = 0;
     for (let j = lo; j < hi; j = j + 1) {
       let item = items[j];
-      let at = this.locate(3, end, n, item);
+      // Sorted keys beyond the right edge cannot return to an old gap.
+      let at = n;
+      if (first < n) { at = this.locate(3, end, n, item); }
       if (at < first) { return 2; }
       if (at < n) {
         let key = this.reader.record(3, end, at, n);
@@ -172,8 +174,9 @@ class InsertTree {
     if (bytes > 16384) { split = true; }
     if (split == false) {
       if (this.buf.split()) {
-        if (this.writer.articleIndexed()) { return this.mergeRuns(n, end, items, lo, hi, state); }
-        if (hi - lo <= 8) { return this.mergeRuns(n, end, items, lo, hi, state); }
+        // No split can interrupt a copied interval, regardless of the
+        // number of new keys or their position relative to the old ones.
+        return this.mergeRuns(n, end, items, lo, hi, state);
       }
     }
     if (split) {
