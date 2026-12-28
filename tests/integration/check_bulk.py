@@ -13,6 +13,67 @@ HERE = Path(__file__).resolve().parents[2]
 from research.codec.check import EMPTY, KNOWN, fixtures, malformed, pack, require
 
 
+def split_output(run, root):
+    # The first 48 rows fill one leaf. With the COPY header they stop one
+    # byte short of the 1 MiB stdout buffer. Even one early row is visible.
+    cap = 128 * 1024
+    frame, extra = divmod(1024 * 1024 - 1 - len(EMPTY[:-2]), 48)
+    def key(i):
+        return i.to_bytes(4, "big")
+    rows = [(key(i), bytes([i+1]) * (frame + (i < extra) - 14)) for i in range(48)]
+    left = [(key(0), key(47))]
+    prefix = pack(rows)[:-2]
+    require(len(prefix) == 1024 * 1024 - 1, "stdout boundary")
+
+    # The CRC needs four temporary bytes beyond the two COPY tuples.
+    # Cover an exact fit with the CRC, one byte too many, and either side
+    # of the point where even the tuples alone need a flush.
+    pairs = []
+    for total in (cap-4, cap-3, cap, cap+1):
+        i = len(rows)
+        pairs.append((i, total))
+        for n in (65536, total - 65536 - 28, 17):
+            rows.append((key(len(rows)), bytes([len(rows)+1]) * n))
+        require(len(pack(rows[i:i+2])) - len(EMPTY) == total, "tuple boundary")
+    rows.append((key(len(rows)), b""))
+    data = pack(rows)
+    run("replace", data)
+    info = run("scan", expected=data)
+    require(info["leaves"] == 2, info)
+    requests = [(key(46), key(50))] + [(key(i), key(i+1)) for i, _ in pairs]
+    expected = pack((k, v) for lo, hi in requests for k, v in rows if lo <= k <= hi)
+    run("select", pack(requests), expected=expected)
+
+    # End a request stream without its trailer to observe the same failure
+    # exit with only the completed leaf, then with one extra verified row.
+    before = run("select", pack(left)[:-2], 2)
+    after = run("select", pack(left + [(key(48), key(48))])[:-2], 2)
+    require(prefix.startswith(before) and pack(rows[:49])[:-2].startswith(after)
+            and len(before) < len(after), "an early flush must be observable")
+    head = root/"tree.nxb"
+    original = head.read_bytes()
+    tree = root/("nodes." + original[4:12].hex())
+    source = tree.read_bytes()
+    for i, total in pairs:
+        # On an overflow the first tuple may leave slot 37 only AFTER
+        # validating the second. A full pair must also stay pending until
+        # a third tuple that would cause a flush has passed its own CRC.
+        targets = (i+1, i+2) if total <= cap else (i+1,)
+        for at in targets:
+            value = rows[at][1]
+            record = value + zlib.crc32(value).to_bytes(4, "big")
+            crc = source.index(record) + len(value)
+            damaged = source[:crc] + bytes([source[crc] ^ 1]) + source[crc+1:]
+            tree.write_bytes(damaged)
+            run("select", pack(left + [(key(i), key(i+2))]), 2, expected=before)
+            if i == 48:
+                run("scan", code=2, expected=before)
+            require(tree.read_bytes() == damaged and head.read_bytes() == original,
+                    ("failed read changed storage", total, at))
+    tree.write_bytes(source)
+    run("scan", expected=data)
+
+
 def check(exe, root, split):
     head = root/"tree.nxb"
 
@@ -23,7 +84,7 @@ def check(exe, root, split):
         require(p.returncode == code, (mode, code, p.returncode, p.stderr))
         if expected is not None:
             require(p.stdout == expected, (mode, len(p.stdout), len(expected)))
-        return json.loads(p.stderr) if not code else None
+        return json.loads(p.stderr) if not code else p.stdout
 
     run("scan", code=7)
     run("append", EMPTY, 7)
@@ -64,12 +125,75 @@ def check(exe, root, split):
     biggest = pack([(bytes(256), bytes(65536))])
     run("replace", biggest)
     run("scan", expected=biggest)
+    if split:
+        split_output(run, root)
 
     # Cross both fanout limits (including exactly full final nodes).
     small = [(i.to_bytes(4, "big"), b"") for i in range(1, 16514)]
+    width = 48 if split else 128
+    # A valid checksum must not hide malformed COPY fields or slot limits.
+    for count in (2, width+1):
+        rows = pack(small[:count])
+        run("replace", rows)
+        original_head = head.read_bytes()
+        path = root/("nodes." + original_head[4:12].hex())
+        source = path.read_bytes()
+        start = int.from_bytes(source[-36:-28], "big")
+        node = source[start:-52]
+        require(int.from_bytes(node[4:8], "big") == int(count > 2), "root level")
+        end = int.from_bytes(node[12:16], "big")
+        cases = [(end+4, 4, 15), (end+4, 4, end+1)]
+        if count == 2:
+            # Two columns, a four-byte key and an empty value or a 12-byte extent.
+            # Keep the valid low bits of the column count and key length.
+            cases.extend([(16, 2, 1), (18, 4, 0), (18, 4, 257),
+                          (16, 2, 0x8002), (18, 4, 0x80000004),
+                          (26, 4, 65537), (26, 4, 1)])
+        else:
+            cases.append((16, 4, 5))  # The branch extent no longer fits.
+        for at, size, value in cases:
+            block = bytearray(node)
+            block[at:at+size] = value.to_bytes(size, "big")
+            block[-4:] = zlib.crc32(block[:-4]).to_bytes(4, "big")
+            damaged = source[:start] + block + source[-52:]
+            path.write_bytes(damaged)
+            run("scan", code=2)
+            run("select", pack([(small[0][0], small[count-1][0])]), 2)
+            require(path.read_bytes() == damaged and head.read_bytes() == original_head,
+                    "rejected read modified the tree")
+        # Equal and descending neighbors inside a leaf and across its boundary.
+        # Changing the last key of the left leaf leaves both separators valid.
+        if count == 2:
+            leaf, length = start, len(node)
+            targets = (1, 0)
+        else:
+            leaf = int.from_bytes(node[24:32], "big")
+            length = int.from_bytes(node[32:36], "big")
+            targets = (width+1, width+2)
+        block = bytearray(source[leaf:leaf+length])
+        last = int.from_bytes(block[-8:-4], "big") + 6
+        require(block[last:last+4] == small[1 if count == 2 else width-1][0], "last key")
+        edits = [(last, target) for target in targets]
+        if count > 2:
+            # A scan sees this offset as the preceding record's limit.
+            # The first binary-search probe sees it as the record start.
+            slot = int.from_bytes(block[12:16], "big") + (width//2)*4
+            edits.append((slot, int.from_bytes(block[slot:slot+4], "big") | 0x80000000))
+        for at, target in edits:
+            block = bytearray(source[leaf:leaf+length])
+            block[at:at+4] = target.to_bytes(4, "big")
+            block[-4:] = zlib.crc32(block[:-4]).to_bytes(4, "big")
+            damaged = source[:leaf] + block + source[leaf+length:]
+            path.write_bytes(damaged)
+            run("scan", code=2)
+            run("select", pack([(b"\x00", b"\xff")]), 2)
+            require(path.read_bytes() == damaged and head.read_bytes() == original_head,
+                    "invalid key order or slot changed the tree")
+        path.write_bytes(source)
+        run("scan", expected=rows)
+
     run("replace", EMPTY)
     last = 0
-    width = 48 if split else 128
     for stop, height in ((width, 1), (width+1, 2), (width*128, 2), (width*128+1, 3), (16513, 3)):
         m = run("append", pack(small[last:stop]))
         require(m["levels"] == height and m["rows"] == stop, m)

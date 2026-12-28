@@ -1,8 +1,176 @@
 # DBMS 性能比較基盤
 
+現状の照会には[保存した性能と処理別の内訳](../../naxus-docs/development/dbms/sql-current-steps.md)・[全操作の記録](../../naxus-docs/development/dbms/sql-view-range.md)を使います。対象バイナリ、DB の版と設定、実行環境、SQL・入力件数、接続方法、計時範囲、集計条件が同じなら再実行しません。表示や集計の変更には保存済み CSV を使います。条件変更時は該当する測定の現行値、条件、原票への参照を更新し、旧条件も残します。
+
 同じ記事に対する読み書き、更新の競合、再起動後の内容を PostgreSQL、MySQL、Oracle AI Database Free で確認します。検索では、公開状態に一致する件数を変え、索引を使う計画と全表を読む計画の選択を調べます。
 
 分析用の集計では ClickHouse と DuckDB を加えて 5 製品で比較します。トランザクションと更新競合の試験は従来の 3 製品が対象です。
+
+## 変更前にサーバー SQL の読取範囲を調べる
+
+性能改善は、対象の操作で原因を確認してから3件ずつまとめて適用します。例えば [主キー範囲の診断](workloads/sql_read_scope.py) は、256行と4,096行の同じ入力でストレージへの要求範囲、復号行数、キーと値の合計バイト数、応答行数を記録します。全件の集約、1件検索、空の範囲も対照にし、結果と世代、試験 DB の内容を検査します。
+
+```sh
+python3 -B -m benchmarks.workloads.sql_read_scope .work/sdk .work/before.csv --src .work/step-01/current/src
+python3 -B -m benchmarks.workloads.sql_read_scope .work/sdk .work/after.csv
+```
+
+比較元は前工程の一括測定で保存したソースを使います。診断は一時コピーにだけ計数処理を追加し、専用の DB で実行します。バイト数は復号対象の大きさです。物理 I/O 量や実行時間は別に測定します。
+
+## サーバー SQL の主キー検索を区間ごとに測る
+
+[主キー検索の診断](workloads/sql_read_phases.py)は一時コピーのサーバーだけに計時処理を加えます。4,096行で同じ主キー列を使い、文ごとの自動確定と明示取引内の読取を交互に8巡実行します。各巡16件の予熱と256件の本測定で、結果・世代・元 DB の内容を照合します。
+
+```sh
+python3 -B -m benchmarks.workloads.sql_read_phases .work/sdk .work/phases-before.csv --src .work/step-01/current/src --storage .work/files-before.csv
+python3 -B -m benchmarks.workloads.sql_read_phases .work/sdk .work/phases-after.csv --storage .work/files-after.csv
+```
+
+CSV の時間は文の処理開始から応答準備までの各区間の中央値です。明示取引の BEGIN と COMMIT は対象外です。起動数は SELECT 中の読取用の子の生成回数です。通常版の通信を含む時間は次の交互測定で確認します。
+
+任意の [`--storage`](workloads/sql_storage_checks.py) で、接続側の `check_head` の内訳を別の CSV に記録できます。対象は管理ファイル、ノード、WAL ディレクトリ、WAL 2本です。回数は各巡の合計、時間は文ごとの所要時間の中央値です。全体行は文内で各対象の時間を合計してから中央値を取ります。再利用時に接続側が開き直さない場合も、子の再検査は世代受信待ちに含まれます。
+
+[`--catalog`](workloads/sql_catalog_reads.py) はカタログの種類ごとに、子への実際の要求数、受信回数、受信バイト数、送受信時間を記録します。受信時間には子の処理を待つ時間も含みます。計画区間は `sql_bound` から `sql_setup` の入口までです。`--storage` と同時には指定できません。
+
+```sh
+python3 -B -m benchmarks.workloads.sql_read_phases .work/sdk .work/timing-before.csv --src .work/step-01/current/src --catalog .work/catalog-before.csv
+python3 -B -m benchmarks.workloads.sql_read_phases .work/sdk .work/timing-after.csv --catalog .work/catalog-after.csv
+```
+
+[`--row`](workloads/sql_row_reads.py) は、行要求の送受信、復号、切断・期限確認、列の取得と評価、結果の作成を記録します。子の処理とファイル読取は送受信に含まれ、poll と peek は切断・期限確認に含まれます。件数とバイト数は各巡の合計、時間は文ごとの中央値です。`--storage`、`--catalog`、`--row` は一度に1種類だけ指定できます。
+
+主キー検索では単独の世代確認と、確認を兼ねた行要求を別々に数えます。後者では保存先の検査と世代固定が行要求の待ち時間に含まれます。前後比較には文ごとに両区間を足してから中央値を求めた「世代確認と行取得・評価」を使います。文末のロック解放は別区間です。[測定例](../../naxus-docs/development/dbms/sql-view-range.md)
+
+```sh
+python3 -B -m benchmarks.workloads.sql_read_phases .work/sdk .work/phase-old.csv --src .work/step-01/current/src --row .work/row-old.csv
+python3 -B -m benchmarks.workloads.sql_read_phases .work/sdk .work/phase-new.csv --row .work/row-new.csv
+```
+
+## 対象操作の簡易測定
+
+同じ操作の改善3件をまとめ、該当する機能試験と対象操作の簡易測定を1回ずつ行います。変更内容と結果を保存し、次の3件で繰り返します。効果は3件の合計として扱い、悪化や失敗があれば切り分けます。比較元には自分でビルドした信頼できる一括測定、サーバー単独測定または簡易測定の出力先を使います。保存済みの実行ファイルを使い、新しい試験 DB で変更前と変更後の両方を測ります。
+
+~~~sh
+mise run benchmark -- .work/quick-01 --quick aggregate --previous .work/step-01
+~~~
+
+- 操作名は [OPS](workloads/embedded_sql_model.py) の17操作から選びます。例えば主キー検索は `point`、16件範囲は `range16`、集約は `aggregate`、更新は `update` です。登録・削除は正しい初期状態と終了状態を保つため両方、DDL は表作成から表削除までの5操作を実行します。
+- 簡易測定では両方の実行ファイルで、別々の一時 DB を1回ずつ初期化して破棄します。ここでは SQL を実行しません。事前の初期化時間は `logs/*/measured.log` の `prepare`、各巡の新規 DB の初期化時間は `measured/` 配下の各結果の `init_seconds` に秒単位で記録します。どちらも SQL の計時から除きます。事前初期化の有無が異なる測定は分けて扱います。
+- 256行と4,096行で既定は各2巡、実行順は変更前→変更後、変更後→変更前です。1巡の予熱16件、本測定256件、応答・世代・保存済みの行・索引の検査は維持します。隔離実行では元 DB の検査を維持します。失敗後の再送はしません。中断時の `--resume` には同じ操作を指定します。
+- 2巡の判断が割れた場合に限って対象操作を再確認するには、別の出力先で `--quick aggregate --quick-rounds 4` のように指定します。2巡ずつ両順序で測り、4巡の中央値と改善した巡数を記録します。先の2巡は保存し、4巡と合算しません。`--resume` は同じ操作と巡数を指定します。巡数の違う前工程を指定しても再利用するのは実行ファイルだけです。
+- `changes.csv` に成功件数毎秒、p50・p95・p99 と改善した巡数を記録します。各要求は `measured/` にあり、対象操作と巡数は `finished.json` で確認できます。対象外の操作は未測定です。既定では組み込み版と PostgreSQL は起動しません。簡易測定は全体の採用判定から除きます。
+
+### PostgreSQL を同じ巡で比較する
+
+対象操作の差を確認するときは `--quick-postgres` を加えます。変更前と変更後のサーバー SQL を測り、同じ巡で PostgreSQL を専用の空のクラスタと Unix ソケットで測ります。既存のクラスタは使用しません。pg_config、PostgreSQL のサーバー用ツール、psql、libpq が必要です。
+
+```sh
+mise run benchmark -- .work/quick-pg-01 --quick aggregate --quick-postgres --previous .work/step-01
+```
+
+- 既定の2巡と任意の4巡では、奇数巡は変更前→変更後→PostgreSQL、偶数巡は逆順です。初期化と接続は計時外です。失敗後に同じ要求を送り直しません。`--resume` では操作・巡数・PostgreSQL の有無・バージョン・クライアント・入力と、完了済みの連続した結果のハッシュを検査します。
+- 実行順の影響を調べるときは `--quick-postgres --quick-rounds 6` を指定できます。3者を並べる全6通りを1回ずつ試します。2巡ごとに先頭を交代し、偶数巡は直前の逆順です。各方式は各規模の1番目・2番目・3番目を各2回、規模の順序ごとに各1回担当します。2巡・4巡とは合算しません。PostgreSQL を含まない簡易測定では6巡を指定できません。
+- PostgreSQL は一括測定と同じ SQL、キー、予熱、計時区間、永続化設定と応答検査で、対象操作と依存操作だけを実行します。挿入と削除は両方、DDL は5操作をまとめます。隔離実行は PostgreSQL のロールバックと差分検査の有無が異なるため参考値です。サーバー SQL は Python から SQL 本文を毎回送り、PostgreSQL は C と libpq で DDL 以外を準備済み文として実行します。
+- 変更前後は `changes.csv`、変更後と PostgreSQL は `postgres.csv` に分けます。各指標は巡ごとの中央値です。各巡でサーバー SQL が上回った回数を併記し、同値は勝数に加えません。隔離実行に失敗した規模は3者分の比較を欠測にします。原票と設定は `measured/`、PostgreSQL の情報と集計のハッシュは `finished.json` に残します。
+- サーバー SQL の4件一括確定と4件取消は、各中間応答の解読と成功検査後に次の文を送ります。最終応答の受信まで計時し、更新と最終応答のバイト列を保持して後から1件ずつ値・取引状態を照合します。簡易比較と一括測定で共通です。環境に `group_replies=checked-wire-v1` と Python の回収設定、各ブロックに予熱込みの `client_collections` を記録します。回収は無効化せず計時からも引きません。[旧条件との違いと実測](../../naxus-docs/development/dbms/sql-transaction-client.md)
+
+- 操作選択は PostgreSQL クライアントの簡易測定用ビルドだけで有効です。一括測定のクライアントは従来のままです。組み込み版のビルドと測定は行いません。この結果だけでは正式採用を判定しません。
+
+## サーバー SQL だけで変更前後を測る
+
+サーバーの全操作に及ぶ影響を確認するときは、DBMS 直下で実行します。初回の比較元には前工程の一括測定の出力先を指定します。以後、同じ工程で次の3件を試すときは直前のサーバー単独測定の出力も使えます。比較元の Release バイナリを起動するため、自分でビルドした信頼できる出力だけを指定します。
+
+```sh
+mise run benchmark -- .work/step-02-pair --server-only --previous .work/step-01
+```
+
+4件取引の最終応答で通信エラーが起きた場合、`measured.log` に確定・取消の区別、完了件数と予熱を含めた反復番号を残します。失敗した要求は同じ DB に再送しません。
+
+- 同じ SDK、入力、認証済み接続の条件で、変更前と変更後のサーバーを交互に実行します。全17操作 × 2規模、各巡16件の予熱と256件の本測定を8巡行います。v5 の通常 SQL と v6 の隔離を区別します。組み込み版と PostgreSQL は起動しません。
+- [操作別の集計](reports/server_pair.py)は `changes.csv` に成功件数/秒、p50・p95・p99 の前後の中央値、変更後÷変更前、改善した巡数を出力します。1巡でも隔離に失敗した規模は隔離の速度比較から除外し、`preview-failures.csv` に残します。中断履歴・欠測と `--resume` の扱いは一括測定と共通です。
+- サーバー単独の結果から正式採用は判断しません。工程の最終確認時に正しさを検査し、以下の一括測定を実施します。一括測定の `--previous` には前回の**一括測定**の出力先を指定します。
+
+## 工程ごとの一括測定
+
+工程の最終確認時または正式採用を判断するときに、DBMS 直下から新しい出力先を指定して実行します。直前の工程の出力を残し、次回の `--previous` に渡します。初回だけ比較元がなければ省略できます。事前に下記の macOS 環境、固定 SDK と公開時の Git オブジェクトを用意します。測定基盤だけを検査する場合は `mise run test-benchmark` を使います。
+
+```sh
+mise run benchmark -- .work/step-02 --previous .work/step-01
+# 同じ処理を Python から起動する場合
+.work/layout312/bin/python -B -m benchmarks.milestone .work/step-02 --previous .work/step-01
+```
+
+[一括実行](milestone.py)は入力を専用ディレクトリに固定し、同一リポジトリの worktree 間で二重起動を防ぎます。他のビルドや高負荷試験とは時間を分けます。試験 DB は毎回新規に作ります。公開版は 738c834 に固定し、KV とサーバー SQL で作業版と交互に実行します。組み込み SQL は公開版に含まれません。
+
+| 計測 | 必ず実行する範囲 |
+|---|---|
+| 組み込み KV | 永続・一時・メモリで6操作、258キー、各512件 × 16巡。公開版3方式と PostgreSQL も測定 |
+| サーバー SQL と組み込み SQL | サーバー新旧と組み込み3方式、PostgreSQL で全17操作、256行・4,096行、各256件 × 8巡 |
+| 読取世代 | サーバー新旧で4,096行、文ごとの選択と1取引での固定を各8巡 |
+| 組み込み SQL の再検査 | 3方式と PostgreSQL の17操作を独立に再測定し、計時と分けて資源量を記録。永続方式と PostgreSQL は強制停止後の再起動と取得、代表計画も両規模で8巡 |
+
+各方式の予熱は操作ごとに16件です。採用判定の対象は永続 KV、永続 SQL、サーバー SQL です。SQL の隔離実行は返す内容が異なるため参考値です。比較先の PostgreSQL は KV と SQL で設定・入力が異なります。別方式で得た結果は流用しません。
+
+- `inputs.json` は対象と比較元、各ファイルのハッシュです。`logs/` は実行ごとの記録、`*.ok` は完了段階ごとの出力とハッシュです。生データ、試験用バイナリ、ログは公開しません。
+- `csv/operations.csv` は操作別の毎秒成功件数、p50・p95・p99 と対 PostgreSQL 判定、`csv/rounds.csv` は巡別、`csv/preview-failures.csv` は隔離の中断です。`reads/snapshot.csv` は読取世代の比較、`resources/` は独立の組み込み再測定、資源量と再起動です。
+- [前工程との差](reports/milestone.py)は `changes.csv` に同じ方式・規模・操作・指標ごとの前回値、今回値、比を出します。比較元の原票も検査します。別時点の測定なので増減だけで原因を断定しません。公開版との交互比較は別の列です。
+- 実行中に失敗したら `logs/` を確認します。中断した要求は再送しません。入力が変わらなければ同じコマンドに `--resume` を付けられます。完了した段階のハッシュを検査し、SQL の交互比較では記録済みの連続した巡・規模・方式を再利用します。未完了分は新しい DB で実行します。他の段階は未完了の出力をログに退避してその段階からやり直します。入力を変える場合は別の出力先を使います。
+- `finished.json` がなければ未完了です。中断履歴や欠測が残る場合は集計後も終了コード2を返します。終了コード0は測定完了を示します。採用は速度、正しさ、復旧、資源量を操作別に確認して判断します。
+
+以下は個別の再現・診断用です。工程の完了確認には一括測定を使います。
+
+## 組み込み KV・組み込み SQL・サーバー SQL の比較
+
+macOS arm64 で DBMS 直下から実行します。固定 SDK、Python 3.12、Xcode コマンドラインツール、json-c、PostgreSQL 19.0 一式を用意します。一般ユーザーで専用 worktree を使用し、ほかの高負荷試験と重ねません。公開版のソースはローカル Git から取り出します。KV の外部照合には同じ worktree でビルドした kv-bulk を使います。
+
+```sh
+set -e
+py=.work/layout312/bin/python
+sdk=.work/sdk
+d=$(mktemp -d .work/compare.XXXXXX)
+(cd "$sdk" && shasum -a 256 -c SHA256SUMS)
+mkdir "$d/old"
+git archive 738c834b85a6a3018de2dc57d352c22e6dff7abc src tools/build benchmarks/embedded | tar -x -C "$d/old"
+"$py" -B -m tools.build.build "$sdk"
+"$py" -B "$d/old/tools/build/embedded.py" "$sdk" benchmarks/embedded "$d/old-kv"
+"$py" -B "$d/old/tools/build/sql.py" "$sdk"
+"$py" -B -m tools.build.sql "$sdk"
+for i in 1 2
+do
+  "$py" -B -m benchmarks.workloads.embedded "$sdk" "$d/kv$i" --baseline "$d/old-kv" --rounds 8 --postgres
+done
+old="$d/old/out/release/naxus-dbms"
+current=out/release/naxus-dbms
+"$py" -B -m benchmarks.workloads.server_sql "$sdk" "$d/measured" "$current" "$old" --rounds 8 --samples 256
+"$py" -B -m benchmarks.workloads.sql_snapshot "$d/measured" "$d/reads" "$current" "$old"
+"$py" -B -m benchmarks.reports.server_sql "$d/measured" "$d/csv" "$d/kv1" "$d/kv2"
+"$py" -B -m tests.unit.check_server_sql_benchmark
+```
+
+- [KV](workloads/embedded.py) は258キーの従来の6操作です。[SQL](workloads/server_sql.py) は組み込みアプリと同じ初期表、入力順、16操作と参考の隔離実行です。PostgreSQL はそれぞれの試験専用の新規クラスタを使います。各方式で新しい DB を作り、既存 DB は開きません。SQL の実行順ではサーバーの新旧を隣接させ、先行する版を交互に入れ替えます。
+- 通常のサーバー測定は認証済みの単一接続で v5 の要求送信から応答受信までです。v6 の隔離は毎回専用の認証済み接続を用意し、接続と認証を計時から外します。隔離が拒否された場合やソケットの受信待ちがタイムアウトになった場合は再送せず、その区間を終了します。元 DB の内容を検査してから独立した DDL に進みます。欠測した方式・規模の隔離速度は集計から外し、失敗を別表に残します。ヘッダーや本文の途中で切断した場合も隔離はその区間を打ち切り、通常 SQL の失敗は試験を中断します。
+- [読取世代の比較](workloads/sql_snapshot.py)では、同じ接続で主キー検索ごとに世代を選ぶ場合と1取引で固定する場合を比較します。成立条件が異なるため正式採用の判定には使いません。
+- [集計](reports/server_sql.py)は DB の起動を伴いません。方式・操作ごとの結果、巡別の統計、隔離失敗の CSV と summary.json を未使用の出力先に書きます。公表値の単位・判定と制約は[測定記録](../../naxus-docs/development/dbms/server-sql-performance.md)に記載しています。
+
+## M29.10.2.5　組み込み SQL の操作別性能
+
+DBMS 直下で macOS arm64、固定 SDK、Python 3.12、Xcode コマンドラインツール、json-c（既定は `/opt/homebrew/opt/json-c`、変更時は `JSON_C_PREFIX` を指定）を使います。比較時は PostgreSQL 19.0 の pg_config、libpq、サーバーと psql を用意します。一般ユーザーで他の高負荷試験と重ねずに実行します。
+
+```sh
+set -e
+py=.work/layout312/bin/python
+sdk=.work/sdk
+dest=$(mktemp -d .work/sql5.XXXXXX)
+(cd "$sdk" && shasum -a 256 -c SHA256SUMS)
+"$py" -B -m benchmarks.workloads.embedded_sql "$sdk" "$dest/report" --postgres --rounds 8 --samples 256
+"$py" -B -m benchmarks.workloads.sql_restart "$sdk" "$dest/restart" --rounds 8
+"$py" -B -m benchmarks.reports.embedded_sql "$dest/report" "$dest/csv" --restart "$dest/restart"
+```
+
+- [独立アプリ](embedded_sql/main.nx)が SqlDatabase を直接呼びます。PostgreSQL のみ専用クラスタを作り、[libpq クライアント](drivers/embedded_sql_pg.c)で同じ入力を測ります。接続と初期化は計時外です。専用の新規保存先だけを使用します。再起動試験では試験用プロセスを強制停止します。
+- DBMS 単独では `--postgres` を外し、再起動試験と集計の `--restart` を省きます。短縮試験は `--rounds 1 --samples 2` で実行できます。対照なしや標本不足では速度条件を達成したと判定しません。
+- [操作と判定条件](workloads/embedded_sql_model.py)は、各規模で個別に成功件数/秒と応答時間の p50・p95・p99 を比較します。メモリ、一時、隔離実行は参考です。速度条件だけでは正式採用にしません。失敗時は再送せず中止します。
+- 出力先の report に生の時間、環境、ソースのハッシュ、資源量と集計、restart に再起動と代表計画の JSON を保存します。集計は DB を起動せずに再実行でき、別の新しい出力先に操作別・巡別・資源量・再起動の CSV を生成します。[測定結果と適用範囲](../../naxus-docs/development/dbms/embedded-sql-performance.md)
 
 ## M29.10.1.7　独立アプリの組み込み KV
 

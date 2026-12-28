@@ -10,12 +10,13 @@ struct Expr {
   name: int;
   alias: int;
   next: int;
-  slot: int;
+  slot: int; // Column slot or the first slot of an aggregate's (count, state) pair.
   link: int;
-  owner: int;
+  source: int; // Column: owning query. Aggregate: input column slot, or -1 for an expression.
   kind: int;
   value: int;
   divisor: int;
   position: int;
+  digits: boolean; // Bare integer token, never a parameter or folded sign.
   height: int;
 }

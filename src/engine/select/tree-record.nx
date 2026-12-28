@@ -1,0 +1,6 @@
+// Offsets are relative to the current node. A negative offset marks an invalid record.
+struct TreeRecord {
+  keyOffset: int;
+  keySize: int;
+  valueSize: int; // COPY field size in a leaf, zero in a branch.
+}

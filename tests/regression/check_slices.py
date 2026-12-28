@@ -5,6 +5,7 @@ import shutil
 from tempfile import TemporaryDirectory
 
 from tools.build.build import build, ROOT
+from research.storage import trial_output
 from benchmarks.workloads.compare_tree_wal import check
 from research.wal.elastic_stall import trial
 from tools.reporting.report_tree_wal import stats
@@ -37,7 +38,7 @@ def main():
                               run2_deferred=deferred[1],**stats(x["ns"] for x in samples))
                 records.append(record)
                 print(record,flush=True)
-    dest = ROOT/"out/slices"
+    dest = trial_output(ROOT, "slices")
     dest.mkdir(parents=True,exist_ok=True)
     with (dest/"slices.csv").open("w",newline="") as stream:
         writer = csv.DictWriter(stream,records[0].keys(),lineterminator="\n")

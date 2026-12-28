@@ -1,3 +1,4 @@
+import { bk_rebase_offsets } from '../storage/offsets.nx';
 import { bk_article_run, bk_article_add } from '../index/io.nx';
 import { Buffers } from '../storage/buffers.nx';
 import { TreeReader } from '../select/tree-reader.nx';
@@ -98,13 +99,9 @@ class DeleteTree {
       if (pos == from) {
         this.buf.move(dst, target, s, end + first * 4, (stop - first) * 4);
       } else {
-        for (let k = first; k < stop; k = k + 1) {
-          let at = this.buf.get(s, end + k * 4, 4);
-          if (at < from) { return 2; }
-          if (at >= limit) { return 2; }
-          this.buf.put(dst, target, 4, pos + at - from);
-          target = target + 4;
-        }
+        let ok = bk_rebase_offsets(u64(s), u64(end + first * 4), u64(target),
+                                   u64(stop - first), u64(from), u64(limit), u64(pos));
+        if (int(ok) == 0) { return 2; }
       }
       state[h] = count;
       state[h + 16] = after;
@@ -150,9 +147,9 @@ class DeleteTree {
         return this.single(n, end, items[lo], state);
       }
     }
-    // Carry each surviving interval with its public slots. Deleted keys
-    // never enter the destination, even when several share one leaf.
-    if (this.writer.articleIndexed()) {
+    // Split-value trees can copy every surviving interval directly.
+    // The article adapter alone carries additional slot metadata.
+    if (this.buf.split()) {
       let first = 0;
       for (let k = lo; k < hi; k = k + 1) {
         let at = this.locate(3, end, n, items[k]);

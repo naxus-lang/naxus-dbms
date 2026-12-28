@@ -15,14 +15,24 @@ class TreeOperations {
   }
 
   // Both redo and foreground mutations take the same validated tree path.
-  serve(reuse: int): double {
+  serve(reuse: int): double { return this.servePaged(reuse, -1); }
+
+  servePaged(reuse: int, limit: int): double {
+    return this.serveWithOutput(reuse, limit, true);
+  }
+
+  serveRowwise(reuse: int): double {
+    return this.serveWithOutput(reuse, -1, false);
+  }
+
+  serveWithOutput(reuse: int, limit: int, bufferRows: boolean): double {
     let status = int(bk_wal_open(u64(reuse)));
     if (status != 0) { return double(status); }
     let mode = int(bk_wal_next());
     for (; mode > 0; ) {
       let code = 0.0;
       if (mode >= 6) { code = this.mutate(mode); }
-      else { code = this.reader.read(mode); }
+      else { code = this.reader.readPage(mode, limit, bufferRows); }
       if (code != 0.0) { return code; }
       mode = int(bk_wal_next());
     }

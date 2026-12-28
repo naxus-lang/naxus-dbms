@@ -57,8 +57,13 @@ static int absent(int d,const char *name) {
 
 // Only these two unpublished slots are ours. Never enumerate and delete
 // arbitrary .bulk.* or .wal.* entries in a user's store.
+#ifdef NX_EMBEDDED_SQL
+#define KV_HEAD_STAGE ".bulk.NXSQL2"
+#define KV_LOG_STAGE ".wal.NXSQL2"
+#else
 #define KV_HEAD_STAGE ".bulk.NXKV01"
 #define KV_LOG_STAGE ".wal.NXKV01"
+#endif
 static int empty_log(int d,const char *name) {
     struct stat st;
     if (fstatat(d,name,&st,AT_SYMLINK_NOFOLLOW)) return errno==ENOENT;

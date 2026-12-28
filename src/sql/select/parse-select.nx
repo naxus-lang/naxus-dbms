@@ -22,7 +22,7 @@ class ParseSelect {
     }
     if (height > 64) { return -3; }
     tree.add(new Expr { op: op, left: a, right: b, name: name, alias: 0, next: 0,
-      slot: 0, link: 0, owner: 0, kind: 0, value: 0, divisor: 1, position: at, height: height });
+      slot: 0, link: 0, source: -1, kind: 0, value: 0, divisor: 1, position: at, digits: false, height: height });
     return n;
   }
 
@@ -64,17 +64,22 @@ class ParseSelect {
       if (this.catalog.take(41) == false) { return -1; }
       return inner;
     }
+    let bound = this.catalog.argument();
+    if (bound == 4294967296) { return this.node(tree, 6, 0, 0, 0, at); }
+    if (bound != 4294967297) { return this.node(tree, 1, bound - 2147483648, 0, 0, at); }
     if (t == 257) {
       let n = int(sql_number());
       if (n > 2147483647) { return -4; }
       sql_advance();
-      return this.node(tree, 1, n, 0, 0, at);
+      let index = this.node(tree, 1, n, 0, 0, at);
+      if (index >= 0) { tree[index].digits = true; }
+      return index;
     }
     if (this.catalog.take(272)) { return this.node(tree, 6, 0, 0, 0, at); }
     if (this.catalog.take(42)) { return this.node(tree, 3, 0, 0, 0, at); }
     if (t == 258) {
-      let w = int(sql_word());
       if (sql_peek() == u64(40)) {
+        let w = int(sql_word());
         if (w == 31) {
           sql_advance();
           let q = this.subquery(tree, qs, level, 16);
@@ -127,6 +132,8 @@ class ParseSelect {
     let child = this.expression(tree, qs, power, depth + 1, level);
     if (child < 0) { return child; }
     if (tree[child].op == 1) {
+      // In particular, a folded -0 does not have the sign of its token.
+      tree[child].digits = false;
       if (unary == 5) { return child; }
       if (unary == 4) {
         if (tree[child].left != 0 - 2147483647 - 1) {
@@ -251,8 +258,8 @@ class ParseSelect {
   parse(tree: List<Expr>, qs: List<Query>, purpose: int): int {
     let q = qs.length();
     qs.add(new Query { projection: 0, first: 0, second: 0, join: 0, condition: 0,
-      filter: 0, grouping: 0, having: 0, aggregates: 0, head: 0, keys: 0,
-      access: -1, lookup: 0, input: -1, probe: -1, outerKey: 0, innerKey: 0,
+      filter: 0, rangeKey: -1, grouping: 0, having: 0, aggregates: 0, head: 0, keys: 0,
+      access: -1, lookup: 0, input: 0, upper: 4294967295, probe: -1, outerKey: 0, innerKey: 0,
       purpose: purpose, result: 0 });
     let projection = this.series(tree, qs, purpose, true);
     if (projection < 0) { return projection; }

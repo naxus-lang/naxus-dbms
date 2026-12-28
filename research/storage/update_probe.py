@@ -16,7 +16,9 @@ from benchmarks.workloads.managed_native import native_trial
 from benchmarks.workloads.managed_probe import workload
 from tools.reporting.report_managed import validate, stats, costs
 
-OUT = ROOT/"out/update"
+from research.storage import trial_output
+
+OUT = trial_output(ROOT, "update")
 VERSIONS = {"original":"6243fed4461d98065417462f7dd5ff1ddbd2bf25",
             "prior":"a3d45ef63dddd0eb22c4132ecd20c0ed199a4e79"}
 EXE = {"original":OUT/"original","prior":OUT/"prior","new":ROOT/"out/release/kv-bulk"}

@@ -1,0 +1,9 @@
+// Snapshot of a verified footer. A negative level signals an invalid footer.
+struct TreeFooter {
+  level: int;
+  bytes: int;
+  pos: int;
+  expected: int;
+  leaves: int;
+  blocks: int;
+}

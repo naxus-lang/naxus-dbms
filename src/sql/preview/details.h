@@ -1,4 +1,4 @@
-// At this point the final branch is pinned by an internal read transaction.
+// The final view is pinned, either by the branch or by a private overlay.
 // Only touched keys need point lookups. The first image kept by diff.h gives
 // the original layout even after DROP or several ALTERs in a single commit.
 typedef struct {
@@ -118,7 +118,8 @@ static Json *definition(Object *only) {
     object_count=count;
     Json *m=metadata;
     metadata=NULL;
-    return rc ? NULL : m;
+    if (rc) { json_object_put(m); return NULL; }
+    return m;
 }
 static Json *part(Json *m,const char *section_name,unsigned id) {
     Json *a=get(m,section_name);
@@ -158,8 +159,8 @@ static int table_details(Original *o,Samples *out) {
         if (!(a=definition(NULL))) return LIMIT;
     }
     if (o->delta!=3) {
-        if (open_id(id)) return INTERNAL;
-        if (!(b=definition(NULL))) return LIMIT;
+        if (open_id(id)) { json_object_put(a); return INTERNAL; }
+        if (!(b=definition(NULL))) { json_object_put(a); return LIMIT; }
     }
     schema_item(out,"table",id,id,get(a,"name"),get(b,"name"));
     compare_parts(out,id,a,b,"columns","column");
@@ -190,7 +191,7 @@ static int object_details(Original *o,Samples *out) {
         if (index ? !obj.idx : obj.kind==SECONDARY) continue;
         unsigned id=index ? obj.idx : obj.id;
         Json *v=part(m,index ? "indexes" : "constraints",id);
-        if (!v) return INTERNAL;
+        if (!v) { json_object_put(m); return INTERNAL; }
         Json *edges=get(m,"dependencies"),*deps=json_object_new_array();
         put(v,"dependencies",deps);
         for (size_t i=0;i<json_object_array_length(edges);++i) {
@@ -211,13 +212,13 @@ static int build_details(Json **out,size_t available) {
         if (originals[i].delta && originals[i].key[0]==0x20) { schema_budget/=2; break; }
     Samples schema=samples(schema_budget),lines=samples(available-schema_budget);
     size_t cells=0;
+    int rc=0;
     unsigned table=0;
     Shape a={0},b={0};
     for (size_t i=0;i<distinct_keys;++i) {
-        if (!(i%64) && sql_poll_query()) return CANCELLED;
+        if (!(i%64) && sql_poll_query()) { rc=CANCELLED; break; }
         Original *o=&originals[i];
         if (!o->delta) continue;
-        int rc=0;
         switch (o->key[0]) {
             case 0x12: rc=table_details(o,&schema); break;
             case 0x13: case 0x14: rc=object_details(o,&schema); break;
@@ -227,13 +228,19 @@ static int build_details(Json **out,size_t available) {
                 if (!table) lines.bytes+=schema.bytes;
                 if (id!=table) {
                     table=id;
-                    if (shape_pair(id,&a,&b)) return INTERNAL;
+                    rc=shape_pair(id,&a,&b);
+                    if (rc) break;
                 }
                 rc=row_details(o,&a,&b,&lines,&cells);
                 break;
             }
         }
-        if (rc) return rc;
+        if (rc) break;
+    }
+    if (rc) {
+        json_object_put(schema.items);
+        json_object_put(lines.items);
+        return rc;
     }
     *out=json_object_new_object();
     put(*out,"schema",sample_summary(schema));

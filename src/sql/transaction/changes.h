@@ -1,7 +1,7 @@
 // Each statement appends one COPY block per operation. Offsets in the read
 // index point into immutable tuples. Sorting never reorders the WAL input.
 typedef struct { unsigned at, k, v, op; } Edit;
-static Edit edits[sizeof changes/11]; // two fields, two lengths, at least one key byte
+static Edit edits[SQL_CHANGE_BYTES/11]; // two fields, two lengths, at least one key byte
 static unsigned visible, staged, batch, affected, required_role;
 
 static void clear_changes(void) {
@@ -21,7 +21,7 @@ static int compare_edits(const void *a, const void *b) {
 
 static int stage(int op, const void *key, size_t k, const void *value, size_t v) {
     if (!k || k>256 || v>65536 || staged>=sizeof edits/sizeof *edits ||
-        used_change+10+k+v+(batch ? 0 : 26)>sizeof changes) return LIMIT;
+        used_change+10+k+v+(batch ? 0 : 26)>SQL_CHANGE_BYTES) return LIMIT;
     if (!batch) {
         if (operations>=64) return LIMIT;
         ++operations;
@@ -62,7 +62,10 @@ uint64_t sql_seal(void) {
             if (!compare_bytes(changes+x.at,x.k,changes+y.at,y.k)) return DUP_KEY;
         }
     }
-    if (!first) {
+    // Both slices are already unique and sorted. A shared endpoint still
+    // needs the merge, where the newer statement replaces the previous one.
+    if (!first || compare_bytes(changes+edits[first-1].at,edits[first-1].k,
+                                changes+edits[first].at,edits[first].k)<0) {
         visible=staged;
         batch=0;
         return 0;

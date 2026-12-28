@@ -1,0 +1,131 @@
+import { Statement } from '../sql/statement.nx';
+import { Catalog } from '../sql/catalog/catalog.nx';
+import { SqlParameter } from './sql-parameter.nx';
+import { SqlResult } from './sql-result.nx';
+import { SqlCall, esql_enter, esql_new, esql_opened, esql_open_error, esql_close,
+         esql_preview_begin, esql_preview_step, esql_preview_end, esql_preview_ticket, esql_preview_cancel,
+         esql_put, esql_bind, esql_restrict, esql_start, esql_finish, esql_json } from './sql-ffi.nx';
+
+class SqlDatabase {
+  constructor(private statement: Statement, private catalog: Catalog) {}
+
+  openMemory(): u64 { return this.openMemoryAs(3); }
+
+  openMemoryAs(access: int): u64 { return this.openStore(0, "", access); }
+  openTemporary(): u64 { return this.openTemporaryAs(3); }
+  openTemporaryAs(access: int): u64 { return this.openStore(1, "", access); }
+  openPersistent(path: string): u64 { return this.openPersistentAs(path, 3); }
+  openPersistentAs(path: string, access: int): u64 { return this.openStore(2, path, access); }
+
+  openStore(mode: int, path: string, access: int): u64 {
+    let call = esql_enter();
+    let n = path.length();
+    for (let i = 0; i < n; i = i + 1) {
+      if (esql_put(call, u64(path.codePointAt(i))) != u64(0)) { i = n; }
+    }
+    let code = int(esql_new(call, u64(access), u64(mode)));
+    if (code == 0) { code = this.catalog.reopen(); }
+    return esql_opened(call, u64(code));
+  }
+
+  openError(): int { return int(esql_open_error()); }
+  close(id: u64): int { return int(esql_close(id)); }
+
+  restrictAccess(id: u64, access: int): int { return int(esql_restrict(id, u64(access))); }
+
+  integer(value: int): SqlParameter { return new SqlParameter { value: value, isNull: false }; }
+  nullInteger(): SqlParameter { return new SqlParameter { value: 0, isNull: true }; }
+
+  execute(id: u64, sql: string): SqlResult {
+    let empty = new List<SqlParameter> {};
+    return this.call(id, sql, empty, 0, 0);
+  }
+
+  executeBound(id: u64, sql: string, params: List<SqlParameter>): SqlResult {
+    return this.call(id, sql, params, 0, 0);
+  }
+
+  tables(id: u64): SqlResult {
+    let empty = new List<SqlParameter> {};
+    return this.call(id, "", empty, 1, 0);
+  }
+
+  indexes(id: u64): SqlResult {
+    let empty = new List<SqlParameter> {};
+    return this.call(id, "", empty, 2, 0);
+  }
+
+  describe(id: u64, table: string): SqlResult {
+    return this.describeSections(id, table, 15);
+  }
+
+  // columns=1, constraints=2, indexes=4, dependencies=8
+  describeSections(id: u64, table: string, sections: int): SqlResult {
+    let empty = new List<SqlParameter> {};
+    return this.call(id, table, empty, 3, sections);
+  }
+
+  encoded(p: SqlParameter): u64 {
+    if (p.isNull) { return u64(4294967296); }
+    if (p.value < 0 - 2147483648) { return u64(4294967297); }
+    if (p.value > 2147483647) { return u64(4294967297); }
+    return u64(p.value + 2147483648);
+  }
+
+  preview(id: u64, steps: List<string>): SqlResult {
+    let empty = new List<SqlParameter> {};
+    return this.previewBound(id, steps, empty);
+  }
+
+  previewBound(id: u64, steps: List<string>, params: List<SqlParameter>): SqlResult {
+    return this.previewFor(id, steps, params, 300000);
+  }
+
+  previewFor(id: u64, steps: List<string>, params: List<SqlParameter>, milliseconds: int): SqlResult {
+    let call = esql_enter();
+    let n = steps.length();
+    let status = esql_preview_begin(call, id, u64(n), u64(milliseconds));
+    if (status == u64(0)) {
+      let size = params.length();
+      for (let j = 0; j < size; j = j + 1) {
+        if (esql_bind(call, this.encoded(params[j])) != u64(0)) { j = size; }
+      }
+    }
+    for (let i = 0; i < n; i = i + 1) {
+      if (status == u64(0)) {
+        let sql = steps[i];
+        let chars = sql.length();
+        for (let pos = 0; pos < chars; pos = pos + 1) {
+          if (esql_put(call, u64(sql.codePointAt(pos))) != u64(0)) { pos = chars; }
+        }
+        status = esql_start(call, id, u64(0), u64(0));
+        if (status == u64(0)) { status = u64(this.statement.execute()); }
+        status = esql_preview_step(call, status);
+      }
+      if (status != u64(0)) { i = n; }
+    }
+    let code = int(esql_preview_end(call, status));
+    let reply = cCopy(esql_json(call));
+    return new SqlResult { code: code, json: reply };
+  }
+
+  activePreview(id: u64): u64 { return esql_preview_ticket(id); }
+  cancelPreview(id: u64, ticket: u64): int { return int(esql_preview_cancel(id, ticket)); }
+
+  call(id: u64, sql: string, params: List<SqlParameter>, kind: int, sections: int): SqlResult {
+    let call = esql_enter();
+    let n = sql.length();
+    for (let i = 0; i < n; i = i + 1) {
+      if (esql_put(call, u64(sql.codePointAt(i))) != u64(0)) { i = n; }
+    }
+    let size = params.length();
+    for (let j = 0; j < size; j = j + 1) {
+      if (esql_bind(call, this.encoded(params[j])) != u64(0)) { j = size; }
+    }
+    let status = int(esql_start(call, id, u64(kind), u64(sections)));
+    if (status == 0) { status = this.statement.execute(); }
+    let code = int(esql_finish(call, u64(status)));
+    let reply = cCopy(esql_json(call));
+    return new SqlResult { code: code, json: reply };
+  }
+}

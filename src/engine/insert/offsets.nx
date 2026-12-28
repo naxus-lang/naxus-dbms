@@ -1,1 +1,0 @@
-extern "C" function bk_insert_offsets(src: u64, at: u64, target: u64, count: u64, from: u64, limit: u64, pos: u64): u64;

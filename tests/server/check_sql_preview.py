@@ -5,10 +5,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 from tests.concurrency.check_sql_branch import image, setup
 from tests.fixtures.cluster import cluster
@@ -408,10 +410,11 @@ def replies(exe,root):
         server.bind(str(root/'sql.sock'))
         server.listen()
         server.settimeout(5)
-        for case in 'old','partial','bad':
+        for case in 'old','partial','bad','header','split','delayed':
+            print(exe.parent.name,'mock preview response',case,flush=True)
             with ThreadPoolExecutor(1) as tasks:
-                client=tasks.submit(cli,Database(exe,root),EDIT,WRITE,
-                                    'UNSUPPORTED' if case=='old' else 'OUTCOME_UNKNOWN')
+                error={'old':'UNSUPPORTED','delayed':'SYNTAX_ERROR'}.get(case,'OUTCOME_UNKNOWN')
+                client=tasks.submit(cli,Database(exe,root),EDIT,WRITE,error)
                 with server.accept()[0] as s:
                     s.settimeout(5)
                     assert s.recv(32,socket.MSG_WAITALL)==WRITE
@@ -424,11 +427,30 @@ def replies(exe,root):
                             assert receive(f)==request(EDIT,singleTransaction=False,diff=False)
                             if case=='partial':
                                 s.sendall(frame(dict(ok=True))[:5])
-                                s.shutdown(socket.SHUT_WR)
+                            elif case=='header':
+                                s.sendall(frame(dict(ok=True))[:3])
+                            elif case=='split':
+                                data=frame(dict(ok=True))
+                                s.sendall(data[:4])
+                                s.sendall(data[4:5])
+                            elif case=='delayed':
+                                # A complete error may straddle several readiness checks.
+                                data=frame(dict(v=6,id='1',sandbox=True,ok=False,
+                                                completedStatements=0,confirmedCommits=0,
+                                                error=dict(code=error,retryable=False)))
+                                s.sendall(data[:2])
+                                time.sleep(.12)
+                                s.sendall(data[2:5])
+                                time.sleep(.12)
+                                s.sendall(data[5:])
                             else:
                                 s.sendall(frame(dict(v=6,id='1',sandbox=True,ok=True,results=[])))
+                            # A v6 preview server closes after its single reply.
+                            # Keep reading to detect any extra request.
+                            s.shutdown(socket.SHUT_WR)
                         client.result()
                         assert not f.read(1),'unexpected SQL or retry'
+                        assert not select.select([server],[],[],0)[0],'unexpected reconnect'
     print('no upload on old handshake, truncated or invalid reply, no automatic retry OK')
 
 

@@ -281,12 +281,12 @@ uint64_t sql_start(uint64_t count) {
     channel=socket(AF_UNIX,SOCK_STREAM,0);
     if (channel<0) return display(NULL);
     struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path="sql.sock"};
-    struct timeval timeout={sandbox ? 310 : 10,0};
+    struct timeval timeout={sandbox ? PREVIEW_IO_MS/1000 : 10,0};
     if (setsockopt(channel,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout) ||
         setsockopt(channel,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout) ||
         connect(channel,(struct sockaddr *)&addr,sizeof addr) || !transfer(channel,secret[0],KEY,1))
         return display(NULL);
-    Json *hello=receive_json();
+    Json *hello=sandbox ? receive_frame(read_preview_part) : receive_json();
     if (!hello) return display(NULL);
     if (!json_object_is_type(get(hello,"ok"),json_type_boolean) ||
         !json_object_get_boolean(get(hello,"ok"))) {

@@ -1,0 +1,4 @@
+struct SqlResult {
+  code: int;
+  json: string;
+}

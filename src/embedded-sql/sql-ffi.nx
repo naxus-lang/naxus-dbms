@@ -1,0 +1,24 @@
+import { NativeResource } from '@naxus/io/native-resource';
+
+@NativeResource("esql_leave")
+extern type SqlCall;
+
+extern "C" function esql_enter(): NativeHandle<SqlCall>;
+extern "C" function esql_leave(c: NativeHandle<SqlCall>): void;
+extern "C" function esql_new(c: NativeHandle<SqlCall>, access: u64, mode: u64): u64;
+extern "C" function esql_opened(c: NativeHandle<SqlCall>, code: u64): u64;
+extern "C" function esql_open_error(): u64;
+extern "C" function esql_close(id: u64): u64;
+extern "C" function esql_put(c: NativeHandle<SqlCall>, scalar: u64): u64;
+extern "C" function esql_restrict(id: u64, access: u64): u64;
+extern "C" function esql_bind(c: NativeHandle<SqlCall>, value: u64): u64;
+extern "C" function esql_start(c: NativeHandle<SqlCall>, id: u64, kind: u64, sections: u64): u64;
+extern "C" function esql_finish(c: NativeHandle<SqlCall>, code: u64): u64;
+@BorrowedFrom("c")
+extern "C" function esql_json(c: NativeHandle<SqlCall>): CStr;
+
+extern "C" function esql_preview_begin(c: NativeHandle<SqlCall>, id: u64, count: u64, ms: u64): u64;
+extern "C" function esql_preview_step(c: NativeHandle<SqlCall>, status: u64): u64;
+extern "C" function esql_preview_end(c: NativeHandle<SqlCall>, status: u64): u64;
+extern "C" function esql_preview_ticket(id: u64): u64;
+extern "C" function esql_preview_cancel(id: u64, ticket: u64): u64;

@@ -22,6 +22,17 @@ def wait_for(probe):
     raise AssertionError("timeout waiting for SQL worker")
 
 
+def published(db, generation):
+    # Observe physical identity only once the matching NXH3 is installed
+    # and both segments have been retired. Never resend a transaction.
+    data=db.path/'data'
+    def done():
+        head=(data/'tree.nxb').read_bytes()
+        return (head[:4]==b'NXH3' and int.from_bytes(head[84:92],'big')==int(generation['seq'])
+                and not any(f.stat().st_size for f in (data/'wal.d').iterdir()))
+    wait_for(done)
+
+
 def run(args, input=b'', code=0, **kwargs):
     p = sp.run(args, input=input, capture_output=True, timeout=15, **kwargs)
     assert p.returncode == code, (args, p.returncode, p.stdout[-500:], p.stderr[-300:])

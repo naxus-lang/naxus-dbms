@@ -55,6 +55,35 @@ def released(db, before):
     assert contents(db.path) == before
 
 
+def private_group(db, fault, gate, before):
+    # A second setpgid from the worker used to close the session on EPERM.
+    # Inspect the real groups after BEGIN and while writing the private WAL.
+    first = gate.parent/'begin'
+    with fault.serve(NX_PREVIEW_DENY_GROUP='worker', NX_PREVIEW_GATE=str(first),
+                     NX_PREVIEW_PEAK=str(gate)) as server, fault.api(WRITE) as f:
+        start(f, EDIT+';'+LOOK, singleTransaction=True, diff=True, details=True, timeoutMs=5000)
+        worker, guard = pids(first)
+        assert os.getpgid(server.pid) == os.getpgid(guard) != worker
+        assert os.getpgid(worker) == worker
+        first.unlink()
+        engine, owner = pids(gate)
+        assert os.getpgid(engine) == os.getpgid(owner) == owner == worker
+        gate.unlink()
+        reply = check(receive(f), None)
+        assert reply['completedStatements'] == 2 and reply['confirmedCommits'] == 1
+        assert sorted(reply['results'][2]['rows']) == [[4, 8], [6, 7], [9, None]]
+        assert reply['details']['changedCells'] == 1 and not f.read(1)
+    released(db, before)
+    # Without the guard's assignment no SQL or WAL admission is allowed.
+    with fault.serve(NX_PREVIEW_DENY_GROUP='guard', NX_BULK_KILL='wal-sync'):
+        error = direct(fault, EDIT, WRITE, 'STORAGE_ERROR')
+        assert error['completedStatements'] == error['confirmedCommits'] == 0
+        assert 'sourceGeneration' not in error
+        assert sorted(fault.cli(LOOK)['rows']) == [[4, 7], [6, 7], [9, None]]
+    released(db, before)
+    print('private worker and engine group, worker EPERM and guard refusal OK')
+
+
 def capacity(db, fault, gate, before):
     # Independently total regular-file lengths just before head replacement.
     with fault.serve(NX_PREVIEW_PEAK=str(gate)), fault.api(WRITE) as f:
@@ -117,8 +146,14 @@ def capacity(db, fault, gate, before):
         released(db, before)
     # If admission happened, this injected fault would give OUTCOME_UNKNOWN.
     for opts in ({}, {'NX_PREVIEW_LOW_SPACE': '1'}):
-        with fault.serve(NX_BULK_KILL='wal-sync', **opts):
-            direct(fault, EDIT, error='LIMIT_EXCEEDED', maxBytes=peak if opts else peak-1)
+        limit = peak if opts else peak-1
+        try:
+            with fault.serve(NX_BULK_KILL='wal-sync', **opts):
+                direct(fault, EDIT, error='LIMIT_EXCEEDED', maxBytes=limit)
+        except Exception as exc:
+            exc.add_note(f"preview admission before wal-sync: peak={peak}, "
+                         f"maxBytes={limit}, NX_PREVIEW_LOW_SPACE={int(bool(opts))}")
+            raise
         released(db, before)
     print('initial and peak bytes', initial, peak, 'exact / one over, WAL guard, options and roles OK')
 
@@ -371,6 +406,7 @@ if __name__ == '__main__':
                 setup(db, SETUP)
                 before = contents(db.path)
                 gate = root/'gate'
+                private_group(db, fault, gate, before)
                 capacity(db, fault, gate, before)
                 deadlines(db, fault, gate, before)
                 interrupted(db, fault, gate, before)

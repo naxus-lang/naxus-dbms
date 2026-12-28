@@ -120,7 +120,8 @@ class Database {
     this.stage(lower, upper);
     let code = kv_request(id, u64(4), u64(lower.length()), u64(upper.length()));
     if (code != u64(0)) { return int(code); }
-    let status = kv_result(u64(this.status(this.engine.serve(3))), u64(0));
+    // Enforce the result limit on each row before reading the next value.
+    let status = kv_result(u64(this.status(this.engine.serveRowwise(3))), u64(0));
     if (status != u64(0)) { return int(status); }
     for (; kv_next() != u64(0); ) {
       let k = int(kv_key_length());

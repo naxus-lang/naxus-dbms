@@ -1,7 +1,7 @@
 import { Evaluate } from './evaluate.nx';
 import { Expr } from './expr.nx';
 import { Query } from './query.nx';
-import { sql_key, sql_bucket, sql_acc, sql_put_acc, sql_member, sql_result, sql_output, sql_groups, sql_group, sql_restore_key, sql_poll_query } from '../io.nx';
+import { sql_key, sql_bucket, sql_acc, sql_put_acc, sql_put_pair, sql_member, sql_result, sql_output, sql_groups, sql_group, sql_restore_key, sql_poll_query, sql_row, sql_scan_cells, sql_scan_value, sql_capture, sql_read, sql_cell } from '../io.nx';
 
 class Aggregate {
   constructor(private expr: Evaluate) {}
@@ -11,88 +11,270 @@ class Aggregate {
     qs[q].result = 1;
     if (qs[q].purpose == 16) { return 0; }
     for (let n = qs[q].projection; n != 0; n = tree[n].next) {
-      let error = this.expr.eval(tree, qs, n);
-      if (error != 0) { return error; }
-      let x = u64(tree[n].value);
-      let d = u64(tree[n].divisor);
-      if (qs[q].purpose == 17) {
-        if (sql_member(u64(q), x, d, u64(1)) == u64(3)) { return 3; }
-        return 0;
+      // A projected column has already been captured (or NULL-padded).
+      // IN uses the expression path for its membership set.
+      let direct = tree[n].op == 2;
+      if (qs[q].purpose != 0) { direct = false; }
+      let value = 0;
+      let divisor = 1;
+      if (direct) {
+        value = this.expr.column(tree[n].slot);
+        if (value == 4294967296) { divisor = 0; }
+      } else {
+        let error = this.expr.eval(tree, qs, n);
+        if (error != 0) { return error; }
+        value = tree[n].value;
+        divisor = tree[n].divisor;
+        if (qs[q].purpose == 17) {
+          if (sql_member(u64(q), u64(value), u64(divisor), u64(1)) == u64(3)) { return 3; }
+          return 0;
+        }
       }
-      sql_result(u64(tree[n].kind), x, d);
+      let status = int(sql_result(u64(tree[n].kind), u64(value), u64(divisor)));
+      if (status != 0) { return status; }
     }
-    return int(sql_output());
+    let single = 0;
+    if (qs[q].keys == 0) {
+      if (qs[q].aggregates > 0) { single = 1; }
+    }
+    return int(sql_output(u64(single)));
+  }
+
+  canAdd(state: int, x: int): boolean {
+    let maximum = 9223372036854775807;
+    if (x > 0) { return state <= maximum - x; }
+    if (x < 0) { return state >= 0 - maximum - 1 - x; }
+    return true;
   }
 
   // Each aggregate owns a pair (non-null count, signed state). Check before
   // adding: the compiler's machine integer arithmetic alone cannot detect wrap.
-  step(tree: List<Expr>, qs: List<Query>, n: int): int {
-    let op = tree[n].op;
+  step(tree: List<Expr>, qs: List<Query>, op: int, column: int, arg: int, slot: int): int {
     let x = 0;
     if (op != 10) {
-      let arg = tree[n].left;
-      let error = this.expr.eval(tree, qs, arg);
-      if (error != 0) { return error; }
-      if (tree[arg].divisor == 0) { return 0; }
-      x = tree[arg].value;
+      if (column >= 0) {
+        x = this.expr.column(column);
+        if (x == 4294967296) { return 0; }
+      } else {
+        let error = this.expr.eval(tree, qs, arg);
+        if (error != 0) { return error; }
+        if (tree[arg].divisor == 0) { return 0; }
+        x = tree[arg].value;
+      }
     }
-    let slot = tree[n].slot * 2;
     let count = int(sql_acc(u64(slot)));
     let maximum = 9223372036854775807;
     if (count == maximum) { return 4; }
-    sql_put_acc(u64(slot), u64(count + 1));
-    if (op <= 11) { return 0; }
+    if (op <= 11) {
+      sql_put_acc(u64(slot), u64(count + 1));
+      return 0;
+    }
     let state = int(sql_acc(u64(slot + 1)));
     if (op == 13) {
       if (count > 0) {
-        if (state <= x) { return 0; }
+        if (state <= x) { x = state; }
       }
       state = x;
     } else {
       if (op == 14) {
         if (count > 0) {
-          if (state >= x) { return 0; }
+          if (state >= x) { x = state; }
         }
         state = x;
       } else {
-        if (x > 0) {
-          if (state > maximum - x) { return 4; }
-        }
-        if (x < 0) {
-          if (state < 0 - maximum - 1 - x) { return 4; }
-        }
+        if (this.canAdd(state, x) == false) { return 4; }
         state = state + x;
       }
     }
-    sql_put_acc(u64(slot + 1), u64(state));
+    sql_put_pair(u64(slot), u64(count + 1), u64(state));
     return 0;
   }
 
   accept(tree: List<Expr>, qs: List<Query>, q: int): int {
-    let pass = this.expr.passes(tree, qs, qs[q].filter);
-    if (pass <= 0) { return 0 - pass; }
-    if (qs[q].keys + qs[q].aggregates + qs[q].having == 0) {
-      return this.output(tree, qs, q);
+    let key = qs[q].rangeKey;
+    if (key >= 0) {
+      let value = int(sql_cell(u64(key)));
+      if (value < qs[q].input) { return 0; }
+      if (value > qs[q].upper) { return 0; }
+    } else {
+      let pass = this.expr.passes(tree, qs, qs[q].filter);
+      if (pass <= 0) { return 0 - pass; }
     }
-    let at = 0;
-    for (let k = qs[q].grouping; k != 0; k = tree[k].next) {
-      sql_key(u64(at), u64(tree[k].slot));
-      at = at + 1;
-    }
-    let error = int(sql_bucket());
-    if (error != 0) { return error; }
-    for (let n = qs[q].head; n != 0; n = tree[n].link) {
-      error = this.step(tree, qs, n);
+    if (qs[q].keys == 0) {
+      if (qs[q].aggregates + qs[q].having == 0) { return this.output(tree, qs, q); }
+    } else {
+      let at = 0;
+      for (let k = qs[q].grouping; k != 0; k = tree[k].next) {
+        sql_key(u64(at), u64(tree[k].slot));
+        at = at + 1;
+      }
+      let error = int(sql_bucket());
       if (error != 0) { return error; }
+    }
+    return this.accumulate(tree, qs, qs[q].head);
+  }
+
+  accumulate(tree: List<Expr>, qs: List<Query>, head: int): int {
+    for (let n = head; n != 0; ) {
+      let node = tree[n];
+      let error = this.step(tree, qs, node.op, node.source, node.left, node.slot);
+      if (error != 0) { return error; }
+      n = node.link;
+    }
+    return 0;
+  }
+
+  // Every row contributes to this one group. Detach zero-based COUNT(*)
+  // from the execution chain, preserving the order of all fallible steps.
+  // This query block runs once. HAVING and output use slots, never links.
+  scan(tree: List<Expr>, qs: List<Query>, head: int): int {
+    let counts = 0;
+    let first = 0;
+    let last = 0;
+    for (let n = head; n != 0; ) {
+      let next = tree[n].link;
+      let defer = false;
+      if (tree[n].op == 10) { defer = sql_acc(u64(tree[n].slot)) == u64(0); }
+      if (defer) {
+        tree[n].link = counts;
+        counts = n;
+      } else {
+        if (last == 0) { first = n; }
+        else { tree[last].link = n; }
+        last = n;
+      }
+      n = next;
+    }
+    if (last != 0) { tree[last].link = 0; }
+    // Binding fixed the first transition for the lifetime of this scan.
+    // Index zero is the parser's empty node when only COUNT(*) remains.
+    let node = tree[first];
+    let op = node.op;
+    let column = node.source;
+    let arg = node.left;
+    let slot = node.slot;
+    let rest = node.link;
+    // With just a direct SUM or AVG left, no expression can observe an
+    // intermediate state. Publish its pair only after a clean end of input.
+    if (first != 0) {
+      if (rest == 0) {
+        if (column >= 0) {
+          let sum = op == 12;
+          if (op == 15) { sum = true; }
+          if (sum) { return this.scanSum(tree, counts, column, slot); }
+        }
+      }
+    }
+    let rows = 0;
+    let status = 1;
+    for (; status == 1; ) {
+      if (rows % 256 == 0) {
+        status = int(sql_row());
+        if (status == 1) {
+          let poll = int(sql_poll_query());
+          if (poll != 0) { return poll; }
+          sql_capture(u64(0), u64(0));
+        }
+      } else { status = int(sql_scan_cells()); }
+      if (status == 1) {
+        if (first != 0) {
+          let error = this.step(tree, qs, op, column, arg, slot);
+          if (error != 0) { return error; }
+          if (rest != 0) {
+            error = this.accumulate(tree, qs, rest);
+            if (error != 0) { return error; }
+          }
+        }
+        // A single table has at most 2^32 distinct INTEGER primary keys.
+        if (rows == 9223372036854775807) { return 4; }
+        rows = rows + 1;
+      }
+    }
+    if (status != 0) { return status; }
+    return this.finishCounts(tree, counts, rows);
+  }
+
+  scanSum(tree: List<Expr>, counts: int, column: int, slot: int): int {
+    let count = int(sql_acc(u64(slot)));
+    let state = int(sql_acc(u64(slot + 1)));
+    let rows = 0;
+    // A poll starts at most 256 more INTEGER inputs. Even 256 copies
+    // of INT32_MIN can change the sum by at most 2^39 in that interval.
+    let status = int(sql_row());
+    for (; status == 1; ) {
+      let poll = int(sql_poll_query());
+      if (poll != 0) { return poll; }
+      // No other expression consumes the polling row in this scan.
+      let raw = int(sql_read(u64(column)));
+      let maximum = 9223372036854775807;
+      let margin = 549755813888;
+      let room = false;
+      if (rows <= maximum - 256) {
+        if (count <= maximum - 256) {
+          if (state >= 0 - maximum - 1 + margin) {
+            room = state <= maximum - margin;
+          }
+        }
+      }
+      if (room) {
+        // NULL is 2^32, twice the signed bias. Add all encodings on
+        // the same path, then subtract one extra bias per NULL. Both
+        // subtotal and correction are at most 256 * 2^32 = 2^40.
+        let subtotal = raw;
+        let missing = 0;
+        if (raw == 4294967296) { missing = 1; }
+        let used = 1;
+        let limit = 256;
+        for (; used < limit; ) {
+          raw = int(sql_scan_value(u64(column)));
+          if (raw > 4294967296) { limit = used; }
+          else {
+            subtotal = subtotal + raw;
+            if (raw == 4294967296) { missing = missing + 1; }
+            used = used + 1;
+          }
+        }
+        rows = rows + used;
+        count = count + (used - missing);
+        let delta = subtotal - (used + missing) * 2147483648;
+        state = state + delta;
+      } else {
+        // Near a limit keep count, addition and row checks in input order.
+        let remaining = 256;
+        for (; remaining > 0; ) {
+          if (raw < 4294967296) {
+            let value = raw - 2147483648;
+            if (count == maximum) { return 4; }
+            if (this.canAdd(state, value) == false) { return 4; }
+            state = state + value;
+            count = count + 1;
+          }
+          if (rows == maximum) { return 4; }
+          rows = rows + 1;
+          remaining = remaining - 1;
+          if (remaining > 0) {
+            raw = int(sql_scan_value(u64(column)));
+            if (raw > 4294967296) { remaining = 0; }
+          }
+        }
+      }
+      if (raw > 4294967296) { status = raw - 4294967297; }
+      else { status = int(sql_row()); }
+    }
+    if (status != 0) { return status; }
+    sql_put_pair(u64(slot), u64(count), u64(state));
+    return this.finishCounts(tree, counts, rows);
+  }
+
+  finishCounts(tree: List<Expr>, counts: int, rows: int): int {
+    for (let n = counts; n != 0; n = tree[n].link) {
+      sql_put_acc(u64(tree[n].slot), u64(rows));
     }
     return 0;
   }
 
   finish(tree: List<Expr>, qs: List<Query>, q: int): int {
     if (qs[q].keys + qs[q].aggregates + qs[q].having == 0) { return 0; }
-    if (qs[q].keys == 0) {
-      if (sql_bucket() != u64(0)) { return 3; }
-    }
     for (let i = 0; i < int(sql_groups()); i = i + 1) {
       if (i % 256 == 0) {
         let status = int(sql_poll_query());

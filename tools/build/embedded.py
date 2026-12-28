@@ -1,4 +1,5 @@
 """Build a standalone consumer of the embedded Naxus sources and C adapter."""
+import os
 from pathlib import Path
 import re
 import shutil
@@ -38,7 +39,7 @@ def guards(work):
     (work/"guards.h").write_text("\n".join(wrappers)+"\n")
 
 
-def build(sdk, app, output, faults=False, stops=False):
+def build(sdk, app, output, faults=False, stops=False, sql=False):
     sdk, app, output = sdk.resolve(), app.resolve(), output.resolve()
     with TemporaryDirectory(dir=output.parent) as stage:
         work = Path(stage)/"src"
@@ -47,10 +48,15 @@ def build(sdk, app, output, faults=False, stops=False):
         shutil.copytree(ROOT/"src/platform", work/"platform")
         shutil.copyfile(work/"engine/adapter/plain.nx", work/"engine/adapter/row-policy.nx")
         shutil.copytree(ROOT/"src/embedded", work/"embedded")
+        if sql:
+            shutil.copytree(ROOT/"src/sql", work/"sql")
+            shutil.copytree(ROOT/"src/embedded-sql", work/"embedded-sql")
+            shutil.copyfile(work/"sql/storage/embedded-store.nx", work/"sql/storage/store.nx")
         shutil.copytree(app, work/"src")
         guards(work)
+        name = "sql-app" if sql else "kv-app"
         (work/"naxus.toml").write_text(
-            'name = "kv-app"\nversion = "0.1.0"\ntype = "application"\ntarget = "native"\n')
+            f'name = "{name}"\nversion = "0.1.0"\ntype = "application"\ntarget = "native"\n')
         nx = sdk/"bin/naxus"
         flags = ["cc", "-std=c11", "-D_DARWIN_C_SOURCE", "-O2", "-Wall", "-Wextra",
                  "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
@@ -59,10 +65,22 @@ def build(sdk, app, output, faults=False, stops=False):
             flags.append("-DNX_EMBEDDED_STOP")
         if faults:
             flags.append("-DNX_EMBEDDED_TEST")
-        sp.run(flags+["-c", "embedded/engine.c", "-o", "engine.o"], cwd=work, check=True)
+        objects = ["engine.o"]
+        extra = []
+        if sql:
+            json = Path(os.environ.get("JSON_C_PREFIX", "/opt/homebrew/opt/json-c"))
+            flags += ["-I", json/"include"]
+            sp.run([nx, "compile", "embedded-sql/host/main.nx", "--entry", "host",
+                    "--di-stack", "-o", "tree.ll"], cwd=work, check=True)
+            sp.run(["cc", "-Wno-override-module", "-O2", "-c", "tree.ll", "-o", "tree.o"], cwd=work, check=True)
+            sp.run(flags+["-c", "embedded-sql/session.c", "-o", "session.o"], cwd=work, check=True)
+            objects += ["tree.o", "session.o"]
+            extra = ["--link", json/"lib/libjson-c.a"]
+        engine = "embedded-sql/tree.c" if sql else "embedded/engine.c"
+        sp.run(flags+["-c", engine, "-o", "engine.o"], cwd=work, check=True)
         # A new engine FFI entry must have a recovery wrapper. Reject
         # unexpected host effects even if the linker would discard them.
-        symbols = set(sp.check_output(["nm", "engine.o"], cwd=work, text=True).split())
+        symbols = set(sp.check_output(["nm", *objects], cwd=work, text=True).split())
         # The recovery point stays in each C frame. Its zero savemask
         # requires that the adapter leave signal handling to the host.
         forbidden = {"_sigaction", "_sigprocmask", "_pthread_sigmask", "_sigsetmask",
@@ -72,15 +90,16 @@ def build(sdk, app, output, faults=False, stops=False):
         missing = {s for s in symbols if s.startswith("_bk_") and "_raw"+s not in symbols}
         if missing or forbidden & symbols:
             raise ValueError((missing, forbidden & symbols))
-        sp.run(["ar", "rcs", "libnaxus-kv.a", "engine.o"], cwd=work, check=True)
+        library = "libnaxus-sql.a" if sql else "libnaxus-kv.a"
+        sp.run(["ar", "rcs", library, *objects], cwd=work, check=True)
         sp.run([nx, "check"], cwd=work, check=True)
         system = Path(sp.check_output(["xcrun", "--show-sdk-path"], text=True).strip())
-        links = ["--link", work/"libnaxus-kv.a", "--link", system/"usr/lib/libz.tbd"]
+        links = ["--link", work/library, "--link", system/"usr/lib/libz.tbd", *extra]
         if (app/"host.c").exists():
             sp.run(flags+["-c", "src/host.c", "-o", "host.o"], cwd=work, check=True)
             links += ["--link", work/"host.o"]
         sp.run([nx, "build", "--release", *links], cwd=work, check=True)
-        shutil.copy2(work/"out/release/kv-app", output)
+        shutil.copy2(work/"out/release"/name, output)
 
 
 if __name__ == "__main__":

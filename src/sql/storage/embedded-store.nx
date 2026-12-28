@@ -1,0 +1,7 @@
+// Selected in place of the server's child-process adapter.
+import { sql_launch } from '../io.nx';
+
+class Store {
+  constructor() {}
+  start(mode: int): int { return int(sql_launch(u64(mode))); }
+}

@@ -1,5 +1,5 @@
 import { Catalog } from '../catalog/catalog.nx';
-import { sql_name, sql_fields, sql_flags, sql_project, sql_range, sql_keyword, sql_version, sql_objects, sql_owner, sql_table_id, sql_kind, sql_position, sql_index_seek, sql_index_row, sql_read, sql_row } from '../io.nx';
+import { sql_name, sql_fields, sql_flags, sql_project, sql_range, sql_offset, sql_range_literals, sql_keyword, sql_version, sql_objects, sql_owner, sql_table_id, sql_kind, sql_position, sql_index_seek, sql_index_row, sql_read, sql_row } from '../io.nx';
 
 class Rows {
   constructor(private catalog: Catalog) {}
@@ -64,6 +64,7 @@ class Rows {
       let field = int(sql_name());
       if (field == 0) { return 1; }
       if (this.catalog.take(61) == false) { return 2; }
+      let literalAt = sql_offset();
       low = this.catalog.literal();
       if (low == -1) { return 1; }
       if (low == -2) { return 4; }
@@ -77,6 +78,8 @@ class Rows {
         filter.add(low);
         low = 0;
         high = 4294967295;
+      } else {
+        if (change) { sql_range_literals(literalAt, literalAt); }
       }
     }
     let error = 0;

@@ -1,0 +1,1 @@
+extern "C" function esql_page_rows(): u64;

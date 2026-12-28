@@ -28,7 +28,7 @@ def stopped(db, root, after, event):
     def reached():
         if after:
             _, worker = pids(peak)
-            assert any(p.read_bytes().startswith(b'NWR5') for p in (path/'wal.d').iterdir())
+            assert any(p.read_bytes().startswith(b'NWS6') for p in (path/'wal.d').iterdir())
             return peak, worker
         gate = wait_for(lambda: next(db.path.glob('.writer.*'),None))
         return gate, int(gate.suffix[1:])

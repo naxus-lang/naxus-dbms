@@ -36,12 +36,12 @@ def variant(edit, mask):
         }""")
         edit(group, "    memcpy(wire,group+group_at,length);",
              "    if (group!=wire-9) memcpy(wire,group+group_at,length);")
-        edit(group, "        memcpy(wire,group,length);",
-             "        memmove(wire,group,length);")
+        edit(group, "        if (group!=wire) memcpy(wire,group,length);",
+             "        if (group!=wire) memmove(wire,group,length);")
         edit(group, "    free(group);", "    if (group!=wire-9) free(group);")
-        edit(wal, "    if (mode == 6) {\n        memcpy(wire-RECORD,h,RECORD);",
-             """    if (mode == 6 || ((mode==TX_GROUP || mode==TX_APPEND) && group==wire-9)) {
-        memcpy(wire-RECORD,h,RECORD);""")
+        guard = "\n#if defined(NX_EMBEDDED) || defined(NX_SQL)"
+        edit(wal, "    if (mode == 6"+guard,
+             "    if (mode == 6 || ((mode==TX_GROUP || mode==TX_APPEND) && group==wire-9)"+guard)
     if mask & INLINE:
         # The explicit writer would join immediately. Share the cut itself,
         # retaining the worker for elastic writes and recovery.

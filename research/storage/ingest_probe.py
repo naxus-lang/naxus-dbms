@@ -16,7 +16,9 @@ from benchmarks.workloads.managed_native import native_trial
 from tools.profiling.io_watch import Watch
 from tools.reporting.report_managed import validate, costs, stats
 
-OUT = ROOT/"out/ingest"
+from research.storage import trial_output
+
+OUT = trial_output(ROOT, "ingest")
 PARTS = ("setup","open","stat","copy","close")
 
 

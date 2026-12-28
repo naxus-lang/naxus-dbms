@@ -60,15 +60,15 @@ void write_sizes(Word,Word,Word,Word);''')
         edit(trans/"sync-order.h", line, line+"\n    count_sync();")
         line = "U kv_commit(U id) {"
         edit(src/"embedded/transaction.h", line, line+"\n    write_mark(0);")
-        edit(io, "if (HEAD_SYNC(h) || close(h)) return 7;",
-             "write_mark(11); if (HEAD_SYNC(h)) return 7; write_mark(12); if (close(h)) return 7;")
         slots = trans/"kv-head.h"
         edit(slots, "    U stride=KV_PAGE;",
              "    write_sizes(0,0,HEAD+bytes+2*PAIR_TAG,0); U stride=KV_PAGE;")
         line = "    int h=call.maintaining ? resident_head() : open_kv_head();"
         edit(slots, line, "    write_sizes(0,0,PAIR_TAG,0); write_mark(7);" + line + " write_mark(9);")
-        edit(slots, "    if (HEAD_SYNC(h)) return 7;",
-             "    write_mark(11); if (HEAD_SYNC(h)) return 7; write_mark(12);")
+        # Both publication paths have a separate close or descriptor handoff.
+        for file in (io, slots):
+            edit(file, "    if (HEAD_SYNC(h)) return 7;",
+                 "    write_mark(11); if (HEAD_SYNC(h)) return 7; write_mark(12);")
         edit(slots, "    kv_head.side=side;", "    write_mark(13); kv_head.side=side;")
         cut = src/"embedded/checkpoint.h"
         edit(cut, "if (ftruncate(g->fd,0) || syncfd(g->fd) || fstat(g->fd,&r->log[i])) fail(7);",

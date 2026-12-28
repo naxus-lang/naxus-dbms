@@ -54,7 +54,9 @@ static int may_defer(U op, U staged, U folded, U logged) {
 static int elastic;
 static U arena_limit;
 static atomic_int worker_done;
+#if !defined(NX_EMBEDDED) && !defined(NX_SQL)
 static pthread_t worker;
+#endif
 static struct {
     U gate, fsync_ns;
     U setup, opening, stat, copying, closing;
@@ -116,10 +118,19 @@ static U write_at(int fd, const unsigned char *p, U n, U at) {
 #include "src/engine/delete/io.h"
 #include "src/engine/wal/wal-reserve.h"
 
+#ifdef NX_SQL
+// A group owns its COPY bytes until finish_group. Only the byte reader
+// borrows a slice. The WAL always sees the original frame, headers included.
+static const unsigned char *operation_input;
+#endif
 static ssize_t wal_input(unsigned char *p) {
     U n = length-consumed;
     if (n > CHUNK) n = CHUNK;
-    memcpy(p,wire+consumed,n);
+    const unsigned char *source=wire;
+#ifdef NX_SQL
+    if (operation_input) source=operation_input;
+#endif
+    memcpy(p,source+consumed,n);
     consumed += n;
     return n;
 }
@@ -180,6 +191,10 @@ static Generation *other(Generation *g) {
     return g == generations ? generations+1 : generations;
 }
 
+#ifdef NX_SQL
+static void sql_batch_written(Generation *g);
+#endif
+
 // Only this worker publishes a head. No foreground code touches publish's
 // scratch state or the frozen log descriptor until pthread_join returns.
 static void *write_cut(void *arg) {
@@ -209,6 +224,9 @@ static void *write_cut(void *arg) {
         }
         if (g->prepare_insert) prep = prepare_insert_sync(store);
     }
+#ifdef NX_SQL
+    sql_batch_written(g);
+#endif
     U written = wal_clock();
     boundary("wal-written");
     if (syncfd(store)) _exit(7);
@@ -236,7 +254,7 @@ static void *write_cut(void *arg) {
 static void join_cut(void) {
     if (!frozen) return;
     U t = wal_clock();
-#ifndef NX_EMBEDDED
+#if !defined(NX_EMBEDDED) && !defined(NX_SQL)
     if (pthread_join(worker,NULL)) exit(7);
 #endif
     times.join += wal_clock()-t;
@@ -251,12 +269,16 @@ static void checkpoint(void) {
     // A branch seals before WAL admission to charge the exact peak.
     if (!active->manifest) seal_generation(active);
     active->prepare_insert = sync_policy>=2 && mode==6;
+#ifdef NX_SQL
+    if (active->insert_only && sync_policy>=2) active->prepare_insert=1;
+#endif
     frozen = active;
     active = other(frozen);
     if (active->length || active->log_bytes) exit(2);
     active->base = position();
     atomic_store(&worker_done,0);
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
+    // Once selected, finish this entire checkpoint under the publication lock.
     write_cut(frozen);
 #else
     if (pthread_create(&worker,NULL,write_cut,frozen)) exit(7);
@@ -299,6 +321,22 @@ static U open_log(Generation *g, int d, const char *name) {
 }
 
 #include "src/engine/snapshot/session.h"
+#ifndef NX_EMBEDDED
+static int buffer_session_output(void) {
+    size_t bytes=sizeof output;
+#ifdef NX_SQL
+    // Let the session consume complete blocks while the reader scans on.
+    // Writers, explicit transactions and isolated sessions keep the full buffer.
+    _Static_assert(sizeof output==VIEW_BATCH_BYTES,"view error boundary");
+    size_t block=session==TX_VIEW ? sql_view_buffer() : 0;
+    if (block && block<bytes) bytes=block;
+#endif
+    return setvbuf(stdout,(char *)output,_IOFBF,bytes);
+}
+#endif
+#ifdef NX_SQL
+#include "src/engine/snapshot/sql-latest.h"
+#endif
 #include "src/engine/compare/value.h"
 
 // Validate the one explicit transaction *before* truncating the data file.
@@ -317,7 +355,7 @@ static void check_pair_log(Generation *g) {
     if (unpack(h+36,4)!=crc32(0,wire,(uInt)n)) exit(2);
 }
 
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
 static void check_epochs(Generation *first);
 #endif
 U bk_wal_open(U reuse) {
@@ -343,8 +381,13 @@ U bk_wal_open(U reuse) {
     replay_start = wal_clock();
     dir = open(".",O_RDONLY|O_DIRECTORY);
     if (dir < 0) return 7;
+#ifdef NX_SQL
+    if (session==TX_VIEW && read_latest_sql()) return 0;
+#endif
     if (flock(dir,LOCK_EX|LOCK_NB)) return errno == EWOULDBLOCK ? 9 : 7;
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED_SQL)
+    kv_head.enabled=0;
+#elif defined(NX_EMBEDDED)
     kv_head.enabled=1;
 #elif !defined(NX_SQL)
     kv_head.enabled=(session==TX_VIEW && channel<0);
@@ -395,8 +438,18 @@ U bk_wal_open(U reuse) {
     }
     active = a <= b ? generations : generations+1;
     int trim_suffix=1;
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
     check_epochs(active);
+#endif
+#if defined(NX_EMBEDDED_SQL) || defined(NX_SQL)
+    // Even a same-size truncate changes mtime and invalidates other SQL
+    // sessions' pinned or parked views. Still trim abandoned appends.
+    struct stat current_nodes;
+    if (fstat(store,&current_nodes)) return 7;
+    if ((U)current_nodes.st_size<file_offset(size)) return 2;
+    trim_suffix=(U)current_nodes.st_size>file_offset(size);
+#endif
+#ifdef NX_EMBEDDED
     // A complete slot may still only be in the OS cache. Make the selected
     // root durable before dropping redo, even if no replay is necessary.
     if (kv_head.stride && (active->log_bytes || other(active)->log_bytes)) {
@@ -419,7 +472,7 @@ U bk_wal_open(U reuse) {
     parallel_points = 0;
     session = TX_APPLY; // also checkpoint standalone NWR5 redo before a group
 #else
-    if (setvbuf(stdout,(char *)output,_IOFBF,CHUNK)) return 7;
+    if (buffer_session_output()) return 7;
 #endif
     recovering = wal_enabled = 1;
     return 0;
@@ -438,10 +491,14 @@ static void log_edit(U delta_crc);
 
 static void log_edit(U delta_crc) {
     unsigned char h[RECORD] = {0};
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) && !defined(NX_EMBEDDED_SQL)
     // A single group remains interoperable with NWR5 readers. Continuations
     // require replay in the same allocation epoch. Old readers reject them.
     memcpy(h,active->log_bytes ? "NXK6" : record_type(),4);
+#elif defined(NX_EMBEDDED_SQL)
+    memcpy(h,"NWE6",4);
+#elif defined(NX_SQL)
+    memcpy(h,branch_peer<0 && (mode==TX_GROUP || mode==TX_APPEND) ? "NWS6" : record_type(),4);
 #else
     memcpy(h,record_type(),4);
 #endif
@@ -468,8 +525,10 @@ static void log_edit(U delta_crc) {
         boundary("wal-half");
     }
 #endif
+    // SQL and embedded transactions both own the reserved frame prefix.
+    // Preserve the fault-injection boundary above and the sync below.
     if (mode == 6
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
         || mode == TX_GROUP || mode == TX_APPEND
 #endif
     ) {
@@ -541,7 +600,37 @@ static U wal_end(U rows, U height) {
         return different || compared!=expected_bytes ? 10 : 0;
     }
 #ifndef NX_EMBEDDED
-    else if (fflush(stdout)) return 7;
+    else {
+#ifdef NX_SQL
+        // No queued or stdio output belongs to this complete point.
+        if (point_output) {
+            if (session!=TX_VIEW || mode!=4 || rows>1 || final_read || follow_interval) return 2;
+            point_output=NULL;
+            (void)sql_point_publish(point_used);
+            return 0;
+        }
+        // A single match has a second COPY reply. Keep the first one in
+        // order in stdout and flush both with the final release marker.
+        if (follow_interval) {
+            if (session!=TX_VIEW || mode!=4 || final_read) return 2;
+            if (continue_point(rows)) return 0;
+        }
+        if (final_read) {
+            if (session!=TX_VIEW || mode!=4) return 2;
+            if ((final_read==VIEW_LAST_POINT || final_read==VIEW_CHAIN) && rows>1) return 2;
+            if (final_read==VIEW_LAST_INDEX_ROW && rows!=1) return 2;
+            sql_end_read();
+            final_read=0;
+            parked_after_reply=1;
+        }
+#endif
+        if (fflush(stdout)) return 7;
+#ifdef NX_SQL
+        // SQL engines redirect stderr to /dev/null. The COPY stream and
+        // release marker are complete. No client consumes a WAL timing line.
+        if (session==TX_VIEW && mode==4) return 0;
+#endif
+    }
 #endif
     U stop = wal_clock(), cpu = wal_cpu()-times.cpu;
     struct rusage_info_v2 io;
@@ -629,19 +718,27 @@ U bk_wal_next(void) {
 #else
         unsigned char cmd;
         if (session && !session_done) {
-            times.start = wal_clock();
-            times.cpu = wal_cpu();
+#ifdef NX_SQL
+            if (session!=TX_VIEW)
+#endif
+            {
+                times.start = wal_clock();
+                times.cpu = wal_cpu();
+            }
             if (session_next()) return mode;
         }
         ssize_t k = session ? 0 : read(STDIN_FILENO,&cmd,1);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0) exit(7);
+#ifdef NX_SQL
+        if (!k && session==TX_VIEW) sql_writer_drain();
+#endif
         if (!k) {
             join_cut();
             if (pair_fd>=0 && close(pair_fd)) exit(7);
             if (close(store) || close(dir)) exit(7);
             for (int i=0; i<2; ++i) {
-                if (close(generations[i].fd)) exit(7);
+                if (generations[i].fd>=0 && close(generations[i].fd)) exit(7);
                 free(generations[i].bytes);
                 free(generations[i].spans);
             }
