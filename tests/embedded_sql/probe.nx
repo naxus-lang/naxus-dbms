@@ -1,0 +1,10 @@
+extern "C" function probe_start(): void;
+extern "C" function probe_check(): void;
+extern "C" function probe_done(): void;
+extern "C" function probe_fault(kind: u64): u64;
+extern "C" function probe_lock(): void;
+extern "C" function probe_unlock(): void;
+extern "C" function probe_pages(): void;
+extern "C" function probe_hold(): void;
+extern "C" function probe_trial(id: u64, kind: u64): void;
+extern "C" function probe_trial_done(): void;

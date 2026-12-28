@@ -1,0 +1,4 @@
+struct SqlParameter {
+  value: int;
+  isNull: boolean;
+}

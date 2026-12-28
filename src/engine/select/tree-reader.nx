@@ -1,35 +1,58 @@
 import { RowPolicy } from '../adapter/row-policy.nx';
 import { Buffers } from '../storage/buffers.nx';
-import { bk_reuse, bk_read, bk_size, bk_point, bk_out, bk_end, bk_take } from '../../platform/common/io-ffi.nx';
+import { TreeFooter } from './tree-footer.nx';
+import { TreeRecord } from './tree-record.nx';
+import { bk_reuse, bk_read, bk_read_output, bk_leaf_find, bk_leaf_load, bk_leaf_save, bk_size, bk_point, bk_out, bk_end, bk_take } from '../../platform/common/io-ffi.nx';
 
 class TreeReader {
   constructor(private policy: RowPolicy, private buf: Buffers) {}
 
-  // Each slot points to one COPY tuple (leaf) or a minimum key + extent (branch).
   record(s: int, end: int, at: int, n: int): int {
-    let p = this.buf.get(s, end + at * 4, 4);
-    if (p < 16) { return -1; }
+    let entry = this.checkedRecord(s, end, at, n);
+    return entry.keyOffset;
+  }
+
+  // Each slot points to one COPY tuple (leaf) or a minimum key + extent (branch).
+  checkedRecord(s: int, end: int, at: int, n: int): TreeRecord {
+    let invalid = new TreeRecord { keyOffset: -1, keySize: 0, valueSize: 0 };
+    let slot = end + at * 4;
+    let p = 0;
     let limit = end;
-    if (at + 1 < n) { limit = this.buf.get(s, end + at * 4 + 4, 4); }
-    if (limit > end) { return -1; }
-    if (limit - p < 11) { return -1; }
-    let key = p;
-    if (s == 3) {
-      if (this.buf.get(s, p, 2) != 2) { return -1; }
-      key = p + 2;
-    }
-    let size = this.buf.get(s, key, 4);
-    if (size < 1) { return -1; }
-    if (size > 256) { return -1; }
-    if (s == 3) {
-      if (limit - p < size + 10) { return -1; }
-      let value = this.buf.get(s, p + 6 + size, 4);
-      if (value > 65536) { return -1; }
-      if (limit - p != 10 + size + value) { return -1; }
+    if (at + 1 < n) {
+      let pair = u64(this.buf.get(s, slot, 8));
+      p = int(pair >> 32);
+      limit = int(u32(pair));
     } else {
-      if (limit - p != 16 + size) { return -1; }
+      // The final slot is followed by the checksum, not another offset.
+      p = this.buf.get(s, slot, 4);
     }
-    return key;
+    if (p < 16) { return invalid; }
+    if (limit > end) { return invalid; }
+    if (limit - p < 11) { return invalid; }
+    let key = p;
+    let size = 0;
+    if (s == 3) {
+      // At least 11 bytes remain. Decode the two-byte field count and
+      // four-byte key length together, ignoring the low two bytes.
+      let header = u64(this.buf.get(s, p, 8));
+      if (int(header >> 48) != 2) { return invalid; }
+      size = int(u32(header >> 16));
+      key = p + 2;
+    } else {
+      size = this.buf.get(s, key, 4);
+    }
+    if (size < 1) { return invalid; }
+    if (size > 256) { return invalid; }
+    let value = 0;
+    if (s == 3) {
+      if (limit - p < size + 10) { return invalid; }
+      value = this.buf.get(s, p + 6 + size, 4);
+      if (value > 65536) { return invalid; }
+      if (limit - p != 10 + size + value) { return invalid; }
+    } else {
+      if (limit - p != 16 + size) { return invalid; }
+    }
+    return new TreeRecord { keyOffset: key, keySize: size, valueSize: value };
   }
 
   // Last separator <= lower bound in branches, first key >= it in leaves.
@@ -38,10 +61,9 @@ class TreeReader {
     let hi = n;
     for (; lo < hi; ) {
       let mid = (lo + hi) / 2;
-      let key = this.record(s, end, mid, n);
-      if (key < 0) { return -1; }
-      let size = this.buf.get(s, key, 4);
-      let cmp = this.buf.compare(s, key + 4, size, 0, 6, loSize);
+      let entry = this.checkedRecord(s, end, mid, n);
+      if (entry.keyOffset < 0) { return -1; }
+      let cmp = this.buf.compare(s, entry.keyOffset + 4, entry.keySize, 0, 6, loSize);
       if (cmp == 0) { return mid; }
       if (cmp < 0) { lo = mid + 1; } else { hi = mid; }
     }
@@ -55,10 +77,12 @@ class TreeReader {
     if (bytes < 20) { return -1; }
     if (bytes > 65826) { return -1; }
     if (int(bk_read(u64(s), u64(pos), u64(bytes))) != 1) { return -1; }
-    if (this.buf.get(s, 0, 4) != 1314410545) { return -1; }
-    if (this.buf.get(s, 4, 4) != level) { return -1; }
-    let n = this.buf.get(s, 8, 4);
-    let end = this.buf.get(s, 12, 4);
+    let tag = u64(this.buf.get(s, 0, 8));
+    if (int(tag >> 32) != 1314410545) { return -1; }
+    if (int(u32(tag)) != level) { return -1; }
+    let bounds = u64(this.buf.get(s, 8, 8));
+    let n = int(bounds >> 32);
+    let end = int(u32(bounds));
     if (n > 128) { return -1; }
     if (end < 16) { return -1; }
     if (end + 4 * n + 4 != bytes) { return -1; }
@@ -74,58 +98,164 @@ class TreeReader {
     }
     if (this.buf.get(s, end, 4) != 16) { return -1; }
     if (parentKey != 0) {
-      let first = this.record(s, end, 0, n);
-      if (first < 0) { return -1; }
-      let length = this.buf.get(s, first, 4);
+      let first = this.checkedRecord(s, end, 0, n);
+      if (first.keyOffset < 0) { return -1; }
+      let length = first.keySize;
       if (this.buf.get(s + 1, parentKey, 4) != length) { return -1; }
-      if (this.buf.compare(s, first + 4, length, s + 1, parentKey + 4, length) != 0) { return -1; }
+      if (this.buf.compare(s, first.keyOffset + 4, length, s + 1, parentKey + 4, length) != 0) { return -1; }
     }
     return n;
   }
 
+  flushLeaf(pending: int, count: int, lastKey: int, lastSize: int): int {
+    // Slot 3 will be reused. Carry the final length prefix and key together.
+    // Branches and empty visits leave the last visited leaf's key intact.
+    if (lastKey >= 0) { this.buf.move(1, 0, 3, lastKey, 4 + lastSize); }
+    if (pending > 0) { bk_out(u64(37), u64(0), u64(pending)); }
+    return count;
+  }
+
+  // A nonzero parent key requests a complete leaf: node matched the
+  // first key to that separator, which must also meet the lower bound.
+  // Otherwise start already located the first slot on the current page.
+  // For a partial final leaf the upper bound must also precede the
+  // first excluded key. Never probe its detached value.
+  savedLeaf(pos: int, bytes: int, end: int, n: int, begin: int, lower: int, upper: int, parentKey: int): int {
+    let firstSize = 0;
+    if (parentKey != 0) {
+      // A lower bound after the first key excludes a whole-page hit.
+      // Do not probe slot zero before locating the actual first slot.
+      if (begin != 0) { return 0; }
+      firstSize = this.buf.get(4, parentKey, 4);
+      if (this.buf.compare(4, parentKey + 4, firstSize, 0, 6, lower) < 0) { return 0; }
+    }
+    let handle = bk_leaf_find(u64(pos), u64(bytes), u64(begin));
+    if (handle == u64(0)) { return 0; }
+    let stop = int(handle >> 32);
+    if (stop == 0) { stop = n; }
+    else {
+      if (parentKey != 0) { return 0; }
+      if (begin != 0) { return 0; }
+      if (stop >= n) { return 0; }
+      let next = this.checkedRecord(3, end, stop, n);
+      if (next.keyOffset < 0) { return 0; }
+      if (this.buf.compare(3, next.keyOffset + 4, next.keySize, 0, 10 + lower, upper) <= 0) { return 0; }
+    }
+    let last = this.checkedRecord(3, end, stop - 1, n);
+    if (last.keyOffset < 0) { return 0; }
+    if (this.buf.compare(3, last.keyOffset + 4, last.keySize, 0, 10 + lower, upper) > 0) { return 0; }
+    let prior = this.buf.get(1, 0, 4);
+    if (prior > 0) {
+      if (parentKey != 0) {
+        if (this.buf.compare(1, 4, prior, 4, parentKey + 4, firstSize) >= 0) { return -1; }
+      } else {
+        let first = this.checkedRecord(3, end, begin, n);
+        if (first.keyOffset < 0) { return -1; }
+        if (this.buf.compare(1, 4, prior, 3, first.keyOffset + 4, first.keySize) >= 0) { return -1; }
+      }
+    }
+    let length = int(bk_leaf_load(handle, u64(pos), u64(bytes), u64(begin)));
+    if (length <= 0) { return length; }
+    return this.flushLeaf(length, stop - begin, last.keyOffset, last.keySize);
+  }
+
   // Format 3 can reuse earlier holes. Reuse one buffer per depth.
-  walk(level: int, pos: int, bytes: int, parentKey: int, lower: int, upper: int, stats: List<int>): int {
+  walk(level: int, pos: int, bytes: int, parentKey: int, lower: int, upper: int, stats: List<int>, remaining: int, bufferRows: boolean, point: boolean): int {
     let s = level + 3;
     let n = this.node(level, pos, bytes, parentKey);
     if (n < 0) { return -1; }
     stats[0] = stats[0] + 1;
     if (level == 0) { stats[1] = stats[1] + 1; }
     if (n == 0) { return 0; }
-    let end = this.buf.get(s, 12, 4);
+    // node verified end + 4*n + 4 == bytes before accepting this page.
+    let end = bytes - 4 * n - 4;
+    let count = 0;
+    let pending = 0;
+    let lastKey = -1;
+    let lastSize = 0;
+    let splitValues = false;
+    let cacheRun = false;
+    if (level == 0) {
+      splitValues = this.buf.split();
+      if (splitValues) {
+        if (lower > 0) {
+          if (stats[2] < 0) {
+            cacheRun = point == false;
+          }
+        }
+      }
+    }
+    if (stats[3] == 1) { cacheRun = false; }
+    if (remaining >= 0) { cacheRun = false; }
+    if (bufferRows == false) { cacheRun = false; }
+    if (cacheRun) {
+      if (parentKey != 0) {
+        let full = this.savedLeaf(pos, bytes, end, n, 0, lower, upper, parentKey);
+        if (full != 0) { return full; }
+      }
+    }
     let begin = 0;
     if (lower > 0) {
       begin = this.start(s, end, n, lower);
       if (begin < 0) { return -1; }
     }
-    let count = 0;
     let directory = stats[3] == 1;
     if (directory) {
       begin = this.policy.firstPublic(s, level, n, begin);
       if (begin < 0) { return -1; }
     }
+    if (begin >= n) { cacheRun = false; }
+    if (cacheRun) {
+      let found = this.savedLeaf(pos, bytes, end, n, begin, lower, upper, 0);
+      if (found != 0) { return found; }
+    }
+    // Only uncached records use offsets. Slot 2 is fixed across the
+    // subtree, so every child of this branch shares the same bound.
+    let extentLimit = this.buf.limit(pos);
     for (let j = begin; j < n; j = j + 1) {
+      // A negative budget means the original unbounded scan.
+      if (count == remaining) { return this.flushLeaf(pending, count, lastKey, lastSize); }
       let i = j;
       if (directory) {
         i = this.policy.publicSlot(s, level, n, j);
         if (i < 0) { return -1; }
-        if (i == n) { return count; }
+        if (i == n) { return this.flushLeaf(pending, count, lastKey, lastSize); }
       }
-      let key = this.record(s, end, i, n);
+      let entry = this.checkedRecord(s, end, i, n);
+      let key = entry.keyOffset;
       if (key < 0) { return -1; }
-      let len = this.buf.get(s, key, 4);
+      let len = entry.keySize;
       if (upper > 0) {
-        if (this.buf.compare(s, key + 4, len, 0, 10 + lower, upper) > 0) { return count; }
+        if (this.buf.compare(s, key + 4, len, 0, 10 + lower, upper) > 0) {
+          if (cacheRun) {
+            if (begin == 0) {
+              if (count == j) { bk_leaf_save(u64(pos), u64(bytes), u64(0), u64(j), u64(pending)); }
+            }
+          }
+          return this.flushLeaf(pending, count, lastKey, lastSize);
+        }
       }
       if (level == 0) {
-        if (this.buf.ascending(s, key + 4, len) == false) { return -1; }
-        let value = this.buf.get(s, key + 4 + len, 4);
-        if (this.buf.split()) {
+        // The leaf stays immutable during the walk. A public directory may
+        // skip slots, so compare with the last visited record, even if filtered.
+        if (lastKey < 0) {
+          let prior = this.buf.get(1, 0, 4);
+          if (prior > 0) {
+            if (this.buf.compare(1, 4, prior, s, key + 4, len) >= 0) { return -1; }
+          }
+        } else {
+          if (this.buf.compare(s, lastKey + 4, lastSize, s, key + 4, len) >= 0) { return -1; }
+        }
+        lastKey = key;
+        lastSize = len;
+        let value = entry.valueSize;
+        if (splitValues) {
           if (value != 12) { return -1; }
           let offset = this.buf.get(s, key + 8 + len, 8);
           let size = this.buf.referenceSize(s, key + 16 + len);
           if (size > 65536) { return -1; }
           if (offset < 0) { return -1; }
-          if (offset > this.buf.limit(pos) - size - 4) { return -1; }
+          if (offset > extentLimit - size - 4) { return -1; }
           let queued = 0;
           if (stats[2] >= 0) {
             let fetch = true;
@@ -141,18 +271,36 @@ class TreeReader {
             }
             queued = 1;
           } else {
-            if (lower > 0) {
-              if (this.buf.compare(0, 6, lower, 0, 10 + lower, upper) == 0) {
-                queued = int(bk_point(u64(s), u64(key - 2), u64(len + 6), u64(offset), u64(size)));
-              }
+            if (point) {
+              queued = int(bk_point(u64(s), u64(key - 2), u64(len + 6), u64(offset), u64(size)));
             }
           }
           if (queued == 0) {
-            if (int(bk_read(u64(36), u64(offset), u64(size + 4))) != 1) { return -1; }
-            bk_out(u64(s), u64(key - 2), u64(len + 6));
-            this.buf.put(2, 104, 4, size);
-            bk_out(u64(2), u64(104), u64(4));
-            bk_out(u64(36), u64(0), u64(size));
+            let bytesNeeded = len + 10 + size;
+            // Exclude the trailing checksum from pending. The next tuple
+            // may overwrite it only after this value passes verification.
+            let direct = false;
+            if (bufferRows) { direct = pending + bytesNeeded + 4 <= 131072; }
+            if (direct) {
+              if (int(bk_read_output(u64(offset), u64(size + 4), u64(pending + len + 10))) != 1) { return -1; }
+            } else {
+              // Verify before flushing earlier rows even if only the CRC
+              // would exceed the slot. Preserve rowwise error ordering.
+              if (int(bk_read(u64(36), u64(offset), u64(size + 4))) != 1) { return -1; }
+              if (pending + bytesNeeded > 131072) {
+                cacheRun = false;
+                bk_out(u64(37), u64(0), u64(pending));
+                pending = 0;
+              }
+              this.buf.move(37, pending + len + 10, 36, 0, size);
+            }
+            this.buf.move(37, pending, s, key - 2, len + 6);
+            this.buf.put(37, pending + len + 6, 4, size);
+            pending = pending + bytesNeeded;
+            if (bufferRows == false) {
+              bk_out(u64(37), u64(0), u64(pending));
+              pending = 0;
+            }
           }
         } else {
           bk_out(u64(s), u64(key - 2), u64(10 + len + value));
@@ -162,34 +310,44 @@ class TreeReader {
         let child = this.buf.get(s, key + 4 + len, 8);
         let size = this.buf.referenceSize(s, key + 12 + len);
         if (child < 0) { return -1; }
-        if (child > this.buf.limit(pos) - size) { return -1; }
+        if (child > extentLimit - size) { return -1; }
         let visit = true;
         if (directory) {
           visit = this.policy.accepts(this.buf.get(s, key + 13 + len, 1));
         }
         if (visit) {
-          let rows = this.walk(level - 1, child, size, key, lower, upper, stats);
+          let rows = this.walk(level - 1, child, size, key, lower, upper, stats, remaining - count, bufferRows, point);
           if (rows < 0) { return -1; }
           count = count + rows;
         }
       }
     }
-    return count;
+    // A zero stop marks a run through the last slot of this leaf.
+    if (cacheRun) {
+      if (count == n - begin) { bk_leaf_save(u64(pos), u64(bytes), u64(begin), u64(0), u64(pending)); }
+    }
+    return this.flushLeaf(pending, count, lastKey, lastSize);
   }
 
   footer(): int {
+    let root = this.checkedFooter();
+    return root.level;
+  }
+
+  checkedFooter(): TreeFooter {
+    let invalid = new TreeFooter { level: -1, bytes: 0, pos: 0, expected: 0, leaves: 0, blocks: 0 };
     let footer = int(bk_size()) - 52;
-    if (footer < 20) { return -1; }
-    if (int(bk_read(u64(2), u64(footer), u64(52))) != 1) { return -1; }
-    if (this.buf.get(2, 0, 4) != 1314406961) { return -1; }
+    if (footer < 20) { return invalid; }
+    if (int(bk_read(u64(2), u64(footer), u64(52))) != 1) { return invalid; }
+    if (this.buf.get(2, 0, 4) != 1314406961) { return invalid; }
     let version = this.buf.get(2, 4, 4);
-    if (version < 1) { return -1; }
-    if (version > 3) { return -1; }
+    if (version < 1) { return invalid; }
+    if (version > 3) { return invalid; }
     if (version == 3) {
-      if (int(bk_reuse()) != 1) { return -1; }
+      if (int(bk_reuse()) != 1) { return invalid; }
       this.buf.put(2, 112, 8, footer);
     } else {
-      if (int(bk_reuse()) != 0) { return -1; }
+      if (int(bk_reuse()) != 0) { return invalid; }
     }
     this.buf.put(2, 100, 4, version);
     let level = this.buf.get(2, 8, 4);
@@ -198,19 +356,20 @@ class TreeReader {
     let expected = this.buf.get(2, 24, 8);
     let leaves = this.buf.get(2, 32, 8);
     let blocks = this.buf.get(2, 40, 8);
-    if (level >= 16) { return -1; }
-    if (pos < 0) { return -1; }
+    if (level >= 16) { return invalid; }
+    if (pos < 0) { return invalid; }
     if (version == 3) {
-      if (pos > footer - this.buf.extent(bytes)) { return -1; }
+      if (pos > footer - this.buf.extent(bytes)) { return invalid; }
     } else {
-      if (pos != footer - bytes) { return -1; }
+      if (pos != footer - bytes) { return invalid; }
     }
-    if (expected < 0) { return -1; }
-    if (leaves < 1) { return -1; }
-    if (blocks < leaves) { return -1; }
-    if (blocks > footer / 20) { return -1; }
-    if (expected > leaves * 128) { return -1; }
-    return level;
+    if (expected < 0) { return invalid; }
+    if (leaves < 1) { return invalid; }
+    if (blocks < leaves) { return invalid; }
+    if (blocks > footer / 20) { return invalid; }
+    if (expected > leaves * 128) { return invalid; }
+    return new TreeFooter { level: level, bytes: bytes, pos: pos, expected: expected,
+                            leaves: leaves, blocks: blocks };
   }
 
   // Reopen the path to the greatest key. A branch retains all but
@@ -259,14 +418,17 @@ class TreeReader {
     return rows;
   }
 
-  read(mode: int): double {
-    if (this.footer() < 0) { return 2.0; }
-    let level = this.buf.get(2, 8, 4);
-    let bytes = this.buf.get(2, 12, 4);
-    let pos = this.buf.get(2, 16, 8);
-    let expected = this.buf.get(2, 24, 8);
-    let leaves = this.buf.get(2, 32, 8);
-    let blocks = this.buf.get(2, 40, 8);
+  read(mode: int): double { return this.readPage(mode, -1, true); }
+
+  readPage(mode: int, limit: int, bufferRows: boolean): double {
+    let root = this.checkedFooter();
+    if (root.level < 0) { return 2.0; }
+    let level = root.level;
+    let bytes = root.bytes;
+    let pos = root.pos;
+    let expected = root.expected;
+    let leaves = root.leaves;
+    let blocks = root.blocks;
     let stats = new List<int> {};
     stats.add(0);
     stats.add(0);
@@ -292,7 +454,7 @@ class TreeReader {
     } else { this.buf.emitHeader(); }
     let total = 0;
     if (width > 0) {
-      total = this.walk(level, pos, bytes, 0, width, width, stats);
+      total = this.walk(level, pos, bytes, 0, width, width, stats, -1, bufferRows, false);
       if (total < 0) { return 2.0; }
     }
     if (mode == 4) {
@@ -303,9 +465,10 @@ class TreeReader {
         let upper = frame - 10 - lower;
         if (upper < 1) { return 2.0; }
         if (upper > 256) { return 2.0; }
-        if (this.buf.compare(0, 6, lower, 0, 10 + lower, upper) > 0) { return 2.0; }
+        let order = this.buf.compare(0, 6, lower, 0, 10 + lower, upper);
+        if (order > 0) { return 2.0; }
         this.buf.put(1, 0, 4, 0);
-        let found = this.walk(level, pos, bytes, 0, lower, upper, stats);
+        let found = this.walk(level, pos, bytes, 0, lower, upper, stats, limit, bufferRows, order == 0);
         if (found < 0) { return 2.0; }
         total = total + found;
         bk_take(u64(frame));
@@ -315,7 +478,7 @@ class TreeReader {
     }
     if (mode != 4) {
       if (width == 0) {
-        total = this.walk(level, pos, bytes, 0, 0, 0, stats);
+        total = this.walk(level, pos, bytes, 0, 0, 0, stats, -1, bufferRows, false);
         if (total != expected) { return 2.0; }
         if (stats[0] != blocks) { return 2.0; }
         if (stats[1] != leaves) { return 2.0; }

@@ -129,9 +129,36 @@ static int valid_preview(Json *r, char *text, int single, int diff) {
     return client_tx==IDLE && actual==commits && !next_statement(&s,single,SCRIPT_COUNT) && at_end(&s);
 }
 
+enum { PREVIEW_IO_MS=PREVIEW_MS+10000 };
+
+// A blocking read of a truncated Unix socket frame can remain asleep
+// after the peer shuts down its write half. Recheck the same socket even
+// without a wakeup. Only progress restarts the existing idle timeout.
+static int read_preview_part(void *buf,size_t n) {
+    unsigned char *p=buf;
+    uint64_t until=now_ms()+PREVIEW_IO_MS;
+    while (n) {
+        ssize_t got=recv(channel,p,n,MSG_DONTWAIT);
+        if (got>0) {
+            p+=got;
+            n-=(size_t)got;
+            if (n) until=now_ms()+PREVIEW_IO_MS;
+            continue;
+        }
+        if (!got || (errno!=EINTR && errno!=EAGAIN && errno!=EWOULDBLOCK)) return 0;
+        uint64_t now=now_ms();
+        if (now>=until) return 0;
+        int ms=until-now>CHECK_MS ? CHECK_MS : (int)(until-now);
+        struct pollfd peer={channel,POLLIN,0};
+        if (poll(&peer,1,ms)<0 && errno!=EINTR) return 0;
+        if (now_ms()>=until) return 0;
+    }
+    return 1;
+}
+
 static int run_preview(char *script, int single, int diff) {
     int sent=send_preview(script,single,diff);
-    Json *r=sent ? receive_json() : NULL;
+    Json *r=sent ? receive_frame(read_preview_part) : NULL;
     if (!r || !valid_preview(r,script,single,diff)) {
         json_object_put(r);
         protocol=6;

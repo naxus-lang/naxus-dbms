@@ -1,0 +1,28 @@
+import { Process } from '@naxus/process/process';
+import { SqlDatabase } from '../embedded-sql/sql-database.nx';
+
+class App {
+  constructor(private sql: SqlDatabase, private process: Process) {}
+
+  open(path: string): u64 {
+    if (path == ":memory:") { return this.sql.openMemory(); }
+    if (path == ":temporary:") { return this.sql.openTemporary(); }
+    return this.sql.openPersistent(path);
+  }
+
+  run(): double {
+    let args = this.process.args();
+    if (args.length() == 0) { return 36.0; }
+    let id = this.open(args[0]);
+    if (id == u64(0)) { return double(this.sql.openError()); }
+    for (let i = 1; i < args.length(); i = i + 1) {
+      let reply = this.sql.execute(id, args[i]);
+      console.log(reply.json);
+      if (reply.code != 0) {
+        this.sql.close(id);
+        return double(reply.code);
+      }
+    }
+    return double(this.sql.close(id));
+  }
+}

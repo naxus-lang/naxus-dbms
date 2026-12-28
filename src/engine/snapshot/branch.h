@@ -22,6 +22,16 @@ static int empty_logs(void) {
 // Open a distinct directory description; the listener shares its own fd.
 int bk_branch_pin(int source, U expected, BranchBase *base) {
     if (fchdir(source)) return 7;
+    // A live writer owns its checkpoint. Give it a bounded opportunity
+    // to finish without holding a lock or ever recovering the source.
+    // A stale hint cannot authorize a dirty branch: check both logs below.
+    if (latest && atomic_load(&latest->available)) {
+        U until=nanos()+20000000;
+        while (atomic_load(&latest->available) && nanos()<until) {
+            struct timespec pause={0,250000};
+            nanosleep(&pause,NULL);
+        }
+    }
     int d=open(".",O_RDONLY|O_DIRECTORY);
     if (d<0) return 7;
     if (flock(d,LOCK_SH|LOCK_NB)) {

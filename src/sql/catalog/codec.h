@@ -33,15 +33,21 @@ static size_t result_bytes;
 
 static void column(const char *name, const char *type) {
     Json *c=json_object_new_object();
-    put(c,"name",str(name));
-    put(c,"type",str(type));
+    put_new(c,"name",str(name));
+    put_new(c,"type",str(type));
     add(columns,c);
+}
+
+static int store_row(Json *a,Json *r) {
+    if (!add(a,r)) return 0;
+    json_object_put(r);
+    return INTERNAL;
 }
 
 static int append_row_to(Json *a,Json *r) {
     result_bytes+=strlen(json_object_to_json_string_ext(r,JSON_C_TO_STRING_PLAIN))+1;
     if (result_bytes>MAX_FRAME) { json_object_put(r); return LIMIT; }
-    return add(a,r) ? INTERNAL : 0;
+    return store_row(a,r);
 }
 static int append_row(Json *r) { return append_row_to(rows,r); }
 
@@ -308,16 +314,62 @@ void sql_project(uint64_t i) {
 }
 static unsigned char lower[9],upper[9];
 uint64_t sql_range(uint64_t lo, uint64_t hi) {
+    // A primary key equality against a bound NULL never matches.
+    if (lo==SQL_NULL && hi==SQL_NULL) {
+        cursor=stop=pending=0;
+        return 0;
+    }
     row_key(lower,lo);
     row_key(upper,hi);
     return range(lower,9,upper,9) ? INTERNAL : 0;
 }
+#ifdef NX_SQL
+static int can_park_after_read(void) {
+    return view_state==VIEW_PENDING && reusable_view && !writer_view &&
+           !isolated && protocol==5 && tx==IDLE && statement==SELECT_K;
+}
+#endif
+uint64_t sql_last_point(uint64_t k) {
+#ifdef NX_SQL
+    // A NULL lookup never opens a cursor and still needs a generation check.
+    if (k!=SQL_NULL && (can_park_after_read() ||
+        (joining_point() && same_reader() && view_state==VIEW_DIRECT &&
+         has_snapshot && !parked_view && !visible && (follow==FOLLOW_NONE || follow==FOLLOW_INNER))))
+        expect_park=VIEW_LAST_POINT;
+#endif
+    return sql_range(k,k);
+}
+void sql_range_literals(uint64_t lo,uint64_t hi) {
+#ifdef NX_SQL
+    int resumed=lo==hi && view_state==VIEW_PENDING && !has_snapshot &&
+        !uncached_input && !staged && auto_update();
+    if ((can_park_after_read() || pinned_update() || resumed) && lo && lo<=hi && hi<MAX_SQL) {
+        range_lo_at=lo;
+        range_hi_at=hi;
+    }
+#else
+    (void)lo; (void)hi;
+#endif
+}
+uint64_t sql_last_range(uint64_t lo, uint64_t hi) {
+#ifdef NX_SQL
+    if (lo<=hi && hi<=UINT32_MAX && can_park_after_read()) expect_park=VIEW_LAST_RANGE;
+#endif
+    return sql_range(lo,hi);
+}
+static size_t row_payload(unsigned field_count, Word layout,
+                          const unsigned char *value, size_t value_size) {
+    size_t prefix=layout==1 ? 2 : 5;
+    size_t at=prefix+(field_count+7)/8;
+    if (value_size<at || (layout==1 ? number(value,2)!=0x0101 :
+                          value[0]!=2 || number(value+1,4)!=layout)) return 0;
+    return at;
+}
 static int decode_row(Field *fields, unsigned field_count, unsigned primary, Word layout,
                       const unsigned char *key, const unsigned char *value, size_t value_size) {
     size_t prefix=layout==1 ? 2 : 5;
-    size_t at=prefix+(field_count+7)/8;
-    if (value_size<at || (layout==1 ? value[0]!=1 || value[1]!=1 :
-                          value[0]!=2 || number(value+1,4)!=layout)) return INTERNAL;
+    size_t at=row_payload(field_count,layout,value,value_size);
+    if (!at) return INTERNAL;
     for (unsigned i=0;i<field_count;++i) {
         fields[i].null=(value[prefix+i/8]>>(i%8))&1;
         if (fields[i].null) {
@@ -332,21 +384,85 @@ static int decode_row(Field *fields, unsigned field_count, unsigned primary, Wor
     if (at!=value_size) return INTERNAL;
     return 0;
 }
+// Both row bounds start with the same tag. The remaining eight bytes
+// are the big-endian table id and biased primary key, in that order.
+static uint64_t row_key_suffix(const unsigned char *p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t x;
+    memcpy(&x,p+1,sizeof x);
+    return __builtin_bswap64(x);
+#else
+    return number(p+1,8);
+#endif
+}
+static int row_in_range(const unsigned char *p) {
+    if (p[0]!=lower[0] || p[0]!=upper[0]) return 0;
+    uint64_t x=row_key_suffix(p);
+    return x>=row_key_suffix(lower) && x<=row_key_suffix(upper);
+}
+// Both callers check the deadline before inspecting any input. The
+// pointers remain valid only until the next cursor operation.
+static int row_after_deadline(const unsigned char **k,const unsigned char **v,size_t *n) {
+#ifdef NX_SQL
+    int borrow=statement==SELECT_K || (statement==UPDATE_K && tx==ACTIVE &&
+        writer_view && !memcmp(lower,upper,sizeof lower));
+    if (protocol!=5 || !borrow || !buffered_row(k,v,n))
+#endif
+    {
+        int found=next_pair();
+        if (!found) return 0;
+        if (found<0 || key_size!=9) return INTERNAL;
+        *k=key;
+        *v=value;
+        *n=value_size;
+    }
+    return row_in_range(*k) ? 1 : INTERNAL;
+}
 uint64_t sql_row(void) {
+    const unsigned char *k,*v;
+    size_t n;
     if (expired()) return TX_TIMEOUT;
-    int found=next_pair();
-    if (!found) return 0;
-    if (found<0 || key_size!=9 || memcmp(key,lower,9)<0 || memcmp(key,upper,9)>0 ||
-        decode_row(fields,field_count,primary,layout,key,value,value_size)) return INTERNAL;
-    memcpy(previous,fields,sizeof fields);
+    int found=row_after_deadline(&k,&v,&n);
+    if (found!=1) return found;
+    if (decode_row(fields,field_count,primary,layout,k,v,n)) return INTERNAL;
+#ifdef NX_SQL
+    if (follow==FOLLOW_INNER) return INTERNAL; // duplicate outer point
+    if (follow==FOLLOW_OUTER) {
+        if (n+19!=slice_width || slice_offset>slice_width-4 ||
+            (slice_offset!=11 && slice_offset<19)) return INTERNAL;
+        memcpy(follow_key+VIEW_PREFIX,slice_offset==11 ? k+5 : v+(slice_offset-19),4);
+        follow=FOLLOW_INNER;
+    }
+#endif
+    // Only UPDATE overwrites the decoded values before staging index keys.
+    if (statement==UPDATE_K) memcpy(previous,fields,field_count*sizeof *fields);
     return 1;
 }
+static size_t integer_bytes(int64_t x);
 uint64_t sql_emit(void) {
     if (!projected) return 0;
+#ifdef NX_SQL
+    Json *r=tx==ACTIVE && protocol==5 && !isolated
+        ? json_object_new_array_ext((int)projected) : json_object_new_array();
+#else
     Json *r=json_object_new_array();
+#endif
+    if (!r) return INTERNAL;
+    // The same byte charge as append_row_to: brackets, separators,
+    // integer or null literals and one extra byte for the row separator.
+    size_t bytes=2;
     for (unsigned i=0;i<projected;++i) {
         Field f=fields[projection[i]];
-        add(r,f.null ? NULL : json_object_new_int64((int64_t)f.biased-2147483648LL));
+        int64_t x=f.null ? 0 : (int64_t)f.biased-2147483648LL;
+        Json *v=f.null ? NULL : json_object_new_int64(x);
+        if ((!f.null && !v) || add(r,v)) {
+            json_object_put(v);
+            json_object_put(r);
+            return INTERNAL;
+        }
+        bytes+=f.null ? 5 : integer_bytes(x)+1;
     }
-    return append_row(r);
+    result_bytes+=bytes;
+    if (result_bytes>MAX_FRAME) { json_object_put(r); return LIMIT; }
+    return store_row(rows,r);
 }

@@ -7,6 +7,7 @@ import shutil
 import signal
 import struct
 import subprocess as sp
+import zlib
 from tempfile import TemporaryDirectory
 
 from tools.build.build import ROOT, build
@@ -111,6 +112,28 @@ def dense(nx):
     require(nx.view(request(0))[1]==pack([]),"empty again")
 
 
+def repeated_public_slot(nx):
+    records = [row(i, int(i in (2, 5)), 60) for i in range(1, 7)]
+    nx.run("article-load", pack(records))
+    require(nx.view(request(0))[1] == pack([records[1], records[4]]), "sparse directory")
+    head = (nx.root/"tree.nxb").read_bytes()
+    length, root = struct.unpack_from(">IQ", head, 32+12)
+    path = next(nx.root.glob("nodes.*"))
+    source = path.read_bytes()
+    block = bytearray(source[root:root+length])
+    require(block[38] == 1 and block[64] == 4, "public slots")
+    # Repeat a visited slot after a draft. Ignore neither the duplicate nor
+    # the ordering violation when the score prevents fetching both values.
+    block[64] = block[38]
+    block[-4:] = zlib.crc32(block[:-4]).to_bytes(4, "big")
+    damaged = source[:root] + block + source[root+length:]
+    path.write_bytes(damaged)
+    for minimum in (0, 96):
+        nx.run("tx-view", request(0, minimum=minimum), 2)
+        require(path.read_bytes() == damaged and (nx.root/"tree.nxb").read_bytes() == head,
+                "rejected directory changed the tree")
+
+
 def deltas(nx):
     # One parent with dense, sparse and empty child directories. Exercise
     # slot zero, ties at the maximum, demotions, swaps and body-only edits.
@@ -177,7 +200,7 @@ if __name__=="__main__":
                 nx = Native(Path(db))
                 nx.exe = project/"out"/profile/"kv-bulk"
                 deltas(nx)
-            for test in (legacy,dense,deltas):
+            for test in (legacy,dense,deltas,repeated_public_slot):
                 with TemporaryDirectory() as db:
                     test(Native(Path(db),profile))
             print(profile,"plans, split, removal, delta batches, 10 kills, index CRC OK")

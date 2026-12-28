@@ -45,26 +45,46 @@ static int lex(struct scanner *p) {
     }
     if (isalpha(c) || c=='_') {
         while (isalnum((unsigned char)s[p->at]) || s[p->at]=='_') ++p->at;
-        if (word(p,"select")) return SELECT_K;
-        if (word(p,"as")) return AS_K;
-        if (word(p,"from")) return FROM_K;
-        if (protocol>=5 && word(p,"explain")) return EXPLAIN_K;
-        if (protocol>=4) {
-            if (word(p,"alter")) return ALTER_K;
-            if (word(p,"drop")) return DROP_K;
+        // Compare only complete words of this length. Unsupported statement
+        // names stay reserved, while older versions can use other new names.
+        switch (p->at-p->start) {
+        case 2:
+            if (word(p,"as")) return AS_K;
+            break;
+        case 3:
+            if (protocol>=2 && word(p,"key")) return KEY_K;
+            if (protocol>=2 && word(p,"not")) return NOT_K;
+            break;
+        case 4:
+            if (word(p,"from")) return FROM_K;
+            if (word(p,"drop")) return protocol>=4 ? DROP_K : OTHER_SQL;
+            if (protocol>=2 && word(p,"into")) return INTO_K;
+            if (protocol>=2 && word(p,"null")) return NULL_K;
+            break;
+        case 5:
+            if (word(p,"alter")) return protocol>=4 ? ALTER_K : OTHER_SQL;
+            if (word(p,"begin")) return protocol>=3 ? BEGIN_K : OTHER_SQL;
+            if (protocol>=2 && word(p,"table")) return TABLE_K;
+            if (protocol>=2 && word(p,"where")) return WHERE_K;
+            break;
+        case 6:
+            if (word(p,"select")) return SELECT_K;
+            if (word(p,"update")) return protocol>=3 ? UPDATE_K : OTHER_SQL;
+            if (word(p,"delete")) return protocol>=3 ? DELETE_K : OTHER_SQL;
+            if (word(p,"commit")) return protocol>=3 ? COMMIT_K : OTHER_SQL;
+            if (word(p,"create")) return protocol>=2 ? CREATE_K : OTHER_SQL;
+            if (word(p,"insert")) return protocol>=2 ? INSERT_K : OTHER_SQL;
+            if (protocol>=2 && word(p,"values")) return VALUES_K;
+            break;
+        case 7:
+            if (word(p,"explain")) return protocol>=5 ? EXPLAIN_K : OTHER_SQL;
+            if (protocol>=2 && word(p,"integer")) return INTEGER_K;
+            if (protocol>=2 && word(p,"primary")) return PRIMARY_K;
+            break;
+        case 8:
+            if (word(p,"rollback")) return protocol>=3 ? ROLLBACK_K : OTHER_SQL;
+            break;
         }
-        if (protocol>=3) {
-            const char *more[]={"update","delete","begin","commit","rollback",NULL};
-            for (int i=0;more[i];++i) if (word(p,more[i])) return UPDATE_K+i;
-        }
-        if (protocol>=2) {
-            const char *words[]={"create","table","insert","into","values","integer",
-                                 "primary","key","not","null","where",NULL};
-            for (int i=0;words[i];++i) if (word(p,words[i])) return CREATE_K+i;
-        }
-        const char *other[]={"create","alter","drop","insert","update","delete","explain",
-                             "begin","commit","rollback",NULL};
-        for (int i=0;other[i];++i) if (word(p,other[i])) return OTHER_SQL;
         return p->at-p->start<64 ? IDENT : TOO_LONG;
     }
     if (c=='\'' || c=='"') {
@@ -126,15 +146,19 @@ uint64_t sql_peek(void) {
 // consumption as well, so an identifier is still usable in an operand slot.
 // 16 AND, 17 OR, 18 JOIN, 19 INNER, 20 LEFT, 21 GROUP, 22 BY, 23 HAVING,
 // 24 ORDER, 25..29 aggregates, 30 IN, 31 EXISTS, 32 OUTER.
-static const char *words[]={"set","returning","column","add","rename","to","default",
+static const char words[][sizeof "constraint"]={"set","returning","column","add","rename","to","default",
         "index","on","constraint","unique","check","foreign","references","restrict","is",
         "and","or","join","inner","left","group","by","having","order",
         "count","sum","min","max","avg","in","exists","outer","limit","offset",
         "right","full","cross","natural","union","using","fetch"};
 uint64_t sql_word(void) {
-    if (scan.kind==IDENT)
-        for (size_t i=8;i<sizeof words/sizeof *words;++i)
-            if (word(&scan,words[i])) return i;
+    if (scan.kind!=IDENT) return 0;
+    size_t n=scan.at-scan.start;
+    if (n<2 || n>=sizeof *words) return 0;
+    const char *p=scan.s+scan.start;
+    int first=tolower((unsigned char)*p);
+    for (size_t i=8;i<sizeof words/sizeof *words;++i)
+        if (words[i][0]==first && !words[i][n] && !strncasecmp(p,words[i],n)) return i;
     return 0;
 }
 uint64_t sql_offset(void) { return scan.start; }

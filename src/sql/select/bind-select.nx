@@ -97,7 +97,7 @@ class BindSelect {
       }
       if (slot < 0) { return 0 - slot; }
       tree[n].slot = slot;
-      tree[n].owner = q;
+      tree[n].source = q;
       return 0;
     }
     if (op == 16) { tree[n].kind = 3; return 0; }
@@ -111,7 +111,10 @@ class BindSelect {
         }
         if (op <= 12) { tree[n].kind = 1; }
         if (op == 15) { tree[n].kind = 2; }
-        tree[n].slot = qs[q].aggregates;
+        if (a != 0) {
+          if (tree[a].op == 2) { tree[n].source = tree[a].slot; }
+        }
+        tree[n].slot = qs[q].aggregates * 2;
         tree[n].link = qs[q].head;
         qs[q].head = n;
         qs[q].aggregates = qs[q].aggregates + 1;

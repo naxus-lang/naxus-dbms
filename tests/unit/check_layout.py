@@ -8,6 +8,31 @@ from tools.build.build import ROOT
 
 
 class Layout(unittest.TestCase):
+    def test_regression_plan(self):
+        from tests.run_all import commands, coverage
+
+        self.assertGreater(coverage(), 0)
+        plan = [cmd for _, cmd in commands(Path("."))]
+        self.assertIn(("unittest", "discover", "-s", "tests"), [cmd[-4:] for cmd in plan])
+        self.assertTrue(any("tests.server.check_sql_compat" in cmd and
+                            len(cmd[cmd.index("tests.server.check_sql_compat")+1:]) == 6 for cmd in plan))
+
+    def test_regression_failure_survives_later_success(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from subprocess import CompletedProcess
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from tests.run_all import commands, execute
+
+        jobs = list(commands(ROOT, "benchmark"))
+        results = [CompletedProcess(cmd, int(i == 0)) for i, (_, cmd) in enumerate(jobs)]
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()), \
+                patch("tests.run_all.sp.run", side_effect=results) as run:
+            self.assertEqual(execute(Path(tmp), jobs), 1)
+            self.assertEqual(run.call_count, len(jobs))
+            self.assertEqual(len(list(Path(tmp).glob("*.log"))), len(jobs))
+
     def test_product(self):
         self.assertFalse((ROOT/"bulk").exists())
         for base in ("engine", "server", "client", "protocol", "platform", "cli"):

@@ -161,9 +161,19 @@ class App {
     if (this.db.get(edge, longKey.slice(0,256), last) != 0) { return 93.0; }
     if (last.length() != 65536) { return 94.0; }
     if (last[65535] != 199) { return 95.0; }
+    let edgeRows = new List<KvRow> {};
+    let edgeBytes = new List<int> {};
+    if (this.db.range(edge, longKey.slice(0,256), longKey.slice(0,256), edgeRows, edgeBytes) != 0) { return 107.0; }
+    if (edgeRows.length() != 1) { return 108.0; }
+    if (edgeRows[0].keyLength != 256) { return 109.0; }
+    if (edgeRows[0].valueOffset != 256) { return 110.0; }
+    if (edgeRows[0].valueLength != 65536) { return 111.0; }
+    if (edgeBytes.length() != 65792) { return 112.0; }
+    if (edgeBytes[255] != 255) { return 113.0; }
+    if (edgeBytes[65791] != 199) { return 114.0; }
     if (this.db.close(edge) != 0) { return 96.0; }
 
-    let limits: Array<u8, 3> = [u8(0), u8(14), u8(15)];
+    let limits: Array<u8, 4> = [u8(0), u8(14), u8(15), u8(16)];
     let large = this.db.openPersistent("exact");
     let largeRows = new List<KvRow> {};
     let largeBytes = new List<int> {};
@@ -183,6 +193,20 @@ class App {
     if (this.db.get(large, limits.slice(1,2), valid) != 0) { return 86.0; }
     if (valid.length() != 65536) { return 87.0; }
     if (this.db.close(large) != 0) { return 88.0; }
+    large = this.db.openPersistent("limit-first");
+    if (large == u64(0)) { return 98.0; }
+    if (this.empty(large, limits.slice(0,1), limits.slice(3,4), 6) == false) { return 99.0; }
+    if (this.empty(large, limits.slice(0,1), limits.slice(2,3), 6) == false) { return 100.0; }
+    // Starting one key later makes the corrupt value itself the first row over the limit.
+    let shifted: Array<u8, 1> = [u8(1)];
+    if (this.empty(large, shifted.slice(0,1), limits.slice(3,4), 2) == false) { return 115.0; }
+    if (this.check(large, limits.slice(3,4), -2) == false) { return 101.0; }
+    let intact = new List<int> {};
+    if (this.db.get(large, limits.slice(2,3), intact) != 0) { return 102.0; }
+    if (intact.length() != 65536) { return 103.0; }
+    if (intact[0] != 90) { return 104.0; }
+    if (intact[65535] != 90) { return 105.0; }
+    if (this.db.close(large) != 0) { return 106.0; }
     if (host_probe(u64(4)) != u64(0)) { return 23.0; }
     for (let i = 0; i < 100; i = i + 1) {
       let db = this.db.openPersistent("a");

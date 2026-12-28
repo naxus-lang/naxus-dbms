@@ -77,6 +77,16 @@ static U reserve_span(U n) {
     return pos;
 }
 
+#ifdef NX_SQL
+// The live reader slot may already contain the prefix from the previous
+// commit. Track writes into that prefix, including recycled page slots.
+// Overflow disables the optimization for this transaction only.
+enum { SQL_OVERWRITES=16 };
+static struct { U offset, length; } sql_overwrites[SQL_OVERWRITES];
+static unsigned sql_overwrites_used;
+static void note_sql_write(U offset,U length);
+#endif
+
 // NWR3 groups upper levels into 64 KiB runs. Reserve the run in both
 // address spaces at once, so the overlay remains sorted even as leaves
 // and branches arrive interleaved. Never carry a reservation across txs.
@@ -85,6 +95,9 @@ static void finish_branch(void) {
     if (!branch_used) return;
     if (branch_used<GROUP) {
         U tail = GROUP-branch_used;
+#ifdef NX_SQL
+        note_sql_write(branch_offset+branch_used,tail);
+#endif
         memset(active->bytes+branch_offset+branch_used,0,tail);
         remember(branch_at+branch_used,tail,size);
         slack += tail;
@@ -101,8 +114,22 @@ static Slot *slots;
 static unsigned bins[BINS], used_slots, slot_capacity;
 static U folded, generation_folded;
 static size_t first_retire;
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
 static U group_start;
+#endif
+#ifdef NX_SQL
+static void note_sql_write(U offset,U length) {
+    if (offset>=group_start || sql_overwrites_used>SQL_OVERWRITES) return;
+    if (length>group_start-offset) {
+        sql_overwrites_used=SQL_OVERWRITES+1;
+        return;
+    }
+    if (sql_overwrites_used<SQL_OVERWRITES) {
+        sql_overwrites[sql_overwrites_used].offset=offset;
+        sql_overwrites[sql_overwrites_used].length=length;
+    }
+    ++sql_overwrites_used;
+}
 #endif
 static const unsigned char *cover(const Generation *g, U pos, U *n);
 
@@ -113,7 +140,7 @@ static void collect_retired(void) {
         U part = e.len;
         const unsigned char *p = cover(active,e.pos,&part);
         if (!p || part!=e.len) continue;
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
         // Even a retirement in this group may refer to a page still
         // reachable from the committed root if the group is cancelled.
         if ((U)(p-active->bytes)<group_start) continue;
@@ -171,6 +198,9 @@ static U wal_stage(const unsigned char *data, U n, U level) {
         return pos;
     }
 #endif
+#ifdef NX_SQL
+    note_sql_write(offset,n);
+#endif
     memcpy(active->bytes+offset,data,n);
     return pos;
 }
@@ -181,7 +211,7 @@ static void seal_generation(Generation *g) {
     if (!managed_wal) return;
     memset(bins,0,sizeof bins);
     used_slots = generation_folded = 0;
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) || defined(NX_SQL)
     // Slot indices are dead now. Keep the sorted prefix intact and omit
     // consumed retirements before sorting, just as the encoder skips them.
     size_t live=original;
@@ -264,8 +294,18 @@ static void init_pool(Pool *c, U budget, U width) {
         if (!c->bytes || !c->tags) exit(7);
     }
 }
+#ifdef NX_SQL
+static U reserve_leaf_buffer(U budget);
+static int spread_view_pages;
+#endif
 static void configure_pages(void) {
     U budget = setting("NX_INDEX_MIB",64,512)*CHUNK;
+#ifdef NX_SQL
+    U reserved=reserve_leaf_buffer(budget);
+    cache_budget+=reserved;
+    spread_view_pages=reserved!=0;
+    budget-=reserved;
+#endif
     if (compact_wal) {
         init_pool(pools,budget*3/4,2048);
         init_pool(pools+1,budget*3/16,4096);
@@ -279,6 +319,11 @@ static void configure_pages(void) {
 }
 
 static Tag *bucket(Pool *c, U pos) {
+#ifdef NX_SQL
+    // Mix page numbers into the low bits of aligned positions. Choose
+    // this mapping once for the lifetime of a read-only worker's pools.
+    if (spread_view_pages) pos^=pos>>12;
+#endif
     return c->tags+((pos*11400714819323198485ULL >> 32)%c->sets)*WAYS;
 }
 
@@ -291,27 +336,34 @@ static void cache_forget(U pos) {
     }
 }
 
-static void cache_read(unsigned char *out, U pos, U n) {
+// A probe must not turn a single uncached value into a full page read.
+// A point may borrow the page only until the next access to the pool.
+// On bypass it still uses the caller's original buffer.
+static int cache_page(unsigned char *out, U pos, U n, int probe, const unsigned char **hit) {
     Pool *c = pools+(!compact_wal || n>4096 ? 2 : n>2048 ? 1 : 0);
     if (!c->sets || n>NODE || mode==3) {
+        if (probe) return 0;
         wal_fetch(out,pos,n);
         ++times.bypass;
-        return;
+        return 1;
     }
     Tag *set = bucket(c,pos), *victim = set;
     for (U i=0; i<WAYS; ++i) {
         Tag *t = set+i;
         if (t->pos==pos && t->length==n) {
-            memcpy(out,c->bytes+(t-c->tags)*c->width,n);
+            const unsigned char *p=c->bytes+(t-c->tags)*c->width;
+            if (hit) *hit=p;
+            else memcpy(out,p,n);
             t->age = ++age;
 #ifdef NX_EMBEDDED_STOP
             KV_STOP("resident-hit");
 #endif
             ++times.hits;
-            return;
+            return 1;
         }
         if (!t->length || (victim->length && t->age<victim->age)) victim = t;
     }
+    if (probe) return 0;
     if (compact_wal && mode==4 && (active->length || frozen)) {
         U len = n;
         const unsigned char *p = cover(active,pos,&len);
@@ -319,13 +371,25 @@ static void cache_read(unsigned char *out, U pos, U n) {
         if (p && len==n) {
             memcpy(out,p,n);
             ++times.bypass;
-            return;
+            return 1;
         }
     }
     ++times.misses;
-    wal_fetch(out,pos,n);
-    if (mode!=4 && !(mode==5 && article_selective)) return;
+    unsigned char *page=c->bytes+(victim-c->tags)*c->width;
+    if (hit && mode==4) {
+        // The immutable worker has a single consumer. Publish the tag
+        // only after the whole page is present.
+        wal_fetch(page,pos,n);
+        *hit=page;
+    } else {
+        wal_fetch(out,pos,n);
+        if (mode!=4 && !(mode==5 && article_selective)) return 1;
+        memcpy(page,out,n);
+    }
     if (victim->length) ++times.evictions;
     *victim = (Tag){pos,n,++age};
-    memcpy(c->bytes+(victim-c->tags)*c->width,out,n);
+    return 1;
+}
+static void cache_read(unsigned char *out, U pos, U n) {
+    (void)cache_page(out,pos,n,0,NULL);
 }

@@ -1,98 +1,23 @@
-import { CreateIndex } from './create-index/create-index.nx';
-import { DropIndex } from './drop-index/drop-index.nx';
-import { AlterTable } from './alter-table/alter-table.nx';
-import { DropTable } from './drop-table/drop-table.nx';
-import { Transaction } from './transaction/transaction.nx';
-import { Update } from './update/update.nx';
-import { Delete } from './delete/delete.nx';
 import { Process } from '@naxus/process/process';
-import { ReadQuery } from './select/read-query.nx';
-import { Select } from './select/select.nx';
-import { TableSelect } from './select/table-select.nx';
+import { Statement } from './statement.nx';
 import { Store } from './storage/store.nx';
 import { Catalog } from './catalog/catalog.nx';
-import { CreateTable } from './create-table/create-table.nx';
-import { Insert } from './insert/insert.nx';
-import { Inspect } from './inspect/inspect.nx';
-import { sql_tx, sql_start, sql_start_error, sql_next, sql_finish, sql_token, sql_peek, sql_access, sql_version, sql_advance, sql_migrate, sql_publish, sql_release, sql_serve } from './io.nx';
+import { sql_start, sql_start_error, sql_next, sql_finish, sql_migrate, sql_publish, sql_release, sql_serve, sql_confirm_view, sql_reset_read } from './io.nx';
 
 class App {
-  constructor(private readQuery: ReadQuery, private query: Select, private process: Process, private store: Store,
-              private catalog: Catalog, private create: CreateTable, private insert: Insert,
-              private tableSelect: TableSelect, private inspect: Inspect,
-              private tx: Transaction, private update: Update, private remove: Delete,
-              private alter: AlterTable, private drop: DropTable,
-              private createIndex: CreateIndex, private dropIndex: DropIndex) {}
+  constructor(private process: Process, private store: Store, private catalog: Catalog,
+              private statement: Statement) {}
 
   execute(): int {
-    if (sql_access() < u64(1)) { return 16; }
-    if (sql_version() == u64(1)) { return this.query.execute(); }
-    let kind = int(sql_token());
-    if (sql_tx() == u64(2)) {
-      if (kind != 281) { return 22; }
-    }
-    if (sql_version() == u64(5)) {
-      if (kind == 256) { return this.readQuery.execute(false); }
-      if (kind == 287) {
-        sql_advance();
-        if (sql_token() != u64(256)) { return 2; }
-        return this.readQuery.execute(true);
-      }
-    }
-    if (kind == 286) { return this.inspect.execute(true); }
-    if (kind == 282) {
-      if (sql_access() < u64(3)) { return 16; }
-      sql_advance();
-      return this.alter.execute();
-    }
-    if (kind == 283) {
-      if (sql_access() < u64(3)) { return 16; }
-      sql_advance();
-      if (this.catalog.keyword(7)) { return this.dropIndex.execute(); }
-      return this.drop.execute();
-    }
-    // Scanner tokens 279..281 are BEGIN, COMMIT and ROLLBACK in API v3.
-    if (kind >= 279) {
-      if (kind > 281) { return 2; }
-      sql_advance();
-      let end = this.catalog.end();
-      if (end != 0) { return end; }
-      if (kind == 279) { return this.tx.begin(); }
-      if (kind == 280) { return this.tx.commit(); }
-      return this.tx.rollback();
-    }
-    if (kind == 277) {
-      if (sql_access() < u64(2)) { return 16; }
-      sql_advance();
-      return this.update.execute();
-    }
-    if (kind == 278) {
-      if (sql_access() < u64(2)) { return 16; }
-      sql_advance();
-      return this.remove.execute();
-    }
-    if (kind == 263) {
-      if (sql_access() < u64(3)) { return 16; }
-      sql_advance();
-      if (this.catalog.keyword(7)) { return this.createIndex.execute(); }
-      return this.create.execute();
-    }
-    if (kind == 265) {
-      if (sql_access() < u64(2)) { return 16; }
-      sql_advance();
-      return this.insert.execute();
-    }
-    if (kind == 274) { return this.inspect.execute(true); }
-    if (kind == 275) {
-      sql_advance();
-      return this.inspect.execute(false);
-    }
-    if (kind == 256) {
-      let next = int(sql_peek());
-      if (next == 42) { sql_advance(); return this.tableSelect.execute(); }
-      if (next == 258) { sql_advance(); return this.tableSelect.execute(); }
-    }
-    return this.query.execute();
+    let result = this.statement.execute();
+    let confirmed = int(sql_confirm_view());
+    if (confirmed == 1) { return result; }
+    if (confirmed != 0) { return confirmed; }
+    // Only an explicit refusal before the first range permits a fresh
+    // binding. No row has been read and no commit has been requested.
+    let error = int(sql_reset_read());
+    if (error != 0) { return error; }
+    return this.statement.execute();
   }
 
   run(): double {

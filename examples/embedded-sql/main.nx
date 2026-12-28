@@ -1,0 +1,34 @@
+import { SqlParameter } from '../embedded-sql/sql-parameter.nx';
+import { SqlDatabase } from '../embedded-sql/sql-database.nx';
+
+class App {
+  constructor(private sql: SqlDatabase) {}
+
+  prepare(id: u64): int {
+    let begin = this.sql.execute(id, "BEGIN");
+    if (begin.code != 0) { return begin.code; }
+    let create = this.sql.execute(id, "CREATE TABLE stock (sku INTEGER PRIMARY KEY, qty INTEGER)");
+    if (create.code != 0) { return create.code; }
+    let params = new List<SqlParameter> {};
+    params.add(this.sql.integer(7));
+    params.add(this.sql.nullInteger());
+    let insert = this.sql.executeBound(id, "INSERT INTO stock VALUES (1, $1), (2, $2), (3, 0)", params);
+    if (insert.code != 0) { return insert.code; }
+    let commit = this.sql.execute(id, "COMMIT");
+    return commit.code;
+  }
+
+  run(): double {
+    let id = this.sql.openMemory();
+    if (id == u64(0)) { return double(this.sql.openError()); }
+    let code = this.prepare(id);
+    if (code == 0) { code = this.sql.restrictAccess(id, 1); }
+    // Closing discards pending changes. Never resubmit a failed COMMIT.
+    if (code != 0) { this.sql.close(id); return double(code); }
+    let result = this.sql.execute(id, "SELECT sku, qty FROM stock WHERE sku >= 2");
+    let status = this.sql.close(id);
+    console.log(result.json);
+    if (result.code != 0) { return double(result.code); }
+    return double(status);
+  }
+}

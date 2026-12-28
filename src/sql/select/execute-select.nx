@@ -2,14 +2,14 @@ import { Expr } from './expr.nx';
 import { Query } from './query.nx';
 import { Evaluate } from './evaluate.nx';
 import { Aggregate } from './aggregate.nx';
-import { sql_setup, sql_need, sql_capture, sql_cell, sql_save_left, sql_left, sql_match, sql_activate, sql_range, sql_read, sql_row, sql_index_seek, sql_index_row, sql_label, sql_poll_query } from '../io.nx';
+import { sql_setup, sql_bucket, sql_need, sql_capture, sql_scan_cells, sql_cell, sql_save_left, sql_left, sql_match, sql_activate, sql_range, sql_outer_point, sql_last_point, sql_last_range, sql_read, sql_row, sql_index_seek, sql_last_index_seek, sql_index_row, sql_label, sql_poll_query } from '../io.nx';
 
 class ExecuteSelect {
   constructor(private expr: Evaluate, private aggregate: Aggregate) {}
 
-  scan(source: int, path: int, value: int): int {
+  scan(source: int, path: int, value: int, upper: int): int {
     sql_activate(u64(source));
-    if (path == -1) { return int(sql_range(u64(0), u64(4294967295))); }
+    if (path == -1) { return int(sql_range(u64(value), u64(upper))); }
     if (path == -2) { return int(sql_range(u64(value), u64(value))); }
     return int(sql_index_seek(u64(path), u64(value)));
   }
@@ -32,7 +32,7 @@ class ExecuteSelect {
   }
 
   full(tree: List<Expr>, qs: List<Query>, q: int, count: int): int {
-    let error = this.scan(q * 2 + 1, -1, 0);
+    let error = this.scan(q * 2 + 1, -1, 0, 4294967295);
     if (error != 0) { return error; }
     let status = int(sql_row());
     for (; status == 1; ) {
@@ -51,6 +51,13 @@ class ExecuteSelect {
     return status;
   }
 
+  primaryPair(qs: List<Query>, q: int): boolean {
+    if (qs.length() != 1) { return false; }
+    if (qs[q].join == 0) { return false; }
+    if (qs[q].access != -2) { return false; }
+    return qs[q].probe == -2;
+  }
+
   indexed(tree: List<Expr>, qs: List<Query>, q: int, count: int): int {
     let path = qs[q].probe;
     for (let i = 0; i < count; i = i + 1) {
@@ -59,7 +66,14 @@ class ExecuteSelect {
       sql_left(u64(i));
       let x = int(sql_cell(u64(qs[q].outerKey)));
       if (x != 4294967296) {
-        error = this.scan(q * 2 + 1, path, x);
+        // A single outer row has already been drained. Even a LEFT JOIN
+        // with no match needs no more storage after its primary lookup.
+        let last = false;
+        if (count == 1) { last = this.primaryPair(qs, q); }
+        if (last) {
+          sql_activate(u64(q * 2 + 1));
+          error = int(sql_last_point(u64(x)));
+        } else { error = this.scan(q * 2 + 1, path, x, x); }
         if (error != 0) { return error; }
         let status = this.next(path, qs[q].innerKey, x);
         for (; status == 1; ) {
@@ -77,30 +91,71 @@ class ExecuteSelect {
   runQuery(tree: List<Expr>, qs: List<Query>, q: int): int {
     let error = int(sql_setup(u64(qs[q].keys), u64(qs[q].aggregates), u64(qs[q].join)));
     if (error != 0) { return error; }
+    // Without GROUP BY, aggregates and HAVING have exactly one group,
+    // even when the scan is empty or every input row fails WHERE.
+    if (qs[q].keys == 0) {
+      if (qs[q].aggregates + qs[q].having != 0) {
+        error = int(sql_bucket());
+        if (error != 0) { return error; }
+      }
+    }
     if (qs[q].first == 0) { return this.aggregate.accept(tree, qs, q); }
     for (let n = 1; n < tree.length(); n = n + 1) {
       if (tree[n].op == 2) {
-        if (tree[n].owner == q) { sql_need(u64(tree[n].slot)); }
+        if (tree[n].source == q) { sql_need(u64(tree[n].slot)); }
       }
     }
     let path = qs[q].access;
     let key = qs[q].lookup;
     let x = qs[q].input;
-    error = this.scan(q * 2, path, x);
+    if (path == -1) {
+      if (x > qs[q].upper) { return 0; }
+    }
+    // A single-table query needs no other source once the scan and
+    // any primary lookups for its secondary index have been drained.
+    if (qs.length() + qs[q].join == 1) {
+      sql_activate(u64(0));
+      if (path == -2) { error = int(sql_last_point(u64(x))); }
+      else {
+        if (path == -1) { error = int(sql_last_range(u64(x), u64(qs[q].upper))); }
+        else { error = int(sql_last_index_seek(u64(path), u64(x))); }
+      }
+    } else {
+      if (this.primaryPair(qs, q)) {
+        sql_activate(u64(0));
+        error = int(sql_outer_point(u64(x), u64(qs[q].outerKey)));
+      } else { error = this.scan(q * 2, path, x, qs[q].upper); }
+    }
     if (error != 0) { return error; }
     let count = 0;
+    let direct = false;
+    if (path == -1) { direct = qs[q].join == 0; }
+    // A single group without WHERE accepts every input. Its aggregate
+    // list is fixed for the scan, including expressions used by HAVING.
+    if (direct) {
+      if (qs[q].keys == 0) {
+        if (qs[q].filter == 0) {
+          if (qs[q].head != 0) { return this.aggregate.scan(tree, qs, qs[q].head); }
+        }
+      }
+    }
+    let captured = false;
     let status = this.next(path, key, x);
     for (; status == 1; ) {
       if (count % 256 == 0) {
         error = int(sql_poll_query());
         if (error != 0) { return error; }
       }
-      sql_capture(u64(0), u64(0));
+      if (captured == false) { sql_capture(u64(0), u64(0)); }
       if (qs[q].join == 0) { error = this.aggregate.accept(tree, qs, q); }
       else { error = int(sql_save_left()); }
       if (error != 0) { return error; }
       count = count + 1;
-      status = this.next(path, key, x);
+      // Preserve fetch, cancellation check, capture order on polling rows.
+      captured = direct;
+      if (count % 256 == 0) { captured = false; }
+      if (captured) { status = int(sql_scan_cells()); }
+      else { status = this.next(path, key, x); }
     }
     if (status != 0) { return status; }
     if (qs[q].join == 0) { return 0; }

@@ -66,6 +66,12 @@ static void flush_points(void) {
 }
 
 U bk_point(U s, U at, U key, U pos, U n) {
+#ifdef NX_SQL
+    // Each half of a chained point and the last primary key of an index
+    // probe need at most one value. Use the verified page read path.
+    if (follow_interval==VIEW_CHAIN || final_read==VIEW_CHAIN ||
+        final_read==VIEW_LAST_INDEX_ROW || point_output) return 0;
+#endif
     if (!parallel_points || mode!=4 || active->length || frozen || n>MAX_VALUE) return 0;
     if (key>262 || pos>committed || n+4>committed-pos) exit(2);
     Point *q = points+queued++;

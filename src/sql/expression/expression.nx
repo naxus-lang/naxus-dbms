@@ -18,6 +18,12 @@ class Expression {
     if (depth > 64) { return 3; }
     let op = int(sql_token());
     if (row) {
+      let arg = this.catalog.argument();
+      if (arg != 4294967297) {
+        program.add(0);
+        program.add(arg - 2147483648);
+        op = -1;
+      }
       if (op == 258) {
         let index = this.catalog.index(int(sql_name()));
         if (index < 0) { return 13; }

@@ -52,11 +52,25 @@ static void wait_branch(pid_t worker) {
     while (waitpid(worker,NULL,0)<0 && errno==EINTR) {}
 }
 
+#ifdef NX_FAULTS
+// Exercise the worker's observed EPERM independently of the guard. Keep
+// the real kernel assignment and membership checks on the successful path.
+static int test_setpgid(pid_t pid, pid_t group) {
+    const char *deny=getenv("NX_PREVIEW_DENY_GROUP");
+    if (deny && !strcmp(deny,(!pid || pid==getpid()) ? "worker" : "guard")) {
+        errno=EPERM;
+        return -1;
+    }
+    return setpgid(pid,group);
+}
+#define setpgid test_setpgid
+#endif
+
 static _Noreturn void branch_guard(int peer, int pool, pid_t worker, Word until, Word growth) {
     BranchReady ready={0};
-    // Both sides set the group before allowing an engine to fork. Never
-    // signal the listener's group, another client or a recycled PID.
-    ready.status=setpgid(worker,worker) && getpgid(worker)!=worker ? 7 :
+    // Only the guard assigns the group. Concurrent setpgid calls could
+    // fail with EPERM in the worker before it received BranchReady.
+    ready.status=(setpgid(worker,worker) || getpgid(worker)!=worker) ? 7 :
         bk_branch_pin(data_fd,db_token,&ready.base);
     if (!ready.status && progress) ready.status=bk_branch_pressure(&ready.base,pool,growth);
     if (ready.status) {
@@ -156,7 +170,7 @@ int sql_branch_enter(int pool, Word budget, Word growth, Word until, BranchBase 
         branch_guard(pair[0],pool,pid,until,growth);
     }
     close(pair[0]);
-    if (setpgid(0,0) || fchdir(scratch) || close(root_fd) || close(data_fd)) _exit(7);
+    if (fchdir(scratch) || close(root_fd) || close(data_fd)) _exit(7);
     root_fd=-1;
     data_fd=scratch;
     db_token=child;
@@ -164,11 +178,14 @@ int sql_branch_enter(int pool, Word budget, Word growth, Word until, BranchBase 
     BranchReady ready;
     if (!transfer(pair[1],&ready,sizeof ready,0)) return INTERNAL;
     if (ready.status) return ready.status==6 ? LIMIT : ready.status==9 ? BUSY : ready.status==10 ? CONFLICT : INTERNAL;
+    // No branch I/O or engine fork until both sides see a private group.
+    if (getpgrp()!=getpid()) _exit(7);
     *base=ready.base;
     return bk_branch_start(pair[1],base,child,budget) ? 0 : INTERNAL;
 }
 
 #ifdef NX_FAULTS
+#undef setpgid
 static void test_branch_recover(void) {
     const char *path=getenv("NX_SQL_BRANCH_TEST");
     if (!path || format!=2) return;

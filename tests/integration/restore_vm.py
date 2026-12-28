@@ -14,7 +14,7 @@ def remote(command, **kwargs):
                   timeout=180, check=True, **kwargs)
 
 
-def run():
+def run(remote=remote):
     guest = remote("umask 077; mktemp -d /tmp/m297.XXXXXXXX",
                    stdout=sp.PIPE, text=True).stdout.strip()
     if not re.fullmatch(r"/tmp/m297\.[a-zA-Z0-9]{8}", guest):

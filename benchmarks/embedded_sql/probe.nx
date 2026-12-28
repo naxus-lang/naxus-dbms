@@ -1,0 +1,9 @@
+extern "C" function bench_init(): u64;
+extern "C" function bench_rows(): u64;
+extern "C" function bench_count(): u64;
+extern "C" function bench_timed(): u64;
+extern "C" function bench_key(op: u64, i: u64, j: u64): u64;
+extern "C" function bench_start(): void;
+extern "C" function bench_finish(op: u64): void;
+extern "C" function bench_point(index: u64, backend: u64): void;
+extern "C" function bench_report(): void;

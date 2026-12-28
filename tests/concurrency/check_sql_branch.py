@@ -16,7 +16,7 @@ from tests.regression.check_reuse import audit
 from tests.recovery.sql_transactions import frame
 from tests.server.check_sql_queries import as_text, query
 from tests.server.check_sql_tables import contents
-from tests.server.sql_fixture import ADMIN, READ, Database, receive, request, send, wait_for
+from tests.server.sql_fixture import ADMIN, READ, Database, published, receive, request, send, wait_for
 from tools.build.sql import ROOT, build
 
 
@@ -170,6 +170,26 @@ def compare(exe, root, pool, pg):
     print(exe.parent.name, 'DDL, IDs, constraints, all rows/indexes, rollback, SQL/PG bags and plans OK')
 
 
+def after_commit(exe, root, pool):
+    db=Database(exe,root/'after-commit')
+    setup(db,['create table counts(id integer primary key,v integer)',
+              'insert into counts values (1,0)'])
+    with db.serve(NX_SQL_BRANCH_TEST=str(pool)), db.api(ADMIN) as writer:
+        for i in range(1,3):
+            update=query(writer,'update counts set v=v+1 where id=1 returning v')
+            assert update['outcome']=='committed' and update['rows']==[[i]]
+        # No explicit wait or source recovery. Only the owner may drain a
+        # live WAL. The new branch must see the last acknowledged version.
+        with branch(db,pool) as (f,r,old):
+            assert r['seq']==int(update['generation']['seq'])
+            before=contents(db.path)
+            assert query(f,'select v from counts where id=1')['rows']==[[2]]
+            query(f,'update counts set v=3 where id=1')
+            assert query(f,'select v from counts where id=1')['rows']==[[3]]
+            assert image(db.path/'data')==old and contents(db.path)==before
+        assert query(writer,'select v from counts where id=1')['rows']==[[2]]
+
+
 def large(exe, root, pool):
     db = Database(exe,root/'large')
     setup(db,['create table bins(id integer primary key, qty integer)',
@@ -181,7 +201,8 @@ def large(exe, root, pool):
                     f'({i},{i})' for i in range(start,start+512)))
             if count:
                 query(writer,'update bins set qty=-1 where id=0')
-                query(writer,'update bins set qty=0 where id=0')
+                edited=query(writer,'update bins set qty=0 where id=0')
+                published(db,edited['generation'])
             before = contents(db.path)
             with branch(db,pool) as (f,r,old):
                 suffix = next((pool/"branch").glob("nodes.*"))
@@ -203,7 +224,8 @@ def large(exe, root, pool):
                 assert 0 < delta < len(old[2])//4
                 assert contents(db.path) == before
                 # The parent now appends at the same logical position as the child.
-                query(writer,'update bins set qty=-9 where id=8191')
+                edited=query(writer,'update bins set qty=-9 where id=8191')
+                published(db,edited['generation'])
                 parent = image(db.path/'data')
                 assert parent[0:2] == (old[0],old[1]+1)
                 assert parent[2].startswith(old[2]) and len(parent[2]) > len(old[2])
@@ -217,7 +239,8 @@ def large(exe, root, pool):
                       delta, len(parent[2])-len(old[2]))
             assert image(db.path/'data') == parent
             audit(db.path/'data',parent[3])
-            query(writer,'update bins set qty=8191 where id=8191')
+            edited=query(writer,'update bins set qty=8191 where id=8191')
+            published(db,edited['generation'])
             assert image(db.path/'data')[3] == old[3]
     print(exe.parent.name,'independent scans and concurrent parent/child updates OK')
 
@@ -236,7 +259,7 @@ def wal_mode(f, path, stmt, kind, token):
                 return buf
 
     buf = wait_for(record)
-    assert buf[:4] == b'NWR5' and number(buf[4:8]) == kind and number(buf[8:16]) == token
+    assert buf[:4] == (b'NWR5' if path.name=='branch' else b'NWS6') and number(buf[4:8]) == kind and number(buf[8:16]) == token
     assert number(buf[24:32]) == number(buf[16:24])+1
     assert crc32(buf[:44]) == number(buf[44:48]) and crc32(buf[48:]) == number(buf[36:40])
     r = receive(f)
@@ -256,7 +279,7 @@ def lifetime(exe, root, pool):
             assert query(other,'select * from loc')['rows'] == []
         wal_mode(other,db.path/'data','insert into loc values (4)',10,old[0])
         assert query(other,'select * from loc')['rows'] == [[4]]
-    print(exe.parent.name,'empty parent, NWR5 append-only pin and return to reusable allocation OK')
+    print(exe.parent.name,'empty parent, append-only pin and return to reusable allocation OK')
 
 
 def failures(exe, root, pool):
@@ -390,6 +413,7 @@ def check(exe):
         pool.mkdir(mode=0o700)
         with cluster() as pg:
             compare(exe, root, pool, pg)
+        after_commit(exe, root, pool)
         large(exe, root, pool)
         lifetime(exe,root,pool)
         failures(exe, root, pool)

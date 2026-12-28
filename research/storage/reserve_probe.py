@@ -12,7 +12,9 @@ from benchmarks.workloads.managed_native import baseline, native_trial
 from benchmarks.workloads.managed_probe import workload
 from tools.reporting.report_managed import costs, stats, validate
 
-OUT = ROOT/"out/reserve"
+from research.storage import trial_output
+
+OUT = trial_output(ROOT, "reserve")
 REV = "0b93e040127312a6ab3021f58a158e7982e388f5"
 VARIANTS = ("split","joined","reserved")
 

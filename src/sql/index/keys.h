@@ -1,7 +1,7 @@
 // (index ID, NULL flag, ordered INTEGER, primary key). The PK suffix
 // makes non-unique entries distinct. A same-value UPDATE emits no delta.
 typedef struct { unsigned char b[14]; } IndexKey;
-static IndexKey additions[sizeof changes/24], removals[sizeof changes/24];
+static IndexKey additions[SQL_CHANGE_BYTES/24], removals[SQL_CHANGE_BYTES/24];
 static size_t added,removed;
 
 static IndexKey entry(unsigned id, Field f, unsigned pk) {
@@ -17,9 +17,10 @@ uint64_t sql_delta(uint64_t i, uint64_t op) {
     int p=field_position(o->col);
     if (p<0) return INTERNAL;
     unsigned pk=fields[primary].biased;
-    IndexKey before=entry(o->idx,previous[p],pk),after=entry(o->idx,fields[p],pk);
+    IndexKey after=entry(o->idx,fields[p],pk);
+    IndexKey before=op==7 ? entry(o->idx,previous[p],pk) : after;
     if (op==7 && !memcmp(&before,&after,sizeof after)) return 0;
-    if (added+removed+(op==7 ? 2 : 1)>sizeof changes/24) return LIMIT;
+    if (added+removed+(op==7 ? 2 : 1)>SQL_CHANGE_BYTES/24) return LIMIT;
     if (op!=6) removals[removed++]=before;
     if (op!=8) additions[added++]=after;
     return 0;
@@ -91,6 +92,9 @@ static int push_pk(unsigned pk) {
 }
 static unsigned used_index;
 uint64_t sql_index_seek(uint64_t i, uint64_t x) {
+#ifdef NX_SQL
+    park_after_index=0;
+#endif
     used_index=objects[i].idx;
     if (index_range(used_index,1,x)) return INTERNAL;
     size_t max_keys=protocol>=5 ? QUERY_ROWS-held : MAX_FRAME;
@@ -103,13 +107,69 @@ uint64_t sql_index_seek(uint64_t i, uint64_t x) {
             if (status) return status;
         }
         if (!valid_entry(used_index) || key[5] || number(key+6,4)!=x) return INTERNAL;
-        if (pk_count==max_keys || push_pk(number(key+10,4))) return LIMIT;
+        if (pk_count==max_keys) return LIMIT;
+#ifdef NX_SQL
+        // A single match already has a second COPY in flight. Hold
+        // its suffix without allocating, so allocation failure cannot
+        // misclassify a valid coalesced reply as trailing garbage.
+        if (follow==FOLLOW_INDEX) {
+            if (!pk_count) {
+                memcpy(follow_key+VIEW_PREFIX,key+10,4);
+                ++pk_count;
+                continue;
+            }
+            if (pk_count==1) {
+                pk_count=0;
+                if (push_pk(number(follow_key+VIEW_PREFIX,4))) return LIMIT;
+            }
+        }
+#endif
+        if (push_pk(number(key+10,4))) return LIMIT;
     }
     return found<0 ? INTERNAL : 0;
 }
+uint64_t sql_last_index_seek(uint64_t i, uint64_t x) {
+#ifdef NX_SQL
+    // Only a combined index request proves the child can be reused.
+    // A newly opened reader may instead own a pending WAL snapshot.
+    int combined=can_park_after_read();
+    if (combined && range_lo_at && !visible && held<QUERY_ROWS && x<=UINT32_MAX) {
+        row_key(follow_key,0);
+        follow=FOLLOW_INDEX;
+    }
+    uint64_t error=sql_index_seek(i,x);
+    if (follow==FOLLOW_INDEX) {
+        follow=FOLLOW_NONE;
+        if (!error && pk_count==1) {
+            if (view_state!=VIEW_DIRECT || !has_snapshot) return INTERNAL;
+            follow=FOLLOW_ROW;
+        } else if (!error && range_at!=range_end) return INTERNAL;
+    }
+    if (!error && combined && pk_count && view_state==VIEW_DIRECT && has_snapshot) park_after_index=1;
+    return error;
+#else
+    return sql_index_seek(i,x);
+#endif
+}
 uint64_t sql_index_row(void) {
     if (pk_at==pk_count) return 0;
-    unsigned pk=pks[pk_at++];
+    unsigned pk;
+#ifdef NX_SQL
+    if (follow==FOLLOW_ROW) pk=number(follow_key+VIEW_PREFIX,4);
+    else
+#endif
+    pk=pks[pk_at];
+    ++pk_at;
+#ifdef NX_SQL
+    if (park_after_index && pk_at==pk_count) {
+        park_after_index=0;
+#ifdef NX_FAULTS
+        int error=pause_query("NX_SQL_INDEX_GATE");
+        if (error) return error;
+#endif
+        expect_park=VIEW_LAST_INDEX_ROW;
+    }
+#endif
     if (sql_range(pk,pk)) return INTERNAL;
     int status=sql_row();
     if (status!=1) return status ? status : INTERNAL;

@@ -1,16 +1,23 @@
+[tasks.benchmark]
+description = "Run the full KV and SQL milestone comparison in a new .work directory"
+run = ".work/layout312/bin/python -B -m benchmarks.milestone"
+
+[tasks.test-benchmark]
+description = "Check the benchmark plan, paired reports, checkpoint integrity and error handling"
+run = ".work/layout312/bin/python -B -u -m tests.run_all benchmark"
+
 [tasks.build]
 description = "Build debug and release with the pinned Naxus SDK"
 run = ".work/layout312/bin/python -B -m tools.build.build .work/sdk"
 
 [tasks.test]
+description = "Run every functional regression serially, including historical binaries and Ubuntu"
+run = ".work/layout312/bin/python -B -u -m tests.run_all"
+
+[tasks.test-articles]
 description = "Check layout, article operations, recovery and client outcomes"
 depends = ["build"]
-run = '''
-set -eu
-for module in tests.unit.check_layout tests.integration.check_articles tests.concurrency.check_transactions tests.regression.check_article_index tests.server.check_server tests.recovery.check_article_background tests.regression.check_article_demand; do
-  .work/layout312/bin/python -B -m "$module"
-done
-'''
+run = ".work/layout312/bin/python -B -u -m tests.run_all articles"
 
 [tasks.build-sql]
 description = "Build standalone SQL CLI and server"
@@ -19,45 +26,14 @@ run = ".work/layout312/bin/python -B -m tools.build.sql .work/sdk"
 [tasks.test-sql]
 description = "Check SQL sessions, user tables, PostgreSQL results and crash recovery"
 depends = ["build-sql"]
-run = '''
-set -eu
-py=.work/layout312/bin/python
-"$py" -B -m tests.unit.check_sql_tokens
-"$py" -B -m tests.server.check_sql_access
-"$py" -B -m tests.server.check_sql_compat
-"$py" -B -m tests.recovery.check_sql_interrupt .work/sdk
-"$py" -B -m tests.recovery.check_sql_preview_interrupt .work/sdk
-"$py" -B -m tests.concurrency.check_sql_branch .work/sdk
-"$py" -B -m tests.server.check_sql_preview .work/sdk
-"$py" -B -m tests.server.check_sql_compare .work/sdk
-"$py" -B -m tests.server.check_sql_preview_limits .work/sdk
-"$py" -B -m tests.server.check_sql
-"$py" -B -m tests.server.check_sql_tables
-"$py" -B -m tests.server.check_sql_transactions
-"$py" -B -m tests.server.check_sql_alter
-"$py" -B -m tests.server.check_sql_indexes
-"$py" -B -m tests.server.check_sql_schema
-"$py" -B -m tests.server.check_sql_queries
-"$py" -B -m tests.server.check_sql_plans .work/sdk
-"$py" -B -m tests.server.check_sql_query_sessions
-"$py" -B -m tests.server.check_sql_query_limits
-"$py" -B -m tests.server.check_sql_standalone .work/sdk
-"$py" -B -m tests.recovery.check_sql_wal .work/sdk
-'''
+run = ".work/layout312/bin/python -B -u -m tests.run_all sql"
 
 [tasks.test-embedded]
 description = "Check in-process persistent KV and compatibility with kv-bulk"
 depends = ["build"]
-run = '''
-set -eu
-py=.work/layout312/bin/python
-"$py" -B -m tests.embedded.check_persistent .work/sdk
-"$py" -B -m tests.embedded.check_transactions .work/sdk
-"$py" -B -m tests.embedded.check_modes .work/sdk
-"$py" -B -m tests.embedded.check_recovery .work/sdk
-"$py" -B -m tests.embedded.check_checkpoint .work/sdk
-"$py" -B -m tests.embedded.check_resident .work/sdk
-"$py" -B -m tests.embedded.check_values .work/sdk
-"$py" -B -m tests.embedded.check_preview .work/sdk
-"$py" -B -m tests.embedded.check_mask .work/sdk
-'''
+run = ".work/layout312/bin/python -B -u -m tests.run_all embedded"
+
+[tasks.test-embedded-sql]
+description = "Check embedded SQL modes, isolation, server interchange and recovery in both directions"
+depends = ["build-sql"]
+run = ".work/layout312/bin/python -B -u -m tests.run_all embedded-sql"

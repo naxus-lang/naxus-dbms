@@ -11,6 +11,19 @@ static Original *originals;
 static size_t distinct_keys, diff_bytes;
 static int diff_requested;
 
+static void release_originals(Original *list,size_t count) {
+    for (size_t i=0;i<count;++i) free(list[i].key);
+    free(list);
+}
+
+// Ownership of each saved value moves once. An interrupted merge is
+// terminal, so neither a one-shot worker nor a library retains either list.
+static Original take_original(Original *o) {
+    Original result=*o;
+    o->key=NULL;
+    return result;
+}
+
 static int preview_changes(void) {
     if (!diff_requested) return 0;
     size_t key_limit=DIFF_KEYS,byte_limit=DIFF_BYTES;
@@ -21,8 +34,9 @@ static int preview_changes(void) {
     Original *merged=calloc(distinct_keys+visible+1,sizeof *merged);
     if (!merged) return INTERNAL;
     size_t old=0,n=0;
+    int rc=INTERNAL;
     for (unsigned i=0;i<visible;++i) {
-        if (!(i%64) && sql_poll_query()) return CANCELLED;
+        if (!(i%64) && sql_poll_query()) { rc=CANCELLED; goto failed; }
         Edit e=edits[i];
         unsigned char *k=changes+e.at;
         int cmp=1;
@@ -30,23 +44,23 @@ static int preview_changes(void) {
             Original *o=&originals[old];
             cmp=compare_bytes(o->key,o->k,k,e.k);
             if (cmp>=0) break;
-            merged[n++]=originals[old++];
+            merged[n++]=take_original(&originals[old++]);
         }
         Original *o=&merged[n++];
-        if (!cmp) *o=originals[old++];
+        if (!cmp) *o=take_original(&originals[old++]);
         else {
-            if (n+distinct_keys-old>key_limit) return LIMIT;
-            if (base_range(k,e.k,k,e.k)) return INTERNAL;
+            if (n+distinct_keys-old>key_limit) { rc=LIMIT; goto failed; }
+            if (base_range(k,e.k,k,e.k)) goto failed;
             int found=base_next();
             if (found<0 || (found && (base_key_size!=e.k || memcmp(base_key,k,e.k) ||
-                                      base_next()!=0))) return INTERNAL;
+                                      base_next()!=0))) goto failed;
             o->existed=found;
             o->k=e.k;
             o->length=found ? base_value_size : 0;
             diff_bytes+=o->k+o->length;
-            if (diff_bytes>byte_limit) return LIMIT;
+            if (diff_bytes>byte_limit) { rc=LIMIT; goto failed; }
             o->key=malloc(o->k+o->length);
-            if (!o->key) return INTERNAL;
+            if (!o->key) goto failed;
             memcpy(o->key,k,o->k);
             if (found) memcpy(o->key+o->k,base_value,o->length);
         }
@@ -55,11 +69,14 @@ static int preview_changes(void) {
         else if (present && (o->length!=e.v || memcmp(o->key+o->k,k+e.k+4,e.v))) o->delta=2;
         else o->delta=0;
     }
-    while (old<distinct_keys) merged[n++]=originals[old++];
+    while (old<distinct_keys) merged[n++]=take_original(&originals[old++]);
     free(originals);
     originals=merged;
     distinct_keys=n;
     return 0;
+failed:
+    release_originals(merged,n);
+    return rc;
 }
 
 static const char *const groups[]={"catalogKeys","rows","indexEntries","allocator"};

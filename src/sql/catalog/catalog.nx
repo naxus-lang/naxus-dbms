@@ -1,5 +1,5 @@
 import { Store } from '../storage/store.nx';
-import { sql_keyword, sql_token, sql_number, sql_advance, sql_meta, sql_find, sql_schema, sql_live_count, sql_check_definition, sql_check_count, sql_check_objects, sql_fields, sql_field, sql_flags } from '../io.nx';
+import { sql_argument, sql_keyword, sql_token, sql_number, sql_advance, sql_meta, sql_find, sql_schema, sql_live_count, sql_check_definition, sql_check_count, sql_check_objects, sql_fields, sql_field, sql_flags } from '../io.nx';
 
 class Catalog {
   constructor(private store: Store) {}
@@ -18,9 +18,14 @@ class Catalog {
     return 0;
   }
 
+  // Same encoding as defaults. 2^32 is NULL, 2^32 + 1 means no argument.
+  argument(): int { return int(sql_argument()); }
+
   // Biased INTEGER values preserve signed order in an unsigned big-endian key.
   // The two negative sentinel values distinguish syntax from overflow.
   literal(): int {
+    let arg = this.argument();
+    if (arg != 4294967297) { return arg; }
     let minus = this.take(45);
     if (minus == false) { this.take(43); }
     if (sql_token() != u64(257)) { return -1; }
@@ -74,8 +79,12 @@ class Catalog {
 
   validate(): int {
     let keys = 0;
-    for (let i = 0; i < int(sql_fields()); i = i + 1) {
-      if (this.index(int(sql_field(u64(i)))) != i) { return 6; }
+    let count = int(sql_fields());
+    for (let i = 0; i < count; i = i + 1) {
+      let name = sql_field(u64(i));
+      for (let j = 0; j < i; j = j + 1) {
+        if (sql_field(u64(j)) == name) { return 6; }
+      }
       if (sql_flags(u64(i)) == u64(2)) { keys = keys + 1; }
     }
     if (keys != 1) { return 6; }

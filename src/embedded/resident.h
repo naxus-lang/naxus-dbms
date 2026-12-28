@@ -287,8 +287,14 @@ static int resident_resume(void) {
         token=r->token;
         data_name();
         if (!current_files(r)) {
+#ifdef NX_EMBEDDED_SQL
+            // A mounted SQL catalog must never adopt a replacement tree.
+            // Only a new open may check its marker and recover that root.
+            fail(7);
+#else
             if (resident_drop(r)) fail(7);
             return 0; // re-enter the original validation and recovery path
+#endif
         }
         KV_STOP("resident-reuse");
         kv_head=r->layout;

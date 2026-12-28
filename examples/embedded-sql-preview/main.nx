@@ -1,0 +1,30 @@
+import { SqlDatabase } from '../embedded-sql/sql-database.nx';
+import { SqlParameter } from '../embedded-sql/sql-parameter.nx';
+
+class App {
+  constructor(private sql: SqlDatabase) {}
+
+  run(): double {
+    let id = this.sql.openMemory();
+    if (id == u64(0)) { return double(this.sql.openError()); }
+    let create = this.sql.execute(id, "CREATE TABLE stock (sku INTEGER PRIMARY KEY, qty INTEGER)");
+    if (create.code != 0) { this.sql.close(id); return double(create.code); }
+    let insert = this.sql.execute(id, "INSERT INTO stock VALUES (1, 7), (2, NULL)");
+    if (insert.code != 0) { this.sql.close(id); return double(insert.code); }
+
+    let steps = new List<string> {};
+    steps.add("UPDATE stock SET qty=qty+$1 WHERE sku=1 RETURNING *");
+    steps.add("SELECT sku, qty FROM stock WHERE qty >= $2");
+    let params = new List<SqlParameter> {};
+    params.add(this.sql.integer(3));
+    params.add(this.sql.integer(10));
+    let trial = this.sql.previewBound(id, steps, params);
+    let original = this.sql.execute(id, "SELECT sku, qty FROM stock WHERE sku=1");
+    let closed = this.sql.close(id);
+    console.log(trial.json);
+    console.log(original.json);
+    if (trial.code != 0) { return double(trial.code); }
+    if (original.code != 0) { return double(original.code); }
+    return double(closed);
+  }
+}

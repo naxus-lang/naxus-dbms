@@ -30,7 +30,8 @@ class Insert {
             let literal = this.catalog.literal();
             if (literal == -1) { return 1; }
             if (literal == -2) { return 4; }
-            values.add(literal);
+            if (literal == 4294967296) { values.add(-1); }
+            else { values.add(literal); }
           }
         }
         more = this.catalog.take(44);

@@ -1,8 +1,8 @@
 import { Expr } from './expr.nx';
 import { Query } from './query.nx';
-import { sql_bound, sql_source, sql_activate, sql_objects, sql_owner, sql_kind, sql_position, sql_force_scan } from '../io.nx';
+import { sql_bound, sql_source, sql_activate, sql_objects, sql_owner, sql_kind, sql_position, sql_force_scan, sql_range_literals } from '../io.nx';
 
-// Only an equality required by the predicate is a candidate. Never move a
+// Prefer a required equality over a bounded table scan. Never move a
 // right-side WHERE condition across a LEFT JOIN or extract a term from OR.
 class PlanSelect {
   access(source: int, col: int): int {
@@ -62,11 +62,97 @@ class PlanSelect {
     return 0;
   }
 
+  // Narrow only the leading AND terms on the non-null primary key. Stop
+  // at other expressions so skipped rows cannot hide an earlier error.
+  // Keep the full filter for the executor, including all residual terms.
+  bounds(tree: List<Expr>, qs: List<Query>, q: int, n: int, pk: int): boolean {
+    let op = tree[n].op;
+    let a = tree[n].left;
+    let b = tree[n].right;
+    if (op == 29) {
+      if (this.bounds(tree, qs, q, a, pk) == false) { return false; }
+      return this.bounds(tree, qs, q, b, pk);
+    }
+    if (op < 22) { return false; }
+    if (op > 25) { return false; }
+    if (tree[a].op == 1) {
+      let swap = a; a = b; b = swap;
+      if (op < 24) { op = op + 2; } else { op = op - 2; }
+    }
+    if (tree[a].op != 2) { return false; }
+    if (tree[a].slot != pk) { return false; }
+    if (tree[b].op != 1) { return false; }
+    // int can also represent -1 and 2^32. Test emptiness before casting.
+    let x = tree[b].left + 2147483648;
+    if (op < 24) {
+      if (op == 22) { x = x - 1; }
+      if (x < qs[q].upper) { qs[q].upper = x; }
+    } else {
+      if (op == 24) { x = x + 1; }
+      if (x > qs[q].input) { qs[q].input = x; }
+    }
+    return true;
+  }
+
+  // Only the entire equality is equivalent to a one-key interval.
+  // Additional terms must still be evaluated in their original order.
+  pointRange(tree: List<Expr>, qs: List<Query>, q: int): int {
+    let root = qs[q].filter;
+    if (tree[root].op != 20) { return 0; }
+    if (qs[q].join == 0) {
+      qs[q].rangeKey = qs[q].lookup;
+      qs[q].upper = qs[q].input;
+    } else {
+      // Mark the outer literal only. Keep ON, WHERE and NULL extension.
+      if (qs[q].access != -2) { return 0; }
+      if (qs[q].probe != -2) { return 0; }
+    }
+    if (qs.length() != 1) { return 0; }
+    let n = tree[root].right;
+    if (tree[n].op == 2) { n = tree[root].left; }
+    if (tree[n].digits) {
+      let at = u64(tree[n].position);
+      sql_range_literals(at, at);
+    }
+    return 0;
+  }
+
+  tableRange(tree: List<Expr>, qs: List<Query>, q: int): int {
+    // A complete equality also bounds a non-unique index column.
+    // Keep all matching primary keys and verify each fetched value.
+    if (qs[q].access != -1) { return this.pointRange(tree, qs, q); }
+    if (qs[q].join != 0) { return 0; }
+    if (qs[q].first == 0) { return 0; }
+    if (qs[q].filter == 0) { return 0; }
+    if (sql_force_scan() != u64(0)) { return 0; }
+    let root = qs[q].filter;
+    let pk = int(sql_source(u64(q * 2), u64(3)));
+    if (this.bounds(tree, qs, q, root, pk) == false) { return 0; }
+    // No residuals, NULLs or fallible expressions. Keep the original tree
+    // for EXPLAIN and check each captured key against the whole interval.
+    qs[q].rangeKey = pk;
+    // Both comparisons must be the complete filter on this primary key.
+    // Keep their literal positions only. The next query still binds anew.
+    if (qs.length() != 1) { return 0; }
+    if (tree[root].op != 29) { return 0; }
+    let lo = tree[root].left;
+    let hi = tree[root].right;
+    if (tree[lo].op != 25) { return 0; }
+    if (tree[hi].op != 23) { return 0; }
+    let a = tree[lo].right;
+    let b = tree[hi].right;
+    if (tree[a].digits == false) { return 0; }
+    if (tree[b].digits == false) { return 0; }
+    sql_range_literals(u64(tree[a].position), u64(tree[b].position));
+    return 0;
+  }
+
   build(tree: List<Expr>, qs: List<Query>): void {
     sql_bound();
     for (let q = 0; q < qs.length(); q = q + 1) {
       this.choose(tree, qs, q, qs[q].filter, false);
       this.choose(tree, qs, q, qs[q].condition, true);
+      this.tableRange(tree, qs, q);
     }
   }
 }

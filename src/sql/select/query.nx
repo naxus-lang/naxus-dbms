@@ -7,6 +7,7 @@ struct Query {
   join: int;
   condition: int;
   filter: int;
+  rangeKey: int; // Nonnegative only for a complete integer key interval.
   grouping: int;
   having: int;
   aggregates: int;
@@ -14,7 +15,8 @@ struct Query {
   keys: int;
   access: int;
   lookup: int;
-  input: int;
+  input: int; // Lookup key or inclusive start of the table scan.
+  upper: int; // Inclusive end of the scan, in biased primary-key order.
   probe: int;
   outerKey: int;
   innerKey: int;

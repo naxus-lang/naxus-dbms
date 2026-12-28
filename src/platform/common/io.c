@@ -20,7 +20,15 @@
 typedef unsigned long long U;
 _Static_assert(sizeof(U)==8, "64-bit storage words");
 enum { SLOTS = 38, CAP = 131072, CHUNK = 1048576 };
+#if defined(NX_EMBEDDED) && !defined(NX_EMBEDDED_SQL)
+// KV ranges check one value at the slot base on each row. Preserve the
+// alignment for copies and CRC reads independently of the link layout.
+_Static_assert(CAP%32==0, "aligned KV slots");
+_Alignas(32) static unsigned char pages[SLOTS][CAP];
+static unsigned char input[2*CHUNK], output[CHUNK];
+#else
 static unsigned char pages[SLOTS][CAP], input[2*CHUNK], output[CHUNK];
+#endif
 // The batch slot holds complete validated COPY records. Index operations
 // and key ordering stay in Naxus. Large loads and scans never touch it.
 enum { BATCH = 35, BATCH_BYTES = 64*1024*1024 };
@@ -46,7 +54,9 @@ enum { HEAD = 32 };
 static char nodes[32], previous[32];
 static U token, head_bytes;
 #ifdef NX_SQL
+#include "value-crc.h"
 #include "src/engine/snapshot/branch-api.h"
+#include "src/engine/snapshot/view-api.h"
 static int branch_peer = -1;
 static U branch_limit, branch_budget, branch_token;
 static void branch_fetch(unsigned char *out, U pos, U n);
@@ -540,8 +550,22 @@ U bk_resume(void) {
     return 0;
 }
 
+#ifdef NX_SQL
+static int create_sql_head(void) {
+    memcpy(temp,".bulk.XXXXXX",sizeof temp);
+    return mkstemp(temp);
+}
+#include "src/engine/transaction/sql-head.h"
+#endif
+
 static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
-#ifdef NX_EMBEDDED
+#ifdef NX_EMBEDDED_SQL
+    // Persistent SQL publishes ordinary NXH3 heads, including during redo.
+    if (map) {
+        if (bytes<PREFIX+8 || memcmp(map,"NXH3",4) || unpack(map+PREFIX,8)!=kv_head.seq+1) return 7;
+        kv_head.seq=unpack(map+PREFIX,8);
+    }
+#elif defined(NX_EMBEDDED)
     int install_kv=0;
     if (map) {
         if (bytes<PREFIX+8 || memcmp(map,"NXH3",4)) return 7;
@@ -562,11 +586,15 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     pack(b+12,8,limit);
     pack(b+20,8,~limit);
     pack(b+28,4,crc32(0,b,28));
+#ifdef NX_SQL
+    int h=take_sql_head();
+#else
     memcpy(temp, ".bulk.XXXXXX", sizeof temp);
     int h = mkstemp(temp);
+#endif
     if (h < 0) return 7;
     pending = 1;
-#ifdef NX_EMBEDDED
+#if defined(NX_EMBEDDED) && !defined(NX_EMBEDDED_SQL)
     if (install_kv) {
         if (initialize_kv_head(h,map,bytes)) return 7;
     } else
@@ -576,7 +604,11 @@ static int publish(U limit, const unsigned char *map, U bytes, Pacer *p) {
     } else if (map) {
         write_paced(p,h,map,bytes,0);
     } else if (recycling ? save_extents(h) : write(h,b,HEAD) != HEAD) return 7;
-    if (HEAD_SYNC(h) || close(h)) return 7;
+    if (HEAD_SYNC(h)) return 7;
+#ifdef NX_SQL
+    if (!sql_writer_hold(h))
+#endif
+    if (close(h)) return 7;
     head_at = nanos();
     MARK(prepared);
     boundary("head");
@@ -677,8 +709,11 @@ static unsigned char *ptr(U s, U p, U n) {
 // entire index after the values. It is neither published nor reused.
 void bk_stage(U s, U bytes) {
 #ifdef NX_EMBEDDED
-    // An empty initial tree only stages the COPY terminator.
-    if (bytes!=2 || unpack(ptr(s,0,2),2)!=65535) exit(2);
+    // Initial KV trees are empty. SQL also stages its catalog reference.
+    // The request buffer is idle until the first operation on the mount.
+    if (bytes>sizeof call.request-call.bytes) exit(2);
+    memcpy(call.request+call.bytes,ptr(s,0,bytes),bytes);
+    call.bytes+=bytes;
 #else
     if (!spool) {
         spool = tmpfile();
@@ -689,7 +724,11 @@ void bk_stage(U s, U bytes) {
 }
 void bk_replay(void) {
 #ifdef NX_EMBEDDED
-    begin = 0; end = 2; pack(input,2,65535);
+    if (call.bytes<2 || call.bytes>sizeof input ||
+        unpack(call.request+call.bytes-2,2)!=65535) exit(2);
+    begin=0;
+    end=call.bytes;
+    memcpy(input,call.request,end);
 #else
     if (!spool || fflush(spool) || fseeko(spool,0,SEEK_SET)) exit(7);
     input_fd = fileno(spool);
@@ -698,6 +737,14 @@ void bk_replay(void) {
 }
 U bk_get(U s, U p, U n) {
     unsigned char *a = ptr(s, p, n);
+#ifdef NX_SQL
+    // Constant widths let the compiler fold big-endian loads, even when
+    // the slot offset is unaligned. Check the complete span once above.
+    if (n==4) return unpack(a,4);
+    if (n==1) return *a;
+    if (n==8) return (unpack(a,4)<<32)|unpack(a+4,4);
+    if (n==2) return unpack(a,2);
+#endif
     U v = 0;
     if (n > 8) exit(2);
     for (U i=0; i<n; i++) v = (v<<8) | a[i];
@@ -714,7 +761,18 @@ void bk_move(U dst, U offset, U src, U at, U n) {
     memmove(ptr(dst,offset,n), ptr(src,at,n), n);
 }
 int bk_compare(U left, U a, U right, U b, U n) {
-    return memcmp(ptr(left,a,n), ptr(right,b,n), n);
+    const unsigned char *x=ptr(left,a,n);
+    const unsigned char *y=ptr(right,b,n);
+#ifdef NX_SQL
+    // Both complete spans were checked above. For 9..15 bytes the
+    // overlapping bytes of the last word have already compared equal.
+    if (n>=8 && n<=16) {
+        int first=memcmp(x,y,8);
+        if (first || n==8) return first;
+        return memcmp(x+(n-8),y+(n-8),8);
+    }
+#endif
+    return memcmp(x,y,n);
 }
 #include "src/engine/index/index.h"
 #include "src/engine/update/directory.h"
@@ -759,7 +817,11 @@ static void fetch_file(unsigned char *data, U offset, U bytes) {
     }
     offset = file_offset(offset);
 #endif
-    U t = wal_enabled && bytes ? wal_clock() : 0;
+    int measure = wal_enabled && bytes;
+#ifdef NX_SQL
+    if (session==TX_VIEW && mode==4) measure=0;
+#endif
+    U t = measure ? wal_clock() : 0;
     for (U p=0; p<bytes;) {
         ssize_t n = node_pread(store, data+p, bytes-p, (off_t)(offset+p));
         if (n < 0 && errno == EINTR) continue;
@@ -777,7 +839,63 @@ static void fetch(unsigned char *data, U offset, U bytes) {
     if (wal_enabled) wal_fetch(data,offset,bytes);
     else fetch_file(data,offset,bytes);
 }
-U bk_read(U s, U offset, U bytes) {
+#if defined(NX_SQL) || defined(NX_EMBEDDED_SQL)
+// A short SQL range need not pull in the rest of a large tree. Include
+// the requested value even when it is larger than the read-ahead window.
+static U sql_window(U remaining, U bytes) {
+    U span = bytes > 8192 ? bytes : 8192;
+    return span < remaining ? span : remaining;
+}
+#endif
+#ifdef NX_SQL
+static int leaf_view(void);
+// Final ranges, chained points and index reads on a revalidated view use the node
+// pool for value pages. This worker cannot change generation. Align to
+// NODE so different lower bounds can share a page. Never read past the
+// snapshot, or across a page for a split value. The caller checks its CRC.
+static int sql_value_page(U offset,U bytes,U limit) {
+    static U owner, generation;
+    static int bound;
+    // A secondary equality may match many keys. Probe only its first
+    // empty payload (CRC included), then keep ordinary sequential reads.
+    int point=follow_interval==VIEW_CHAIN || final_read==VIEW_CHAIN ||
+        (follow_interval==VIEW_FOLLOW && bytes==4 && !next_read) ||
+        final_read==VIEW_LAST_INDEX_ROW;
+    if (!bytes || offset>=limit || (!point && final_read!=VIEW_LAST_RANGE) || !leaf_view()) return 0;
+    U pos=offset-offset%NODE;
+    U n=limit-pos<NODE ? limit-pos : NODE;
+    if (bytes>n-(offset-pos)) return 0;
+    if (!bound) { owner=token; generation=seq; bound=1; }
+    if (owner!=token || generation!=seq) return 0;
+    if (point) {
+        // Don't turn a one-off lookup into an 8 KiB read. Record just
+        // the page number on a first miss. Collisions cost only a miss.
+        // Eight adjacent pages share one position tag. The per-page
+        // bits only select probe versus fill; no data is read by tag.
+        static U recent[32];
+        U page=pos/NODE,group=page/8,bit=1ULL<<(page%8);
+        U *seen=recent+group%32;
+        if ((*seen>>8)!=group) *seen=group<<8;
+        const unsigned char *src=sequential;
+        int probe=(*seen&bit)==0;
+        *seen|=bit;
+        if (!cache_page(sequential,pos,n,probe,&src)) return 0;
+        // A point needs only the value and CRC, even on a cache hit.
+        memmove(sequential,src+(offset-pos),bytes);
+        window=offset;
+        available=bytes;
+        return 1;
+    }
+    int probe=!next_read || offset!=next_read;
+    if (!cache_page(sequential,pos,n,probe,NULL)) return 0;
+    window=pos;
+    available=n;
+    return 1;
+}
+#endif
+// Keep the logical slot for cache, read-ahead and CRC selection even
+// when a value is read straight into the pending COPY output.
+static U read_into(U s, U offset, U bytes, U dst, U at) {
     TRACE(if (lat.resumed && !lat.first_node) lat.first_node = nanos());
     if (recycling && s == 2 && offset == committed && bytes == FOOT) {
         memcpy(ptr(s,0,FOOT),footer_bytes,FOOT);
@@ -787,7 +905,7 @@ U bk_read(U s, U offset, U bytes) {
     }
     U limit = recycling ? committed : size;
     if (!s || bytes < 4 || offset > limit || bytes > limit-offset) return 0;
-    unsigned char *data = ptr(s,0,bytes);
+    unsigned char *data = ptr(dst,at,bytes);
 #ifdef NX_PROFILE
     U t = nanos();
 #endif
@@ -801,9 +919,21 @@ U bk_read(U s, U offset, U bytes) {
     // lookup does not need the whole window. Never exceed the snapshot.
     if (s == 36) {
         if (offset < window || offset+bytes > window+available) {
-            if (!(article_selective && mode==5) && next_read && offset == next_read) {
+            int ready=0;
+#ifdef NX_SQL
+            ready=sql_value_page(offset,bytes,limit);
+#endif
+            if (!ready && !(article_selective && mode==5) && next_read && offset == next_read) {
                 window = offset;
                 available = size-offset < CHUNK ? size-offset : CHUNK;
+#ifdef NX_SQL
+                if (mode==4 && session==TX_VIEW && !recovering && sql_view_buffer())
+                    available = sql_window(available,bytes);
+#elif defined(NX_EMBEDDED_SQL)
+                // One window holds 15 rows of up to 533 bytes including CRC.
+                if (mode==4 && !call.image && !recovering)
+                    available = sql_window(available,bytes);
+#endif
                 fetch(sequential,window,available);
             }
         }
@@ -820,11 +950,60 @@ U bk_read(U s, U offset, U bytes) {
 #endif
     ++reads;
     transferred += bytes;
-    return bk_get(s,bytes-4,4) == crc32(0,data,(uInt)bytes-4);
+#ifdef NX_SQL
+    if (s==36) return unpack(data+bytes-4,4)==value_crc(data,(uInt)bytes-4);
+#endif
+    return unpack(data+bytes-4,4) == crc32(0,data,(uInt)bytes-4);
+}
+U bk_read(U s, U offset, U bytes) {
+    return read_into(s,offset,bytes,s,0);
+}
+U bk_read_output(U offset, U bytes, U at) {
+    return read_into(36,offset,bytes,37,at);
 }
 #include "src/engine/wal/wal-points.h"
+#include "src/engine/select/leaf-buffer.h"
+#ifdef NX_SQL
+// Let the session start decoding before a small final scan finishes.
+// Realign at the first ordinary block so the 1 MiB error boundary stays
+// fixed. Neither the COPY terminator nor the release marker is synthesized.
+static void first_range_block(FILE *stream,const unsigned char *p,size_t n) {
+    size_t block=sql_view_buffer();
+    while (n && range_prefix<block) {
+        size_t end=range_prefix<2048 && block>2048 ? 2048 : block;
+        size_t left=end-range_prefix;
+        size_t part=n<left ? n : left;
+        if (fwrite(p,1,part,stream)!=part) exit(7);
+        range_prefix+=part;
+        if (range_prefix==end && fflush(stream)) exit(7);
+        p+=part;
+        n-=part;
+    }
+    if (n && fwrite(p,1,n,stream)!=n) exit(7);
+}
+#endif
 void bk_out(U s, U at, U n) {
     if (comparing) { compare_output(ptr(s,at,n),n); return; }
+#ifdef NX_SQL
+    if (point_output) {
+        if (queued) exit(2);
+        if (n<=VIEW_POINT_CAP-point_used) {
+            memcpy(point_output+point_used,ptr(s,at,n),n);
+            point_used+=n;
+            return;
+        }
+        if (fwrite(point_output,1,point_used,stdout)!=point_used) exit(7);
+        point_output=NULL;
+    }
+    if (follow_interval==VIEW_CHAIN) capture_slice(ptr(s,at,n),n);
+    if (final_read==VIEW_LAST_RANGE) {
+        if (queued) range_prefix=sql_view_buffer();
+        if (range_prefix<sql_view_buffer()) {
+            first_range_block(stdout,ptr(s,at,n),n);
+            return;
+        }
+    }
+#endif
     if (queued) flush_points();
 #ifdef NX_EMBEDDED
     embedded_output(ptr(s,at,n),n);

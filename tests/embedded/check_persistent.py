@@ -15,19 +15,37 @@ from tools.build.embedded import ROOT, build
 def range_fixtures(root):
     # Only synthetic fixtures: construct trees through the independent bulk
     # writer so the limits are exercised without relying on embedded inserts.
-    for name, extra in (("exact",0), ("over",1), ("damaged",0)):
+    for name, extra in (("exact",0), ("over",1), ("damaged",0), ("limit-first",0)):
         db = root/name
         db.mkdir(mode=0o700)
         rows = [(bytes([i]), bytes([i])*65536) for i in range(15)]
-        rows.append((b"\x0f", b"Z"*(65536-197+extra)))
+        if name == "limit-first":
+            # The 16th tuple alone crosses the limit, before the COPY trailer.
+            assert len(pack(rows)) <= 1<<20
+            rows.append((b"\x0f", b"Z"*65536))
+            assert len(pack(rows))-2 > 1<<20
+            rows.append((b"\x10", b"crc"+bytes(65533)))
+        else:
+            rows.append((b"\x0f", b"Z"*(65536-197+extra)))
         body = pack(rows)
-        assert len(body) == (1<<20)+extra
+        if name != "limit-first":
+            assert len(body) == (1<<20)+extra
         sp.run([ROOT/"out/release/kv-bulk", "load-reuse"], cwd=db, input=body,
                check=True, capture_output=True, timeout=15)
         marker = db/"KV_FORMAT"
         marker.write_bytes(b"NXKV1")
         marker.chmod(0o600)
-        if name == "damaged":
+        if name == "limit-first":
+            head = (db/"tree.nxb").read_bytes()
+            audit(db, dict(rows), head=head)
+            assert int.from_bytes(head[40:44],"big") == 0  # root is the only leaf
+            nodes, = db.glob("nodes.*")
+            raw = nodes.read_bytes()
+            crc = raw.index(rows[-1][1]) + len(rows[-1][1])
+            with nodes.open("r+b") as f:
+                f.seek(crc)
+                f.write(bytes([raw[crc] ^ 1]))
+        elif name == "damaged":
             nodes, = db.glob("nodes.*")
             raw = nodes.read_bytes()
             offset = raw.index(rows[-1][1])

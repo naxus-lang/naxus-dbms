@@ -1,0 +1,14 @@
+import { BulkTree } from '../../engine/bulk-load/bulk-tree.nx';
+import { TreeOperations } from '../../engine/transaction/tree-operations.nx';
+import { esql_page_rows } from './host-ffi.nx';
+
+// A synchronous host entry for the SQL codec's nested point and range reads.
+class App {
+  constructor(private tree: BulkTree, private engine: TreeOperations) {}
+
+  run(): double {
+    let limit = int(esql_page_rows());
+    if (limit == 0) { return this.tree.createSplit(11); }
+    return this.engine.servePaged(3, limit);
+  }
+}

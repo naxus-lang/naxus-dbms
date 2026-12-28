@@ -1,0 +1,133 @@
+import { Process } from '@naxus/process/process';
+import { SqlDatabase } from '../embedded-sql/sql-database.nx';
+import { SqlParameter } from '../embedded-sql/sql-parameter.nx';
+import { bench_init, bench_count, bench_timed, bench_rows, bench_key, bench_start, bench_finish, bench_point, bench_report } from './probe.nx';
+
+class App {
+  constructor(private db: SqlDatabase, private process: Process) {}
+
+  // Keep results only during a timed block. Check them in the parent against
+  // the same independent model as the libpq results.
+  block(id: u64, op: int, sql: string, point: string): int {
+    let replies = new List<string> {};
+    let steps = new List<string> {};
+    steps.add(sql);
+    steps.add(point);
+    let count = int(bench_count());
+    let collect = bench_timed() == u64(1);
+    for (let i = 0; i < count; i = i + 1) {
+      let params = new List<SqlParameter> {};
+      if (op != 4) { params.add(this.db.integer(int(bench_key(u64(op), u64(i), u64(0))))); }
+      if (op == 3) { params.add(this.db.integer(int(bench_key(u64(op), u64(i), u64(1))))); }
+      if (op < 9) {
+        bench_start();
+        let result = this.db.executeBound(id, sql, params);
+        bench_finish(u64(op));
+        if (result.code != 0) { console.log(result.json); return result.code; }
+        if (collect) { replies.add(result.json); }
+      } else {
+        if (op == 11) {
+          bench_start();
+          let trial = this.db.previewBound(id, steps, params);
+          bench_finish(u64(op));
+          if (trial.code != 0) { console.log(trial.json); return trial.code; }
+          if (collect) { replies.add(trial.json); }
+        } else {
+          let b = new List<SqlParameter> {};
+          let c = new List<SqlParameter> {};
+          let d = new List<SqlParameter> {};
+          b.add(this.db.integer(int(bench_key(u64(op), u64(i), u64(1)))));
+          c.add(this.db.integer(int(bench_key(u64(op), u64(i), u64(2)))));
+          d.add(this.db.integer(int(bench_key(u64(op), u64(i), u64(3)))));
+          let end = "COMMIT";
+          if (op == 10) { end = "ROLLBACK"; }
+          bench_start();
+          let begin = this.db.execute(id, "BEGIN");
+          if (begin.code != 0) { return begin.code; }
+          let first = this.db.executeBound(id, sql, params);
+          if (first.code != 0) { return first.code; }
+          let second = this.db.executeBound(id, sql, b);
+          if (second.code != 0) { return second.code; }
+          let third = this.db.executeBound(id, sql, c);
+          if (third.code != 0) { return third.code; }
+          let last = this.db.executeBound(id, sql, d);
+          if (last.code != 0) { return last.code; }
+          let finish = this.db.execute(id, end);
+          bench_finish(u64(op));
+          if (finish.code != 0) { return finish.code; }
+          if (collect) {
+            replies.add(first.json);
+            replies.add(second.json);
+            replies.add(third.json);
+            replies.add(last.json);
+            replies.add(finish.json);
+          }
+        }
+      }
+    }
+    for (let j = 0; j < replies.length(); j = j + 1) { console.log(replies[j]); }
+    return 0;
+  }
+
+  ddl(id: u64, args: List<string>): int {
+    let count = int(bench_count());
+    for (let i = 0; i < count; i = i + 1) {
+      for (let op = 12; op < 17; op = op + 1) {
+        let sql = args[op];
+        bench_start();
+        let result = this.db.execute(id, sql);
+        bench_finish(u64(op));
+        if (result.code != 0) { console.log(result.json); return result.code; }
+        if (op == 12) {
+          let fill = this.db.execute(id, args[17]);
+          if (fill.code != 0) { return fill.code; }
+        }
+      }
+    }
+    return 0;
+  }
+
+  workload(id: u64, args: List<string>): int {
+    for (let t = 19; t < args.length(); t = t + 1) {
+      let setup = this.db.execute(id, args[t]);
+      if (setup.code != 0) { console.log(setup.json); return setup.code; }
+    }
+    bench_point(u64(0), u64(0));
+    for (let op = 0; op < 12; op = op + 1) {
+      let code = this.block(id, op, args[op], args[0]);
+      if (code != 0) { return code; }
+      bench_point(u64(op + 1), u64(0));
+    }
+    let changed = this.ddl(id, args);
+    if (changed != 0) { return changed; }
+    bench_point(u64(13), u64(0));
+    // Observe all keys in bounded slices, including any leftover inserts.
+    for (let k = 0; k < int(bench_rows()) + int(bench_count()); k = k + 512) {
+      let range = new List<SqlParameter> {};
+      range.add(this.db.integer(k));
+      range.add(this.db.integer(k + 512));
+      let check = this.db.executeBound(id, args[18], range);
+      if (check.code != 0) { return check.code; }
+      console.log(check.json);
+    }
+    let tables = this.db.tables(id);
+    if (tables.code != 0) { return tables.code; }
+    console.log(tables.json);
+    bench_report();
+    return 0;
+  }
+
+  run(): double {
+    let args = this.process.args();
+    let mode = bench_init();
+    let id = u64(0);
+    if (mode == u64(0)) { id = this.db.openPersistent("store"); }
+    if (mode == u64(1)) { id = this.db.openTemporary(); }
+    if (mode == u64(2)) { id = this.db.openMemory(); }
+    if (id == u64(0)) { return double(this.db.openError()); }
+    let status = this.workload(id, args);
+    let closed = this.db.close(id);
+    if (status != 0) { return double(status); }
+    return double(closed);
+  }
+}

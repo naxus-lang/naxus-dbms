@@ -4,6 +4,66 @@ Naxus 製 DBMS の開発用リポジトリです。[多段索引と大量取込]
 
 工程と完了条件は [Naxus 開発計画の M29 DBMS 節](../naxus-docs/ROADMAP.md#m29-dbms) で管理します。リンクは `naxus-docs` と `naxus-dbms` を隣に置いたローカル環境向けです。
 
+サーバー SQL の改善中は、同じ操作の改善を3件まとめるごとに、対象の機能試験と [操作別の簡易測定](benchmarks/README.md#対象操作の簡易測定) で効果を確認します。集約の例は `mise run benchmark -- .work/簡易 --quick aggregate --previous .work/変更前` です。工程の最終確認時に、全件試験と [組み込み KV・組み込み SQL・サーバー SQL の一括測定](benchmarks/README.md#工程ごとの一括測定)を実行します。`mise run benchmark -- .work/今回 --previous .work/前回` で新しい試験 DB と出力先を用意し、操作単位で PostgreSQL と前回の値を比較します。
+
+## 機能回帰試験
+
+DBMS 直下で `mise run test` を実行すると、[全件の実行計画](tests/run_all.py)に沿って、記事取引、ストレージ、サーバー SQL、組み込み KV・SQL、旧版との互換性、Ubuntu での復元、ベンチマークの単体試験を直列で検査します。性能測定は上記の `mise run benchmark` で実行します。
+
+- macOS arm64 の専用 worktree で `.work/layout312/bin/python`、`.work/sdk`、Xcode コマンドラインツール、json-c、PostgreSQL、QEMU を用意します。[中間版2本](../naxus-docs/development/dbms/sql.md#全回帰の再現手順)と[停止中の試験用 Ubuntu](tools/build/ubuntu-vm.sh) も必要です。履歴にある旧版は自動でビルドします。
+- 出力先は毎回新しい `.work/regression-*/` です。各実行のログを保存します。必要な資材の不足、試験の登録漏れ、途中の失敗は非ゼロ終了です。失敗した試験は自動再実行しません。[検査範囲と再現方法](../naxus-docs/development/dbms/sql-regression.md)
+- 個別に実行するときは `mise run test-articles`（従来の7本）、`test-sql`、`test-embedded`、`test-embedded-sql`、`test-benchmark` を使えます。
+
+## M29.10.2.5　組み込み SQL をメモリ・一時・永続方式で使う
+
+[独立アプリ](examples/embedded-sql/main.nx)は [SqlDatabase](src/embedded-sql/sql-database.nx) を受け取り、同一プロセスで表の作成と3行の追加を一括確定し、読取権限に切り替えて検索します。DB サーバーや IDE は不要です。macOS arm64、固定 SDK、Xcode コマンドラインツールと json-c を使います。JSON_C_PREFIX の既定値は /opt/homebrew/opt/json-c です。
+
+```sh
+python3 -B -m tools.build.embedded_sql .work/sdk examples/embedded-sql .work/sql-app
+.work/sql-app
+python3 -B -m tests.embedded_sql.check_memory .work/sdk
+```
+
+- `openMemory()` は管理権限で空の DB を開き、ID を返します。0 の場合は直後に `openError()` で原因を確認します。1プロセスで同時に開ける組み込み SQL は1個です。取引の外で `restrictAccess(id, 2)` は書込まで、`restrictAccess(id, 1)` は読取までに制限します。権限を戻すことはできません。
+- `execute(id, sql)` で v5 の SQL を1文ずつ実行します。BEGIN から COMMIT までは同じ ID を使用し、文の失敗後は ROLLBACK します。取引の外では自動確定です。表や索引の確認には `tables`、`indexes`、`describe`、検索計画には EXPLAIN SELECT を使います。
+- `executeBound(id, sql, params)` は `$1` から順に [SqlParameter](src/embedded-sql/sql-parameter.nx) のリストを対応付けます。値は `integer(n)` または `nullInteger()` で作ります。表名や列名には使用できません。
+- 戻り値の `code` が0なら成功です。`json` に v5 の列・行・確定状態やエラー情報が入ります。例では在庫数が NULL と 0 の2行を取得し、`close(id)` 後に結果を表示します。このメモリ DB は再度開くと空です。
+
+[保存方式を選べる独立アプリ](examples/embedded-sql-store/main.nx)の第1引数には、永続 DB のルート、`:temporary:`、`:memory:` のいずれかを指定します。以降は1引数につき SQL 1文です。次の例では、プロセスを終了してから同じ DB を読みます。
+
+```sh
+python3 -B -m tools.build.embedded_sql .work/sdk examples/embedded-sql-store .work/sql-store
+base=$(mktemp -d .work/store.XXXXXX)
+.work/sql-store "$base/db" "BEGIN" "CREATE TABLE stock(k INTEGER PRIMARY KEY, qty INTEGER)" "INSERT INTO stock VALUES(1,7)" "COMMIT"
+.work/sql-store "$base/db" "SELECT * FROM stock"
+```
+
+- `openTemporary()` はデータを書き込む前に一時ファイルの名前を削除し、close やプロセス終了で内容を破棄します。`openMemory()` は DB ファイルを作成しません。
+- `openPersistent(path)` は未作成のパスに NXSQL002 を作成するか、既存の NXSQL002 を開きます。所有者専用で拡張属性を使える保存先が必要です。`openPersistentAs(path, access)` で読取・書込・管理を選べます。新規作成は管理のみです。
+- 先に所有した側が閉じるまで他方は BUSY（8）です。正常終了後はどちらからでも切り替えられます。異常停止後に未反映の WAL が残った場合は、書き込んだ方式で再起動し、正常に閉じてから切り替えてください。サーバー版の `-d` と同じルートを指定します。形式変換や書き出しは不要です。結果不明（9）は再送せず、閉じて復旧後に世代とデータを照合します。
+
+### 元 DB を変更せずに SQL を試す
+
+[隔離実行の例](examples/embedded-sql-preview/main.nx)では、在庫を7から10に変更して検索した後、元の在庫が7であることを同じ ID で確認します。
+
+```sh
+python3 -B -m tools.build.embedded_sql .work/sdk examples/embedded-sql-preview .work/sql-preview
+.work/sql-preview
+python3 -B -m tests.embedded_sql.check_preview .work/sdk
+```
+
+- 明示取引の外で `preview(id, steps)` に1文ずつ格納した `List<string>` を渡します。3方式とも同じ世代を固定し、変更分だけを重ねます。全件複製、隔離用 DB の作成、元への確定は行いません。BEGIN・COMMIT・ROLLBACK は拒否します。
+- `previewBound(id, steps, params)` の番号は全ステップで共通です。`previewFor(id, steps, params, milliseconds)` では1〜300,000ミリ秒の期限を指定できます。別スレッドから `activePreview(id)` で対象の実行番号を取得し、`cancelPreview(id, ticket)` で取り消せます。
+- 成功時は文ごとの結果、差分の件数、定義・行の変更例を返します。成功・失敗・取消とも開始した隔離処理の変更を全て破棄します。1〜64文、変更は最大64内部操作かつ128 KiB、応答全体は65,536バイトまでです。
+
+`mise run test-embedded-sql` で3方式の通常操作と隔離実行、同一保存先の双方向切替、排他と同じ方式での停止後の復旧を検証します。[再現手順と検証範囲](../naxus-docs/development/dbms/embedded-sql.md)
+
+[独立アプリの性能測定](benchmarks/README.md#m291025組み込み-sql-の操作別性能)では、3方式の17操作を測りました。正式採用には操作別に PostgreSQL 同等以上が必要です。永続方式と PostgreSQL 19.0 を比較した16操作は256行・4,096行とも速度条件に未達で、正式採用は保留です。隔離実行は差分を返すため参考値です。[操作別の結果と未達項目](../naxus-docs/development/dbms/embedded-sql-performance.md)
+
+永続方式の自動確定 SELECT は毎回先頭のメタ情報を読み、同じ世代で保存先の検査に成功した場合に限り、[取得済みの表定義など](src/embedded-sql/catalog-pages.h)を最大8ページ、要求を含めて16 KiB まで再利用します。[主キー検索の検証と3方式の現行比較](../naxus-docs/development/dbms/sql-catalog-unpin.md)
+
+[サーバー SQL・組み込み SQL・組み込み KV の初回比較](../naxus-docs/development/dbms/server-sql-performance.md)では、公開版と作業版の違い、同じ接続で読取世代を固定したときの応答時間を確認できます。[測定手順](benchmarks/README.md#組み込み-kv組み込み-sqlサーバー-sql-の比較)
+
 ## M29.10.1.13　組み込み KV
 
 [独立アプリ](examples/embedded/main.nx)は同一プロセス内で [Database](src/embedded/database.nx) を使います。macOS arm64 で固定 SDK を .work/sdk に置き、次のようにビルドします。SQL、記事の例、サーバー、IDE は使いません。
@@ -102,6 +162,36 @@ out/release/naxus-dbms -d "$dir" --sandbox --diff -f migration.sql \
 ## M29.9.5 SQL の結合、集約、副問い合わせと実行計画
 
 [SQL の起動例、API v5 と復旧試験](../naxus-docs/development/dbms/sql.md)・[設計判断](../naxus-docs/adr/dbms/0029-sql.md)
+
+サーバーSQLの v5 では、書込権限がある接続が行や表・索引を変更するとき、[保存処理の子プロセス](src/sql/storage/bridge.h)が読取と確定を担当し、次の変更でも条件を満たせば同じ子を使います。BEGIN で固定した世代は取引終了まで保ちます。確定直前に競合を確認し、取引ごとに WAL を同期します。確定結果が不明な要求は再送しません。隔離実行には待機中の子を引き継ぎません。[試験と測定記録](../naxus-docs/development/dbms/sql-current-steps.md)
+
+同じ子で自動確定の INSERT・UPDATE・DELETE が続く場合と、行と索引のデータだけを変更する明示取引が続く場合は、それぞれ[本体への書き戻し](src/engine/transaction/sql-batch.h)を最大128取引分まとめます。各取引で WAL を同期し、[確定済みの変更ページ](src/engine/snapshot/sql-latest.h)を別接続の自動確定 SELECT に公開します。先頭の取引、定義変更、自動確定と明示取引の切替時は個別に書き戻します。変更が1 MiB・256区間のいずれかを超えた場合や共有できない場合も直ちに書き戻します。連続更新の終了時、待機時、正常切断時には残りを反映します。明示取引の途中で待機した場合は、先に確定した分だけが対象です。
+
+正常終了後に共通の NXSQL002 を開けます。通常の永続 SQL の WAL はサーバーSQLが NWS6、組み込みSQLが NWE6 です。未反映の変更は書き込んだ方式で復旧します。旧版では新しい WAL を扱えません。[公開前の読取、停止後の復旧と切替の試験](tests/embedded_sql/pipeline.py)
+
+この子が確定する場合は、公開用の排他下で保存先を照合します。WAL 同期後に[空の管理ファイルの作成](src/engine/transaction/sql-head.h)と本体の書き戻しを並行し、置換後は新しいファイルの記述子を保持します。取引ごとの WAL 同期と確定世代の公開を済ませ、世代の固定を解除してから、確定世代と解除の完了をまとめて通知します。前回の変更が行・索引データだけなら、同じ子が最新世代を再検査して固定した後の BEGIN と INSERT・UPDATE・DELETE で取得済みの定義を使えます。表や索引の定義を変えたときや、別の接続が更新したときは取り直します。[保存先の差し替え・停止復旧・定義変更の試験](tests/server/check_sql_views.py)
+
+同じ接続で自動確定の SELECT を続けるとき、[読取用の子プロセス](src/sql/storage/idle-view.h)を最大1個再利用します。文末に読取ロックを解放し、次の文では子が保持するファイル記述子を使って管理ファイル、ノード、WAL を再検査します。変化があれば行を読む前に通常の世代選択・復旧に戻ります。別接続の確定は次の文に反映されます。明示取引では従来どおり BEGIN 時の世代を保持します。[試験](tests/server/check_sql_views.py)・[子の再利用](../naxus-docs/development/dbms/sql-read-worker.md)・[保存先の検査と測定結果](../naxus-docs/development/dbms/sql-storage-checks.md)
+
+同じ子が同じ世代を参照できる場合は、[カタログの取得結果](src/sql/storage/catalog-replies.h)を接続側で再利用します。保持するのは管理情報、索引・制約、表名、列定義の完全な応答だけです。合計16 KiB・8件を上限にし、収まらない分は通常どおり取得します。子を回収すると保持内容も無効になります。文ごとに権限と列名を検査し、実行計画を作成します。[診断と測定結果](../naxus-docs/development/dbms/sql-catalog-read.md)
+
+サーバー v5 の自動確定 SELECT で子を再利用するときは、[世代確認と最初の範囲取得](../naxus-docs/development/dbms/sql-view-range.md)を1往復にまとめます。保存済みの定義から取得範囲を仮に決め、子が公開時と同じ排他の下で世代を確認し、共有ロックを取得してから読みます。取得不要の場合も応答前に世代を確認します。子が読取前に再利用を明示的に拒否した場合だけ、[同じ文を新しい世代で解析し直します](src/sql/main.nx)。通信異常や結果不明時には再送しません。
+
+[待機中の読取専用の子](src/sql/storage/idle-view.h)は、世代確認だけの1バイトと、最初の範囲を含む最大548バイトの内部要求を区別します。最初の読取りで受信できなかった分だけを追加で読み、要求がそろってから世代を確認します。書込用の子と公開プロトコルは従来どおりです。
+
+[SQL の式の解析](src/sql/select/parse-select.nx)では、識別子の次が開き括弧のときに関数名や EXISTS を判定します。[字句解析](src/sql/scanner.h)では同じバイト長の予約語だけを照合します。[主キー検索の測定と検証](../naxus-docs/development/dbms/sql-resume-read.md)
+
+v5 で行の更新が続くとき、[待機中の書込担当](src/sql/storage/bridge.h)は自動確定の UPDATE で世代確認と最初の取得をまとめます。古い世代の拒否を受け、行を取得せず確定も要求していない場合にだけ、定義を取り直します。確定まで世代を固定し、WAL の同期と応答の検査を毎回行います。[読み手向けの一時領域](src/engine/snapshot/sql-latest.h)には、同じ書き手の直前の世代が残っていることを確認して、再利用したページと新しい末尾を反映します。[更新の測定と試験](../naxus-docs/development/dbms/sql-update-frame.md)
+
+連続更新では同じ書込担当が直前の世代から保持している WAL の排他を再利用します。共有時の wal.d の排他と容量検査、保存先の再検査、取引ごとの WAL 同期は引き続き実行します。[継続と解放の試験](tests/unit/sql_slot.c)・[測定と判定](../naxus-docs/development/dbms/sql-wal-lock.md)
+
+サーバーSQLの通常の v5 で書込担当を再利用する場合は、確定前に上限を検査した成功応答を保持し、DB 識別子と次の世代を確認した後に同じ内容を送ります。取消、競合、結果不明の際は破棄します。[応答上限と部分送信の試験](tests/unit/sql_receipt.c)・[変更別の性能](../naxus-docs/development/dbms/sql-admit-result.md)
+
+確定要求は変更本体の前に固定部を付けて送ります。書込担当の再利用時は、種別を読んでから固定部の残りをまとめて取得します。本文の長さを検査するまでは本文を読みません。WAL の受理通知、同期と世代の確認は独立しています。[送信試験](tests/unit/sql_commit.c)・[受信試験](tests/unit/sql_commit_input.c)・[速度と WAL の追記位置](../naxus-docs/development/dbms/sql-commit-send.md)
+
+再利用時に最初の取得から最後まで同じ世代を使える単表の検索では、[読取用の子が固定を解除](src/sql/storage/idle-view.h)し、最後の COPY の終端に解除通知を付けます。主キー等値・範囲・全件走査は0件でも通知します。二次索引の等値検索では索引を読み切り、最後の主キー1件を取得したときだけ通知します。索引が0件なら従来どおり別に解除します。接続側は通知の欠落や異常を検出したら失敗とし、子を回収して再送しません。次の文で必ず世代を再確認します。明示取引、隔離実行、結合、副問い合わせは対象外です。[受信の試験](tests/unit/sql_range.c)・[並行更新の試験](tests/server/check_sql_views.py)・[主キー等値検索の比較](../naxus-docs/development/dbms/sql-row-output.md)・[主キー範囲、全件走査、二次索引の比較](../naxus-docs/development/dbms/sql-range-park.md)
+
+行の処理中に[接続の切断を確認](src/sql/session.c)します。次の要求が届いていても内容を消費せず、切断と通信エラーを検査します。期限と確認頻度、WAL への書込開始後に確定を続ける規則は従来どおりです。[試験](tests/unit/sql_disconnect.c)・[行取得と評価の内訳](../naxus-docs/development/dbms/sql-row-read.md)
 
 `out/release/naxus-dbms init -d <dir>` でユーザー表0件の DB を作成します。`serve` の読取鍵に加え、変更鍵と管理鍵を別々に設定できます。単一 INTEGER 主キーの任意の表で CREATE TABLE、SELECT、複数行 INSERT、UPDATE、DELETE、RETURNING、一覧・定義参照を使えます。
 
@@ -772,6 +862,44 @@ python3 -B -m tools.reporting.report_edits --split
 [本文を分離する試作](../naxus-docs/adr/dbms/0012-split-values.md)では、`load-split`・`replace-split` で本文を先に書き、キーと参照を一時ファイルに退避してから索引を構築します。一時領域に各キーの長さと 22 B の合計に終端 2 B を加えた空きが必要です。初期の葉は最大 48 行で、部分変更で最大 128 行まで使います。16 KiB の上限が先に来た場合はその手前で分割します。
 
 `append`・`insert`・`update`・`delete`・`scan`・`select` は確定済みの形式を自動で判別します。既存の木は自動変換しません。分離形式の値は個別の CRC32 付きで、変更する経路上の他の本文を読み直さずに済みます。点検索・範囲検索では返す値を検査し、すべての現行データを検査する場合は `scan` を使います。形式 1・2 で過去の本文と索引を回収するには全件の再構築が必要です。
+
+[分離形式の範囲読取](src/engine/select/tree-reader.nx)では、保存形式、値の参照上限、点検索の判定を葉ごとに行い、各行の順序と長さ、参照先、CRC32 を検査します。検査した行を既存の128 KiB の作業領域に組み立て、葉の範囲でまとめて出力します。入り切らない行の直前と、件数やキーの上限で終了するときにも出力します。点検索の待ち行列と出力順序、格納形式は維持します。[複数ページ、空値、最大長、容量境界、破損の試験](tests/recovery/check_compact.py)・[測定と再現手順](../naxus-docs/development/dbms/sql-leaf.md)
+
+葉の出力領域に行と CRC 4バイトが収まる場合は、分離値をそこへ読み込みます。検査に通った行だけを出力に加え、CRC は含めません。空きが足りない場合は次の値を別の領域で検査してから、保留中の行を送ります。[容量境界での破損試験](tests/integration/check_bulk.py)・[集約の測定結果](../naxus-docs/development/dbms/sql-value-output.md)
+
+サーバー SQL の v5 SELECT では、再利用する読取子が16 KiB の送信バッファを使い、走査中に接続側で行を評価します。受信済みの完全な行は、非公開の編集や未処理の行がなければその場で復号します。式のエラーが先に見えても、進行中の範囲について従来の1 MiB の境界か COPY 終端までを確認し、破損を検出した場合は部分結果を返しません。[境界・分割の試験](tests/unit/sql_range.c)と[複合障害の試験](tests/server/check_sql_query_limits.py)で確認できます。
+
+木の走査では、[検査済みのキー長と値長](src/engine/select/tree-record.nx)を同じレコードで再利用します。葉の中では実際に訪れた直前のキーと比較し、次の葉に引き継ぐキーだけを保存します。[同じ葉と葉の境目での破損試験](tests/integration/check_bulk.py)・[公開索引の重複試験](tests/regression/check_article_index.py)
+
+サーバー SQL の再利用する読取専用セッションでは、連続する値の先読みを原則8 KiB に制限します。1件がそれより大きい場合は必要な長さを読みます。整数の読取では、入力範囲を検査してから1・2・4・8バイトを固定幅で処理します。[未整列位置・上限の試験](tests/unit/storage_word.c)・[集約と16件範囲の測定](../naxus-docs/development/dbms/sql-words.md)
+
+[木の走査](src/engine/select/tree-reader.nx)では、レコードの長さを確認した後、葉の列数とキー長を1回の読取りで取得します。スロットが連続する箇所では隣接する2件の位置もまとめ、最後のスロットでは4バイトだけ読みます。保存形式は変わりません。[破損の試験](tests/integration/check_bulk.py)・[集約の測定](../naxus-docs/development/dbms/sql-header.md)
+
+組み込み SQL の永続方式では、15行ずつの範囲読取に合わせ、連続する値の先読みを通常8 KiB に制限します。1件がそれより大きい場合は必要な長さを読みます。ページごとの世代とファイルの検査、各値の CRC32 を維持します。[128列のページ境界試験](tests/embedded_sql/check_storage.py)・[集約の測定と再現手順](../naxus-docs/development/dbms/sql-cursor.md)
+
+macOS のサーバーSQLでは、v5 の明示取引外の通常の SELECT で、スリープ中も進む mach_continuous_time を使い、5分の期限を毎行確認します。単位を取得できない場合などは従来の時計を使います。時刻補正時には以前と期限の瞬間が異なる可能性があります。サーバーSQLと組み込みSQLで、結合のない主キー範囲走査では、上下限、配置、NULL 情報と長さを検査して使用列を取り出します。NULL 情報が全て0のときも、切断を調べる行では行全体を復号してから切断の有無を調べます。[期限](tests/unit/sql_deadline.c)・[行の境界と NULL](tests/unit/sql_range.c)・[測定と制約](../naxus-docs/development/dbms/sql-read-clock.md)
+
+サーバーSQLの読取子は、範囲の下限に対応する葉内の位置から末尾までを検査して保存します。同じ世代で開始位置が一致し、上限がその葉の最終キー以上のときにその行を再利用できます。1枚4,096バイトまでの64枚で、管理情報を含めて NX_INDEX_MIB の枠から264,216バイトを使います。0にすると索引キャッシュとともに無効になります。文ごとに世代とファイルを照合し、再利用時は葉の CRC と、開始位置を含む保存済みの行の CRC を検査します。分離値は媒体から再読しません。SQL の評価と集約は毎回実行します。[容量と破損](tests/unit/sql_leaf.c)・[範囲と失効](tests/server/check_sql_views.py)・[組み込みSQLとの照合](tests/embedded_sql/check_memory.py)・[性能と制約](../naxus-docs/development/dbms/sql-leaf-start.md)
+
+v5 の再利用する書込子にも要求用と応答用のパイプを使います。取引中は次の要求長を待ってから本文を読み、短い応答は長さと本文をまとめて送ります。行・索引データだけを変更した正常な ROLLBACK 後は、次の世代確認に成功した場合だけ、元のカタログの完全な応答を再利用できます。取り消した変更は持ち越しません。単発の確定と移行は引き続き双方向ソケットを使います。[4件取消の検査と実測](../naxus-docs/development/dbms/sql-transaction-io.md)
+
+通常の v5 明示取引では、同じ形の UPDATE が続くときに限り、固定中の世代から指定された主キーの元行を先に取得できます。実際の束縛結果と照合してから私有変更を適用します。更新や確定の指示は先行送信しません。[4件一括確定の適用条件と実測](../naxus-docs/development/dbms/sql-transaction-edits.md)・[取引中の通信と5操作の比較](../naxus-docs/development/dbms/sql-writer-frames.md)・[主キーの応答と3操作の比較](../naxus-docs/development/dbms/sql-point-return.md)・[取引の入力待ちと応答の検査](../naxus-docs/development/dbms/sql-point-wait.md)
+
+通常の v5 の単独 UPDATE では、直前の確定と固定解除を確認した後、同じ形の次の要求で主キー等値の元行取得と解析を並行できます。毎回保存先と最新世代を確認し、新しい束縛と一致する応答だけを使います。編集と確定は先行しません。[単独更新の検証](../naxus-docs/development/dbms/sql-update-wait.md)・[単独更新時点の集計](../naxus-docs/development/dbms/sql-update-wait-score.csv)
+
+通常の v5 で行と索引だけの変更を取り消す場合、固定解除を終えた通知を専用の共有領域で受け取れます。次の BEGIN は改めて最新世代を検査します。[4件取消の検証](../naxus-docs/development/dbms/sql-rollback-wait.md)・[各操作の直近の値と測定版](../naxus-docs/development/dbms/sql-rollback-wait-score.csv)
+
+v5 の明示取引外の通常の SELECT では、読み取り用の子と要求・応答の2本のパイプで通信します。親は従来より待機時に1個、作成中に2個多く FD を使います。世代照合と固定解除は該当なしでも必要です。成功応答は上限検査時の JSON を所有者とともに送信終了まで保持します。[通信と回収](tests/unit/sql_view_pipe.c)・[上限と送信失敗](tests/unit/sql_receipt.c)・[世代切替](tests/server/check_sql_views.py)・[性能の比較](../naxus-docs/development/dbms/sql-reader-pipe.md)
+
+サーバーSQLの木で比較する長さが8〜16バイトなら、両方の範囲を検査した後、先頭8バイトを比較し、必要な場合だけ末尾8バイトも比較します。長さが異なるキーの順序は従来どおり Naxus が決めます。[位置と長さの試験](tests/unit/storage_word.c)・[集約の測定](../naxus-docs/development/dbms/sql-preview-receive.md)
+
+隔離実行の CLI は、接続応答と結果の受信時に送信終了を再確認します。受信待ちの終了時点で[無通信の期限](tests/unit/sql_preview_read.c)も検査します。要求の送信後に結果を受け取れなければ結果不明を返し、再接続・再送を行いません。[途中切断と分割応答の試験](tests/server/check_sql_preview.py)
+
+組み込みKVでは、1行ずつ分離値を検査する[読込領域](src/platform/common/io.c)の先頭を32バイト境界に揃えます。値の長さと格納位置は任意です。保存形式は変わりません。[集約の変更による影響と検証](../naxus-docs/development/dbms/sql-slot-alignment.md)
+
+[組み込みKVの範囲検索](src/embedded/database.nx)では、1行ずつ出力先の容量を確認します。これにより、1 MiBを超えた後に破損した行が続く場合も、先に発生した上限超過を通知します。[上限超過と破損が重なった場合の試験](tests/embedded/check_persistent.py)
+
+サーバー SQL が分離した値を読む際、リトルエンディアンの AArch64 で CRC32 命令が有効なら、64バイト以下の値を[CPU 命令で検査](src/platform/common/value-crc.h)します。ほかの環境と長い値は zlib を使います。書込時の CRC32 と保存形式は共通です。[zlib との照合試験](tests/unit/value_crc.c)
 
 ```sh
 python3 -Bu -m tools.profiling.edit_profile .work/sdk
